@@ -126,6 +126,8 @@ Entregables:
 
 **Criterio de salida:** demo web pública accesible por URL, interactiva, fiel al comportamiento real del motor y verificada antes de la entrega.
 
+> **Avance parcial en rama `feature/dashboard-design` (Fase 0.7 sigue planificada):** se ha implementado la interfaz oficial reutilizable (`dashboard/`), la demostración local autónoma (`demo/`) y su especificación (`docs/DASHBOARD.md`, ADR-027) operando sobre `SimulatedDataSource`. La Fase 0.7 **no está completada** hasta conectar el dashboard al motor real (`TaskEngine` / `PermissionEngine`), incorporar métricas reales de Fase 0.5 y publicar la demo verificada.
+
 ### Fase 0.8 / 1.0-MVP — Lanzamiento Open Source para Hack Club Clanker
 
 **Objetivo:** dejar el repositorio listo para evaluación pública y uso externo antes del 31 de diciembre de 2026.

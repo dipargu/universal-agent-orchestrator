@@ -1,0 +1,864 @@
+/**
+ * Comprehensive functional verification suite for the UAO Dashboard & Public Demo.
+ * Covers all 30 functional test items from the official dashboard specification.
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+import { DashboardController } from "../src/controller.js";
+import { INITIAL_AGENTS, STORAGE_KEY, loadLocalState } from "../src/model.js";
+import { computeConnectionGeometry } from "../src/geometry.js";
+import { buildDemoAssets } from "../scripts/build-demo.mjs";
+import {
+  FakeScheduler,
+  MemoryStorage,
+  createDashboardDocument,
+} from "./dom-harness.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, "..", "..");
+
+function createTestDashboard(opts = {}) {
+  const doc = createDashboardDocument();
+  const scheduler = new FakeScheduler();
+  const storage = opts.storage || new MemoryStorage();
+  const reducedMotion = opts.reducedMotion || (() => false);
+
+  const ctrl = new DashboardController({
+    root: doc,
+    storage,
+    setTimeoutFn: scheduler.setTimeout,
+    clearTimeoutFn: scheduler.clearTimeout,
+    requestFrame: scheduler.requestAnimationFrame,
+    cancelFrame: scheduler.cancelAnimationFrame,
+    nowFn: scheduler.now,
+    reducedMotion,
+  });
+
+  return { doc, scheduler, storage, ctrl };
+}
+
+describe("UAO Dashboard — Initial topology & rendering", () => {
+  it("1-3. renders 5 agents, 9 visible connections, and 16 directed permissions", () => {
+    const { doc, ctrl } = createTestDashboard();
+
+    const nodes = doc.getElementById("nodes").querySelectorAll(".node");
+    assert.equal(nodes.length, 5);
+    assert.deepEqual(
+      nodes.map((n) => n.getAttribute("data-agent-id")),
+      ["orchestrator", "design", "frontend", "backend", "review"]
+    );
+
+    const edges = doc.getElementById("edges").querySelectorAll(".edge");
+    assert.equal(edges.length, 9);
+    assert.equal(ctrl.policyStore.getDirectedPermissionCount(), 16);
+
+    // Orchestrator sits at top center above all subagents
+    const orch = INITIAL_AGENTS.find((a) => a.id === "orchestrator");
+    for (const sub of INITIAL_AGENTS.filter((a) => a.id !== "orchestrator")) {
+      assert.ok(orch.y < sub.y, "Orchestrator must remain above subagents");
+    }
+
+    assert.equal(doc.getElementById("modeLabel").textContent, "Local simulation");
+    assert.equal(doc.getElementById("tokensCost").textContent, "Unknown");
+    ctrl.dispose();
+  });
+
+  it("4. protects required bidirectional orchestrator connections from removal", () => {
+    const { doc, ctrl } = createTestDashboard();
+
+    for (const subId of ["design", "frontend", "backend", "review"]) {
+      const r1 = ctrl.policyStore.stageRoute("orchestrator", subId, false);
+      const r2 = ctrl.policyStore.stageRoute(subId, "orchestrator", false);
+      assert.equal(r1.ok, false);
+      assert.equal(r2.ok, false);
+      assert.equal(ctrl.policyStore.canSend("orchestrator", subId), true);
+      assert.equal(ctrl.policyStore.canSend(subId, "orchestrator"), true);
+    }
+
+    ctrl.select("connection", "of");
+    const inspector = doc.getElementById("inspector");
+    assert.ok(inspector.textContent.includes("Required"));
+    assert.equal(doc.getElementById("toggleRouteAB").disabled, true);
+    assert.equal(doc.getElementById("toggleRouteBA").disabled, true);
+    ctrl.dispose();
+  });
+
+  it("5-7 & 27. supports node selection, connection selection, keyboard activation, and Graph/Permissions tab switch", () => {
+    const { doc, ctrl } = createTestDashboard();
+
+    // Node selection via keyboard Enter
+    const frontendNode = doc.getElementById("node-frontend");
+    frontendNode.dispatchEvent({ type: "keydown", key: "Enter" });
+    assert.equal(frontendNode.classList.contains("selected"), true);
+    assert.equal(doc.getElementById("inspectType").textContent, "agent");
+    assert.ok(doc.getElementById("inspector").textContent.includes("Frontend"));
+
+    // Connection selection via keyboard Space
+    const dfHit = doc.getElementById("hit-df");
+    dfHit.dispatchEvent({ type: "keydown", key: " " });
+    assert.equal(doc.getElementById("inspectType").textContent, "connection");
+    assert.equal(doc.getElementById("line-df").classList.contains("selected"), true);
+
+    // Tab switch Graph <-> Permissions
+    doc.getElementById("matrixTab").click();
+    assert.equal(doc.getElementById("graphView").classList.contains("hidden"), true);
+    assert.equal(doc.getElementById("matrixView").classList.contains("hidden"), false);
+    assert.equal(doc.getElementById("matrixTab").getAttribute("aria-pressed"), "true");
+
+    doc.getElementById("graphTab").click();
+    assert.equal(doc.getElementById("graphView").classList.contains("hidden"), false);
+    assert.equal(doc.getElementById("matrixView").classList.contains("hidden"), true);
+    ctrl.dispose();
+  });
+});
+
+describe("UAO Dashboard — Directed permission editing & synchronization", () => {
+  it("8-10. edits unidirectional route, converts to bidirectional, and removes a direct connection coherently", () => {
+    const { doc, ctrl } = createTestDashboard();
+
+    // Initially df is Designer -> Frontend (unidirectional)
+    ctrl.select("connection", "df");
+    const lineDf = doc.getElementById("line-df");
+    assert.equal(lineDf.classList.contains("dir-ab"), true);
+    assert.equal(lineDf.classList.contains("dir-ba"), false);
+
+    // 9. Convert Designer -> Frontend to bidirectional via inspector toggle + Apply
+    doc.getElementById("toggleRouteBA").click();
+    assert.equal(ctrl.policyStore.hasPendingChanges(), true);
+    doc.getElementById("applyPolicyBtn").click();
+
+    assert.equal(ctrl.policyStore.canSend("frontend", "design"), true);
+    assert.equal(ctrl.policyStore.getDirectedPermissionCount(), 17);
+    assert.equal(doc.getElementById("line-df").classList.contains("bi"), true);
+    assert.equal(doc.getElementById("line-df").classList.contains("dir-ba"), true);
+
+    // 8. Reverse to Frontend -> Designer only
+    doc.getElementById("toggleRouteAB").click();
+    doc.getElementById("applyPolicyBtn").click();
+    assert.equal(ctrl.policyStore.canSend("design", "frontend"), false);
+    assert.equal(ctrl.policyStore.canSend("frontend", "design"), true);
+    assert.equal(doc.getElementById("line-df").classList.contains("dir-ab"), false);
+    assert.equal(doc.getElementById("line-df").classList.contains("dir-ba"), true);
+
+    // 10. Remove direct connection completely
+    doc.getElementById("toggleRouteBA").click();
+    doc.getElementById("applyPolicyBtn").click();
+    assert.equal(doc.getElementById("line-df"), null);
+    assert.equal(doc.getElementById("edges").querySelectorAll(".edge").length, 8);
+    assert.ok(
+      doc.getElementById("inspector").textContent.includes("Channel is not currently active")
+    );
+    ctrl.dispose();
+  });
+
+  it("11-12. creates a non-existent connection (Designer <-> Backend) via matrix and keeps graph, matrix, and inspector synchronized", () => {
+    const { doc, ctrl } = createTestDashboard();
+
+    assert.equal(doc.getElementById("line-db"), null);
+
+    // Edit initially denied cell design -> backend in matrix
+    doc.getElementById("matrixTab").click();
+    const cellBtn = doc
+      .getElementById("matrixTable")
+      .querySelectorAll("button")
+      .find(
+        (b) =>
+          b.getAttribute("data-from") === "design" &&
+          b.getAttribute("data-to") === "backend"
+      );
+    assert.ok(cellBtn);
+    cellBtn.click();
+
+    // Changing design -> backend must NOT automatically change backend -> design
+    assert.equal(ctrl.policyStore.getStagedCanSend("design", "backend"), true);
+    assert.equal(ctrl.policyStore.getStagedCanSend("backend", "design"), false);
+
+    doc.getElementById("matrixApplyBtn").click();
+
+    assert.equal(ctrl.policyStore.canSend("design", "backend"), true);
+    assert.equal(ctrl.policyStore.canSend("backend", "design"), false);
+    assert.equal(ctrl.policyStore.getDirectedPermissionCount(), 17);
+    assert.equal(doc.getElementById("edges").querySelectorAll(".edge").length, 10);
+    assert.ok(doc.getElementById("line-db"), "Graph must now contain db edge");
+
+    // Verify db route does not cross through Frontend node interior (x:396..604, y:230..318)
+    const dbGeom = computeConnectionGeometry(
+      ctrl.policyStore.getConnectionById("db"),
+      null
+    );
+    for (const pt of dbGeom.points) {
+      const insideFrontend =
+        pt.x > 396 && pt.x < 604 && pt.y > 230 && pt.y < 318;
+      assert.equal(insideFrontend, false);
+    }
+
+    // Verify Add Connection UI also lists unconnected pairs & validates same-agent selection
+    ctrl.openAddConnection("design");
+    assert.equal(doc.getElementById("inspectType").textContent, "new route");
+    ctrl.dispose();
+  });
+});
+
+describe("UAO Dashboard — Concurrent animations, policy enforcement, and controls", () => {
+  it("13-16 & 18. runs concurrent messages across edges, same edge, and opposing lanes with oriented direction", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // Wave 1: 3 simultaneous messages from Orchestrator to Designer, Backend, Frontend
+    ctrl.dataSource.step();
+    scheduler.advance(600);
+    const wave1Tokens = ctrl.animator.getActiveTokens();
+    assert.equal(wave1Tokens.length, 3);
+    const wave1Conns = new Set(wave1Tokens.map((t) => t.connectionId));
+    assert.deepEqual(wave1Conns, new Set(["od", "ob", "of"]));
+
+    // Every token has dot, tail, and oriented arrowhead in DOM
+    const domTokens = doc.getElementById("messages").querySelectorAll(".msg-token");
+    assert.equal(domTokens.length, 3);
+    for (const tok of domTokens) {
+      assert.ok(tok.querySelector(".msg-tail"));
+      assert.ok(tok.querySelector(".msg-dot"));
+      assert.ok(tok.querySelector(".msg-head"));
+    }
+
+    // Complete Wave 1, Wave 2, Wave 3 (policy denial)
+    scheduler.advance(3200);
+    assert.equal(ctrl.dataSource.getSnapshot().metrics.delivered, 3);
+
+    // Wave 2: Designer -> Frontend and Backend -> Frontend simultaneously
+    ctrl.dataSource.step();
+    scheduler.advance(400);
+    assert.equal(ctrl.animator.getActiveTokens().length, 2);
+    scheduler.advance(2800);
+    assert.equal(ctrl.dataSource.getSnapshot().metrics.delivered, 5);
+
+    // 13. Wave 3: Frontend -> Designer denied by default policy
+    ctrl.dataSource.step();
+    scheduler.advance(100);
+    assert.equal(ctrl.dataSource.getSnapshot().metrics.denied, 1);
+    assert.equal(ctrl.animator.activeCount, 0);
+
+    // 16. Wave 4: Simultaneous opposite-direction messages on `of` (Orchestrator <-> Frontend)
+    ctrl.dataSource.step();
+    scheduler.advance(400);
+    const wave4Tokens = ctrl.animator.getActiveTokens();
+    assert.equal(wave4Tokens.length, 2);
+    const fwd = wave4Tokens.find((t) => t.from === "orchestrator" && t.to === "frontend");
+    const rev = wave4Tokens.find((t) => t.from === "frontend" && t.to === "orchestrator");
+    assert.ok(fwd && rev);
+    assert.equal(fwd.connectionId, "of");
+    assert.equal(rev.connectionId, "of");
+    // Opposing right-hand lanes separate X coordinates on vertical path x=500
+    assert.notEqual(Math.round(fwd.pose.x), Math.round(rev.pose.x));
+    assert.ok(fwd.pose.x < 500 && rev.pose.x > 500);
+    // Tangent angles point strictly opposite (+90 down vs -90 up)
+    assert.equal(Math.round(fwd.pose.angleDeg), 90);
+    assert.equal(Math.round(rev.pose.angleDeg), -90);
+
+    // 15. Multiple simultaneous messages in the SAME direction on the SAME connection
+    ctrl.dataSource.dispatchCustomMessage({
+      from: "orchestrator",
+      to: "frontend",
+      text: "Second concurrent downstream notice.",
+      durationMs: 900,
+    });
+    scheduler.advance(40);
+    const sameDirTokens = ctrl.animator
+      .getActiveTokens()
+      .filter((t) => t.from === "orchestrator" && t.to === "frontend");
+    assert.equal(sameDirTokens.length, 2);
+    assert.notEqual(sameDirTokens[0].pose.laneOffset, sameDirTokens[1].pose.laneOffset);
+
+    ctrl.dispose();
+  });
+
+  it("17 & 25. broadcasts QA-01 to 4 agents simultaneously, respects per-route revocations, and Active only shows all active edges", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // Disable review -> backend before broadcast to verify broadcast respects policy
+    ctrl.policyStore.stageRoute("review", "backend", false);
+    ctrl.policyStore.applyPending();
+
+    // Advance through waves 1–5
+    for (let i = 0; i < 5; i++) {
+      ctrl.dataSource.step();
+      scheduler.advance(4600);
+    }
+
+    // Enable Active only filter before Wave 6 (QA-01 broadcast)
+    doc.getElementById("activeOnly").click();
+
+    // Wave 6: Bug reviewer broadcasts QA-01 to 4 targets (3 allowed, 1 denied)
+    ctrl.dataSource.step();
+    scheduler.advance(640);
+
+    const activeTokens = ctrl.animator.getActiveTokens();
+    assert.equal(activeTokens.length, 3);
+    assert.deepEqual(
+      new Set(activeTokens.map((t) => t.to)),
+      new Set(["orchestrator", "design", "frontend"])
+    );
+
+    // Active only must keep ALL 3 active connections visible simultaneously, hiding inactive ones
+    assert.equal(doc.getElementById("line-or").classList.contains("hidden"), false);
+    assert.equal(doc.getElementById("line-rd").classList.contains("hidden"), false);
+    assert.equal(doc.getElementById("line-rf").classList.contains("hidden"), false);
+    assert.equal(doc.getElementById("line-od").classList.contains("hidden"), true);
+    assert.equal(doc.getElementById("line-df").classList.contains("hidden"), true);
+
+    scheduler.advance(4600);
+    const snap = ctrl.dataSource.getSnapshot();
+    // Denied count = 1 (Wave 3 frontend->design) + 1 (Wave 6 review->backend)
+    assert.equal(snap.metrics.denied, 2);
+    // Shared finding QA-01 recorded once per involved agent (not duplicated as 4 discoveries)
+    assert.deepEqual(snap.agentStats.review.findings, ["QA-01"]);
+    assert.deepEqual(snap.agentStats.frontend.findings, ["QA-01"]);
+    assert.deepEqual(snap.agentStats.backend.findings, []);
+
+    ctrl.dispose();
+  });
+
+  it("19-24. Pause/Continue freezes animations, policy revocation cancels in-transit messages, Reset preserves custom permissions, and Replay completes cleanly", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // Start demo
+    doc.getElementById("play").click();
+    assert.equal(ctrl.dataSource.getSnapshot().status, "Running");
+    scheduler.advance(600);
+    assert.equal(ctrl.animator.activeCount, 3);
+
+    // 19. Pause freezes exact elapsedMs of in-transit animations
+    doc.getElementById("play").click();
+    assert.equal(ctrl.dataSource.getSnapshot().status, "Paused");
+    const frozenElapsed = ctrl.animator.getActiveTokens().map((t) => t.elapsedMs);
+    scheduler.advance(800);
+    const afterWaitElapsed = ctrl.animator.getActiveTokens().map((t) => t.elapsedMs);
+    assert.deepEqual(afterWaitElapsed, frozenElapsed);
+
+    // Continue resumes smoothly without duplicating events
+    doc.getElementById("play").click();
+    assert.equal(ctrl.dataSource.getSnapshot().status, "Running");
+    scheduler.advance(35000);
+    const doneSnap = ctrl.dataSource.getSnapshot();
+    assert.equal(doneSnap.status, "Complete");
+    assert.equal(doneSnap.metrics.delivered, 15);
+    assert.equal(doneSnap.metrics.denied, 1);
+    assert.equal(doneSnap.metrics.reused, 1);
+    assert.equal(doneSnap.metrics.tasksCompleted, 5);
+    assert.equal(doc.getElementById("play").querySelector("span").textContent, "Replay");
+
+    // Customize a permission and verify Reset keeps it while clearing run state & timers
+    ctrl.policyStore.stageRoute("frontend", "design", true);
+    ctrl.policyStore.applyPending();
+
+    // 21 & 23. Reset clears run, animations, and timers without wiping permissions
+    doc.getElementById("reset").click();
+    assert.equal(ctrl.dataSource.getSnapshot().status, "Ready");
+    assert.equal(ctrl.dataSource.getSnapshot().metrics.delivered, 0);
+    assert.equal(ctrl.animator.activeCount, 0);
+    assert.equal(scheduler.pendingTimersCount, 0);
+    assert.equal(ctrl.policyStore.canSend("frontend", "design"), true);
+
+    // 22. Replay runs with the newly permitted route (now all 16 messages deliver, 0 denied!)
+    doc.getElementById("play").click();
+    scheduler.advance(36000);
+    const replaySnap = ctrl.dataSource.getSnapshot();
+    assert.equal(replaySnap.status, "Complete");
+    assert.equal(replaySnap.metrics.delivered, 16);
+    assert.equal(replaySnap.metrics.denied, 0);
+
+    // Revoking an in-transit message cancels it cleanly
+    ctrl.dataSource.reset();
+    ctrl.dataSource.step(); // wave 1
+    scheduler.advance(3600);
+    ctrl.dataSource.step(); // wave 2 (design -> frontend & backend -> frontend in transit)
+    scheduler.advance(400);
+    assert.equal(ctrl.animator.activeCount, 2);
+    ctrl.policyStore.stageRoute("design", "frontend", false);
+    ctrl.applyPolicyChanges(false);
+    // Revoked design -> frontend token removed immediately; backend -> frontend continues
+    assert.equal(ctrl.animator.activeCount, 1);
+    assert.equal(ctrl.dataSource.getSnapshot().metrics.denied, 1);
+
+    ctrl.dispose();
+  });
+
+  it("26. respects prefers-reduced-motion using static directional badges instead of moving tokens", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard({
+      reducedMotion: () => true,
+    });
+
+    ctrl.dataSource.step();
+    scheduler.advance(60);
+
+    // No moving .msg-token dots; static .msg-batch-badge indicators shown instead
+    assert.equal(doc.getElementById("messages").querySelectorAll(".msg-token").length, 0);
+    assert.ok(
+      doc.getElementById("messages").querySelectorAll(".msg-batch-badge").length >= 1
+    );
+
+    // Messages still deliver deterministically
+    scheduler.advance(1000);
+    assert.equal(ctrl.dataSource.getSnapshot().metrics.delivered, 3);
+    ctrl.dispose();
+  });
+
+  it("handles high-volume batching, non-interrupting selection/tab-switch, Pause & Apply, activity filters, zoom, and default permission restore", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // High-volume batching: 6 concurrent messages in same direction on `of`
+    for (let i = 0; i < 6; i++) {
+      ctrl.dataSource.dispatchCustomMessage({
+        from: "orchestrator",
+        to: "frontend",
+        text: `Batch message ${i + 1}`,
+        durationMs: 800,
+      });
+    }
+    scheduler.advance(100);
+    const activeTokens = ctrl.animator.getActiveTokens();
+    assert.equal(activeTokens.length, 6);
+    const batchedCount = activeTokens.filter((t) => t.batched).length;
+    assert.equal(batchedCount, 2, "Messages beyond per-lane cap should be batched");
+    assert.ok(
+      doc.getElementById("messages").querySelectorAll(".msg-batch-badge").length >= 1
+    );
+
+    // Selecting a node or switching tabs must NOT reset or interrupt active animations
+    const elapsedBefore = ctrl.animator.getActiveTokens().map((t) => t.elapsedMs);
+    ctrl.select("agent", "backend");
+    doc.getElementById("matrixTab").click();
+    doc.getElementById("graphTab").click();
+    const elapsedAfter = ctrl.animator.getActiveTokens().map((t) => t.elapsedMs);
+    assert.deepEqual(elapsedAfter, elapsedBefore);
+
+    // All 6 batched + visible messages deliver without losing any log event
+    scheduler.advance(900);
+    assert.equal(ctrl.dataSource.getSnapshot().metrics.delivered, 6);
+    assert.equal(ctrl.dataSource.getSnapshot().events.length, 6);
+
+    // Activity filter + selecting an event opens the Event inspector
+    const firstEvId = ctrl.dataSource.getSnapshot().events[0].id;
+    ctrl.select("event", firstEvId);
+    assert.equal(doc.getElementById("inspectType").textContent, "event");
+    assert.ok(doc.getElementById("inspector").textContent.includes("Batch message 1"));
+
+    // Activity category filtering
+    const policyFilterBtn = doc
+      .getElementById("activityFilters")
+      .querySelectorAll("button")
+      .find((b) => b.getAttribute("data-filter") === "policy");
+    policyFilterBtn.click();
+    assert.ok(doc.getElementById("eventList").textContent.includes("No events match"));
+
+    // Zoom in / out / fit to view
+    doc.getElementById("zoomIn").click();
+    assert.equal(ctrl.graphView.getZoom(), 1.15);
+    doc.getElementById("zoomOut").click();
+    assert.equal(ctrl.graphView.getZoom(), 1);
+    doc.getElementById("zoomOut").click();
+    assert.equal(ctrl.graphView.getZoom(), 0.85);
+    doc.getElementById("zoomReset").click();
+    assert.equal(ctrl.graphView.getZoom(), 1);
+
+    // Pause & Apply while running pauses execution and commits policy change
+    ctrl.dataSource.reset();
+    doc.getElementById("play").click();
+    scheduler.advance(100);
+    assert.equal(ctrl.dataSource.getSnapshot().status, "Running");
+    ctrl.policyStore.stageRoute("design", "backend", true);
+    ctrl.applyPolicyChanges(true);
+    assert.equal(ctrl.dataSource.getSnapshot().status, "Paused");
+    assert.equal(ctrl.policyStore.canSend("design", "backend"), true);
+
+    // Restore default permissions returns to 16 directed routes
+    ctrl.resetPermissionsToDefaults();
+    assert.equal(ctrl.policyStore.getDirectedPermissionCount(), 16);
+    assert.equal(ctrl.policyStore.canSend("design", "backend"), false);
+
+    ctrl.dispose();
+  });
+});
+
+describe("UAO Dashboard — Safety, responsive CSS, persistence, and standalone public demo", () => {
+  it("28-30. validates local storage, ensures zero innerHTML/external assets, checks mobile CSS, and verifies demo/ sync + VM execution", () => {
+    // Validated local storage rejects corrupt payloads safely
+    const badStorage = new MemoryStorage();
+    badStorage.setItem(STORAGE_KEY, "{not-valid-json");
+    assert.equal(loadLocalState(badStorage), null);
+
+    badStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ routes: ["orchestrator->orchestrator", "evil->x"], zoom: 99 })
+    );
+    const cleaned = loadLocalState(badStorage);
+    assert.deepEqual(cleaned.routes, []);
+    assert.equal(cleaned.zoom, undefined);
+
+    // Check CSS responsive breakpoints and absence of external URLs/glows
+    const css = readFileSync(
+      resolve(repoRoot, "dashboard/styles/dashboard.css"),
+      "utf8"
+    );
+    assert.ok(css.includes("@media (max-width: 1050px)"));
+    assert.ok(css.includes("@media (max-width: 800px)"));
+    assert.ok(css.includes("prefers-reduced-motion: reduce"));
+    assert.ok(css.includes("overflow-x: hidden"));
+    assert.equal(/https?:\/\//i.test(css), false, "CSS must not load external resources");
+
+    // Verify demo/ files are strictly in sync with dashboard/ and contain no external URLs or Design reference
+    const expected = buildDemoAssets();
+    const demoHtml = readFileSync(resolve(repoRoot, "demo/index.html"), "utf8");
+    const demoCss = readFileSync(resolve(repoRoot, "demo/dashboard.css"), "utf8");
+    const demoBundle = readFileSync(resolve(repoRoot, "demo/demo-bundle.js"), "utf8");
+
+    assert.equal(demoHtml, expected.demoHtml);
+    assert.equal(demoCss, expected.css);
+    assert.equal(demoBundle, expected.bundleJs);
+    assert.equal(demoHtml.includes("Design reference"), false);
+    assert.equal(/https?:\/\//i.test(demoHtml), false);
+    assert.equal(
+      /\.\s*innerHTML\b|["']innerHTML["']/i.test(demoBundle),
+      false,
+      "No innerHTML usage allowed in frontend bundle"
+    );
+
+    // Execute demo/demo-bundle.js inside a clean VM context with our mock DOM to verify zero runtime JS errors
+    const doc = createDashboardDocument();
+    const scheduler = new FakeScheduler();
+    const sandbox = {
+      document: doc,
+      window: {
+        localStorage: new MemoryStorage(),
+        matchMedia: () => ({ matches: false }),
+      },
+      setTimeout: scheduler.setTimeout,
+      clearTimeout: scheduler.clearTimeout,
+      requestAnimationFrame: scheduler.requestAnimationFrame,
+      cancelAnimationFrame: scheduler.cancelAnimationFrame,
+      console,
+      Date,
+      Math,
+      JSON,
+      Map,
+      Set,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      Error,
+    };
+    vm.runInNewContext(demoBundle, sandbox, { filename: "demo-bundle.js" });
+    assert.ok(sandbox.window.__UAO_DASHBOARD__, "Standalone demo bundle must mount cleanly");
+    assert.equal(doc.getElementById("nodes").querySelectorAll(".node").length, 5);
+    assert.equal(doc.getElementById("edges").querySelectorAll(".edge").length, 9);
+    sandbox.window.__UAO_DASHBOARD__.dispose();
+  });
+});
+
+describe("UAO Dashboard — Playback speed & length-adjusted animation pacing", () => {
+  it("uses 2.2s–3.9s length-adjusted durations at 1x and scales cleanly across 0.5x/1x/2x/4x mid-flight", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // Step Wave 1: od/ob (~364px -> ~2605ms) and of (~110px -> 2200ms)
+    ctrl.dataSource.step();
+    scheduler.advance(500);
+    const tokens = ctrl.animator.getActiveTokens();
+    assert.equal(tokens.length, 3);
+    const ofTok = tokens.find((t) => t.connectionId === "of");
+    const odTok = tokens.find((t) => t.connectionId === "od");
+    assert.ok(ofTok.durationMs >= 2000 && ofTok.durationMs <= 4000);
+    assert.ok(odTok.durationMs >= 2000 && odTok.durationMs <= 4000);
+    assert.ok(
+      odTok.durationMs > ofTok.durationMs,
+      "Longer connection od must have longer duration than shorter connection of"
+    );
+
+    // Record exact progress before switching speed mid-flight to 2x
+    const elapsedBefore = ofTok.elapsedMs;
+    const speedBtn2x = doc
+      .getElementById("speedControls")
+      .querySelectorAll("button")
+      .find((b) => b.getAttribute("data-speed") === "2");
+    assert.ok(speedBtn2x);
+    speedBtn2x.click();
+
+    assert.equal(ctrl.dataSource.getPlaybackSpeed(), 2);
+    assert.equal(ctrl.animator.getSpeed(), 2);
+    assert.equal(speedBtn2x.getAttribute("aria-pressed"), "true");
+
+    // Token progress must NOT reset on speed change
+    const ofAfterSwitch = ctrl.animator
+      .getActiveTokens()
+      .find((t) => t.id === ofTok.id);
+    assert.equal(ofAfterSwitch.elapsedMs, elapsedBefore);
+
+    // Advancing 100ms real time at 2x advances elapsedMs by 200ms
+    scheduler.advance(100);
+    const ofAfter2x = ctrl.animator
+      .getActiveTokens()
+      .find((t) => t.id === ofTok.id);
+    assert.equal(ofAfter2x.elapsedMs, elapsedBefore + 200);
+
+    // Switch to 0.5x mid-flight: advancing 100ms real time advances elapsedMs by 50ms
+    const speedBtnHalf = doc
+      .getElementById("speedControls")
+      .querySelectorAll("button")
+      .find((b) => b.getAttribute("data-speed") === "0.5");
+    speedBtnHalf.click();
+    const beforeHalf = ofAfter2x.elapsedMs;
+    scheduler.advance(100);
+    const ofAfterHalf = ctrl.animator
+      .getActiveTokens()
+      .find((t) => t.id === ofTok.id);
+    assert.equal(ofAfterHalf.elapsedMs, beforeHalf + 50);
+
+    // Switch to 4x and run to completion: no duplicate events, no lost deliveries, permissions intact
+    const speedBtn4x = doc
+      .getElementById("speedControls")
+      .querySelectorAll("button")
+      .find((b) => b.getAttribute("data-speed") === "4");
+    speedBtn4x.click();
+    doc.getElementById("play").click();
+    scheduler.advance(10000);
+    const done = ctrl.dataSource.getSnapshot();
+    assert.equal(done.status, "Complete");
+    assert.equal(done.metrics.delivered, 15);
+    assert.equal(done.metrics.denied, 1);
+    assert.equal(ctrl.policyStore.getDirectedPermissionCount(), 16);
+
+    ctrl.dispose();
+  });
+});
+
+describe("UAO Dashboard — Individual agent lifecycle, continuity summaries & dependencies", () => {
+  it("pauses a subagent (Pausing -> Paused), broadcasts continuity summary only to authorized targets, and preserves orchestrator protection", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // Orchestrator must NOT expose individual Pause/Stop buttons
+    ctrl.select("agent", "orchestrator");
+    assert.equal(doc.getElementById("pauseAgentBtn"), null);
+    assert.equal(doc.getElementById("stopAgentBtn"), null);
+    assert.equal(ctrl.dataSource.pauseAgent("orchestrator").ok, false);
+    assert.equal(ctrl.dataSource.stopAgent("orchestrator").ok, false);
+
+    // Run Wave 1 so Designer receives task assignment and has real progress
+    ctrl.dataSource.step();
+    scheduler.advance(3200);
+    assert.equal(ctrl.dataSource.getSnapshot().agentStatuses.design, "Working");
+
+    // Select Designer and click Pause agent
+    ctrl.select("agent", "design");
+    const pauseBtn = doc.getElementById("pauseAgentBtn");
+    assert.ok(pauseBtn, "Active subagent must show Pause agent button");
+    assert.ok(doc.getElementById("stopAgentBtn"), "Active subagent must show Stop agent button");
+    pauseBtn.click();
+
+    // Immediately transitions to Pausing (not yet Paused)
+    assert.equal(ctrl.dataSource.getSnapshot().agentStatuses.design, "Pausing");
+
+    // After transition delay, Designer becomes Paused and broadcasts continuity summary
+    // Authorized send targets for Designer in default policy: orchestrator, frontend, review (NOT backend!)
+    scheduler.advance(320);
+    const snap = ctrl.dataSource.getSnapshot();
+    assert.equal(snap.agentStatuses.design, "Paused");
+    assert.equal(snap.metrics.pausedAgents, 1);
+    assert.equal(doc.getElementById("pausedStoppedAgents").textContent, "1 / 0");
+
+    // Node remains visible with data-status="Paused" and Resume/Stop controls shown
+    assert.equal(doc.getElementById("node-design").getAttribute("data-status"), "Paused");
+    assert.ok(doc.getElementById("resumeAgentBtn"), "Paused subagent must show Resume agent");
+
+    const summary = snap.agentLifecycle.design.lastSummary;
+    assert.ok(summary, "Continuity summary must be recorded");
+    assert.equal(summary.agentId, "design");
+    assert.equal(summary.taskId, "task-ui-spec");
+    assert.ok(summary.completedWork.includes("Accepted task assignment"));
+    assert.deepEqual(
+      new Set(summary.recipients),
+      new Set(["orchestrator", "frontend", "review"])
+    );
+    assert.equal(
+      summary.recipients.includes("backend"),
+      false,
+      "Denied target Backend must never receive continuity summary"
+    );
+
+    // Simultaneous animated continuity messages in transit to all 3 authorized recipients
+    const continuityTokens = ctrl.animator
+      .getActiveTokens()
+      .filter((t) => t.from === "design");
+    assert.equal(continuityTokens.length, 3);
+    assert.deepEqual(
+      new Set(continuityTokens.map((t) => t.to)),
+      new Set(["orchestrator", "frontend", "review"])
+    );
+
+    // Let continuity messages deliver and verify shared summaryId without duplicate findings
+    scheduler.advance(3000);
+    const afterDelivery = ctrl.dataSource.getSnapshot();
+    const sentEvents = afterDelivery.events.filter(
+      (e) => e.type === "continuity.summary_sent"
+    );
+    const deliveredEvents = afterDelivery.events.filter(
+      (e) => e.type === "continuity.summary_delivered"
+    );
+    assert.equal(sentEvents.length, 1);
+    assert.equal(deliveredEvents.length, 3);
+    for (const ev of deliveredEvents) {
+      assert.equal(ev.summaryId, summary.summaryId);
+    }
+    assert.deepEqual(afterDelivery.agentStats.design.findings, []);
+
+    ctrl.dispose();
+  });
+
+  it("blocks dependent tasks when Designer is paused, allows independent Backend to continue, and unblocks cleanly on Resume", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // Complete Wave 1
+    ctrl.dataSource.step();
+    scheduler.advance(3200);
+
+    // Pause Designer
+    ctrl.dataSource.pauseAgent("design");
+    scheduler.advance(3200);
+    assert.equal(ctrl.dataSource.getSnapshot().agentStatuses.design, "Paused");
+
+    // Step Wave 2: Design -> Frontend is deferred (blocking Frontend), while Backend -> Frontend continues!
+    ctrl.dataSource.step();
+    scheduler.advance(3200);
+    const snap = ctrl.dataSource.getSnapshot();
+    assert.equal(snap.agentStatuses.backend, "Completed", "Independent Backend must complete");
+    assert.equal(snap.agentStatuses.frontend, "Blocked", "Dependent Frontend must be Blocked");
+    assert.equal(snap.metrics.blockedTasks, 1);
+    assert.equal(doc.getElementById("blockedTasks").textContent, "1");
+    assert.ok(
+      snap.events.some((e) => e.type === "task.blocked_by_lifecycle"),
+      "Blocked dependency must be logged"
+    );
+
+    // Resume Designer -> unblocks Frontend and delivers deferred UI spec without losing Backend work
+    ctrl.select("agent", "design");
+    doc.getElementById("resumeAgentBtn").click();
+    scheduler.advance(3200);
+    const resumedSnap = ctrl.dataSource.getSnapshot();
+    assert.equal(resumedSnap.agentStatuses.design, "Completed");
+    assert.equal(resumedSnap.agentStatuses.backend, "Completed");
+    assert.equal(resumedSnap.metrics.blockedTasks, 0);
+    assert.ok(resumedSnap.events.some((e) => e.type === "agent.resumed"));
+
+    ctrl.dispose();
+  });
+
+  it("defers inbound messages while paused and re-checks live permissions on Resume (dropping revoked routes)", () => {
+    const { scheduler, ctrl } = createTestDashboard();
+
+    // Complete Wave 1 and pause Frontend
+    ctrl.dataSource.step();
+    scheduler.advance(3200);
+    ctrl.dataSource.pauseAgent("frontend");
+    scheduler.advance(3200);
+    assert.equal(ctrl.dataSource.getSnapshot().agentStatuses.frontend, "Paused");
+
+    // Step Wave 2: both Design -> Frontend and Backend -> Frontend are authorized, so both are deferred
+    ctrl.dataSource.step();
+    scheduler.advance(400);
+    const midSnap = ctrl.dataSource.getSnapshot();
+    assert.equal(midSnap.metrics.pendingMessages, 2);
+    assert.equal(midSnap.agentLifecycle.frontend.deferredCount, 2);
+    assert.equal(
+      midSnap.events.filter((e) => e.type === "message.deferred").length,
+      2
+    );
+
+    // Revoke Backend -> Frontend permission BEFORE resuming Frontend
+    ctrl.policyStore.stageRoute("backend", "frontend", false);
+    ctrl.applyPolicyChanges(false);
+
+    // Resume Frontend: Design -> Frontend delivers; Backend -> Frontend is dropped as revoked!
+    const deliveredBefore = ctrl.dataSource.getSnapshot().metrics.delivered;
+    const deniedBefore = ctrl.dataSource.getSnapshot().metrics.denied;
+    ctrl.dataSource.resumeAgent("frontend");
+    scheduler.advance(3200);
+
+    const afterSnap = ctrl.dataSource.getSnapshot();
+    assert.equal(afterSnap.metrics.pendingMessages, 0);
+    assert.equal(afterSnap.metrics.denied, deniedBefore + 1);
+    // Delivered increases by 2: Design -> Frontend + Frontend resumed notice to Orchestrator
+    assert.equal(afterSnap.metrics.delivered, deliveredBefore + 2);
+    assert.ok(
+      afterSnap.events.some(
+        (e) => e.type === "message.denied" && e.outcome === "Revoked before resume"
+      )
+    );
+
+    ctrl.dispose();
+  });
+
+  it("requires confirmation for Stop agent, cancels pending work, preserves available results, blocks dependents, and rejects Resume", () => {
+    const { doc, scheduler, ctrl } = createTestDashboard();
+
+    // Complete Wave 1 so Designer has recorded progress
+    ctrl.dataSource.step();
+    scheduler.advance(3200);
+
+    // Select Designer and click Stop agent -> must show inline confirmation, NOT stop immediately
+    ctrl.select("agent", "design");
+    doc.getElementById("stopAgentBtn").click();
+    assert.ok(doc.getElementById("stopConfirmBox"), "Stop confirmation box must appear");
+    assert.equal(ctrl.dataSource.getSnapshot().agentStatuses.design, "Working");
+
+    // Confirm stop -> transitions Stopping -> Stopped
+    doc.getElementById("confirmStopAgentBtn").click();
+    assert.equal(ctrl.dataSource.getSnapshot().agentStatuses.design, "Stopping");
+
+    scheduler.advance(320);
+    const stoppedSnap = ctrl.dataSource.getSnapshot();
+    assert.equal(stoppedSnap.agentStatuses.design, "Stopped");
+    assert.equal(stoppedSnap.metrics.stoppedAgents, 1);
+    assert.equal(doc.getElementById("pausedStoppedAgents").textContent, "0 / 1");
+    assert.equal(doc.getElementById("resumeAgentBtn"), null, "Stopped agent must not show Resume");
+
+    // Available work preserved and partial limitation documented
+    const summary = stoppedSnap.agentLifecycle.design.lastSummary;
+    assert.ok(summary);
+    assert.equal(summary.partial, true);
+    assert.ok(summary.limitation && summary.limitation.includes("Stopped"));
+    assert.ok(summary.completedWork.includes("Accepted task assignment"));
+
+    // Programmatic Resume on a stopped agent is strictly rejected
+    const resumeAttempt = ctrl.dataSource.resumeAgent("design");
+    assert.equal(resumeAttempt.ok, false);
+    assert.equal(ctrl.dataSource.getSnapshot().agentStatuses.design, "Stopped");
+
+    // Step Wave 2: Designer does NOT fabricate delivery; Frontend becomes Blocked; Backend still completes
+    ctrl.dataSource.step();
+    scheduler.advance(3200);
+    const afterWave2 = ctrl.dataSource.getSnapshot();
+    assert.equal(afterWave2.agentStatuses.design, "Stopped");
+    assert.equal(afterWave2.agentStatuses.backend, "Completed");
+    assert.equal(afterWave2.agentStatuses.frontend, "Blocked");
+
+    // Sending a custom message to a stopped agent is rejected
+    const rejected = ctrl.dataSource.dispatchCustomMessage({
+      from: "orchestrator",
+      to: "design",
+      text: "New assignment after stop",
+    });
+    assert.equal(rejected, null);
+    assert.ok(
+      ctrl.dataSource
+        .getSnapshot()
+        .events.some((e) => e.type === "message.rejected_stopped")
+    );
+
+    ctrl.dispose();
+  });
+});

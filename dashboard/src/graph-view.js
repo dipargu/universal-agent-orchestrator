@@ -1,0 +1,380 @@
+/**
+ * SVG Communication Map renderer.
+ *
+ * Performs incremental partial DOM updates so active message animations are never
+ * reset when selecting nodes, changing filters, or updating counters.
+ */
+
+import { AGENT_ICONS, VIEWBOX } from "./model.js";
+import { computeConnectionGeometry } from "./geometry.js";
+import { bindActivate, createSvgEl } from "./dom-utils.js";
+
+export class GraphView {
+  /**
+   * @param {{
+   *   svgEl: SVGSVGElement,
+   *   edgesLayerEl: SVGGElement,
+   *   nodesLayerEl: SVGGElement,
+   *   agents: readonly import('./model.js').INITIAL_AGENTS[number][],
+   *   nodePositions: Record<string, {x:number,y:number}>,
+   *   onSelectAgent: (agentId: string) => void,
+   *   onSelectConnection: (connectionId: string) => void,
+   *   onNodeMove: (agentId: string, pos: {x:number,y:number}) => void,
+   * }} options
+   */
+  constructor(options) {
+    this._svg = options.svgEl;
+    this._doc = options.svgEl.ownerDocument || document;
+    this._edgesLayer = options.edgesLayerEl;
+    this._nodesLayer = options.nodesLayerEl;
+    this._agents = options.agents;
+    this._agentById = Object.fromEntries(options.agents.map((a) => [a.id, a]));
+    this._nodePositions = options.nodePositions;
+    this._onSelectAgent = options.onSelectAgent;
+    this._onSelectConnection = options.onSelectConnection;
+    this._onNodeMove = options.onNodeMove;
+
+    this._edgeElements = new Map(); // connectionId -> { line, hit, label }
+    this._edgeGeometries = new Map(); // connectionId -> { points, d, labelPos, bidirectional, agentA, agentB }
+    this._nodeElements = new Map(); // agentId -> { g, statusText }
+    this._zoom = 1;
+    this._dragState = null;
+
+    this._buildNodes();
+  }
+
+  _buildNodes() {
+    this._nodesLayer.replaceChildren();
+    this._nodeElements.clear();
+
+    for (const agent of this._agents) {
+      const pos = this._nodePositions[agent.id] || { x: agent.x, y: agent.y };
+      const g = createSvgEl(this._doc, "g", {
+        class: `node${agent.id === "orchestrator" ? " hub" : ""}`,
+        id: `node-${agent.id}`,
+        "data-agent-id": agent.id,
+        "data-status": "Waiting",
+        transform: `translate(${pos.x} ${pos.y})`,
+        tabindex: "0",
+        role: "button",
+        "aria-label": `${agent.name} — ${agent.role}, status Waiting`,
+      });
+
+      const bg = createSvgEl(this._doc, "rect", {
+        class: "node-bg",
+        width: agent.w,
+        height: agent.h,
+        rx: "7",
+      });
+      const icon = createSvgEl(this._doc, "path", {
+        class: "icon",
+        d: AGENT_ICONS[agent.icon] || AGENT_ICONS.code,
+        transform: "translate(13 14) scale(0.8)",
+      });
+      const nameText = createSvgEl(
+        this._doc,
+        "text",
+        { class: "name", x: "42", y: "27" },
+        agent.name
+      );
+      const roleText = createSvgEl(
+        this._doc,
+        "text",
+        { class: "role", x: "14", y: "48" },
+        agent.role
+      );
+      const statusDot = createSvgEl(this._doc, "circle", {
+        class: "status-dot",
+        cx: "17",
+        cy: "68",
+        r: "3.5",
+      });
+      const statusText = createSvgEl(
+        this._doc,
+        "text",
+        { class: "status", id: `status-${agent.id}`, x: "27", y: "72" },
+        "Waiting"
+      );
+
+      g.append(bg, icon, nameText, roleText, statusDot, statusText);
+      bindActivate(g, () => {
+        if (this._dragState && this._dragState.moved) return;
+        this._onSelectAgent(agent.id);
+      });
+      this._attachNodeDrag(g, agent);
+
+      this._nodesLayer.appendChild(g);
+      this._nodeElements.set(agent.id, { g, statusText });
+    }
+  }
+
+  _attachNodeDrag(nodeEl, agent) {
+    if (typeof nodeEl.addEventListener !== "function") return;
+
+    const toSvgPoint = (clientX, clientY) => {
+      if (
+        typeof this._svg.getBoundingClientRect !== "function" ||
+        !this._svg.viewBox
+      ) {
+        return { x: clientX, y: clientY };
+      }
+      const rect = this._svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return { x: clientX, y: clientY };
+      const vb = this._svg.viewBox.baseVal || {
+        x: 0,
+        y: 0,
+        width: VIEWBOX.width,
+        height: VIEWBOX.height,
+      };
+      return {
+        x: vb.x + ((clientX - rect.left) / rect.width) * vb.width,
+        y: vb.y + ((clientY - rect.top) / rect.height) * vb.height,
+      };
+    };
+
+    nodeEl.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      const startSvg = toSvgPoint(ev.clientX, ev.clientY);
+      const current = this._nodePositions[agent.id] || {
+        x: agent.x,
+        y: agent.y,
+      };
+      this._dragState = {
+        agentId: agent.id,
+        pointerId: ev.pointerId,
+        startSvg,
+        originX: current.x,
+        originY: current.y,
+        moved: false,
+      };
+      if (typeof nodeEl.setPointerCapture === "function") {
+        try {
+          nodeEl.setPointerCapture(ev.pointerId);
+        } catch {
+          // Ignore pointer capture errors in headless environments.
+        }
+      }
+    });
+
+    nodeEl.addEventListener("pointermove", (ev) => {
+      if (!this._dragState || this._dragState.agentId !== agent.id) return;
+      const pt = toSvgPoint(ev.clientX, ev.clientY);
+      const dx = pt.x - this._dragState.startSvg.x;
+      const dy = pt.y - this._dragState.startSvg.y;
+      if (!this._dragState.moved && Math.hypot(dx, dy) < 6) return;
+      this._dragState.moved = true;
+
+      const nextX = Math.round(
+        Math.max(
+          16,
+          Math.min(VIEWBOX.width - agent.w - 16, this._dragState.originX + dx)
+        )
+      );
+      const nextY = Math.round(
+        Math.max(
+          16,
+          Math.min(VIEWBOX.height - agent.h - 16, this._dragState.originY + dy)
+        )
+      );
+      this._nodePositions[agent.id] = { x: nextX, y: nextY };
+      nodeEl.setAttribute("transform", `translate(${nextX} ${nextY})`);
+      this._onNodeMove(agent.id, { x: nextX, y: nextY });
+    });
+
+    const endDrag = () => {
+      if (!this._dragState || this._dragState.agentId !== agent.id) return;
+      const wasMoved = this._dragState.moved;
+      this._dragState = null;
+      if (wasMoved) {
+        // Defer clearing so click handler right after pointerup doesn't fire selection unexpectedly.
+        setTimeout(() => {}, 0);
+      }
+    };
+
+    nodeEl.addEventListener("pointerup", endDrag);
+    nodeEl.addEventListener("pointercancel", endDrag);
+  }
+
+  setNodePositions(nodePositions) {
+    this._nodePositions = nodePositions;
+    for (const agent of this._agents) {
+      const entry = this._nodeElements.get(agent.id);
+      const pos = nodePositions[agent.id] || { x: agent.x, y: agent.y };
+      if (entry) {
+        entry.g.setAttribute("transform", `translate(${pos.x} ${pos.y})`);
+      }
+    }
+  }
+
+  setZoom(zoom) {
+    const clamped = Math.max(0.6, Math.min(1.8, Math.round(zoom * 100) / 100));
+    this._zoom = clamped;
+    const vbW = VIEWBOX.width / clamped;
+    const vbH = VIEWBOX.height / clamped;
+    const vbX = (VIEWBOX.width - vbW) / 2;
+    const vbY = (VIEWBOX.height - vbH) / 2;
+    this._svg.setAttribute(
+      "viewBox",
+      `${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}`
+    );
+    return clamped;
+  }
+
+  getZoom() {
+    return this._zoom;
+  }
+
+  fitToView() {
+    return this.setZoom(1);
+  }
+
+  getRouteGeometry(connectionId) {
+    return this._edgeGeometries.get(connectionId) || null;
+  }
+
+  /**
+   * Synchronizes edges, active highlights, filter visibility, selection, and agent statuses
+   * using incremental DOM updates.
+   */
+  render({
+    connections,
+    selection,
+    agentStatuses,
+    activeConnectionIds,
+    recentConnectionIds,
+    filterMode,
+    pendingPairIds,
+  }) {
+    const visibleIds = new Set(connections.map((c) => c.id));
+
+    // Remove DOM elements for deleted connections.
+    for (const [id, refs] of Array.from(this._edgeElements.entries())) {
+      if (!visibleIds.has(id)) {
+        if (refs.line.parentNode) refs.line.parentNode.removeChild(refs.line);
+        if (refs.hit.parentNode) refs.hit.parentNode.removeChild(refs.hit);
+        if (refs.label && refs.label.parentNode) {
+          refs.label.parentNode.removeChild(refs.label);
+        }
+        this._edgeElements.delete(id);
+        this._edgeGeometries.delete(id);
+      }
+    }
+
+    // Create or update visible connections.
+    for (const conn of connections) {
+      const geom = computeConnectionGeometry(conn, this._nodePositions);
+      this._edgeGeometries.set(conn.id, {
+        ...geom,
+        bidirectional: conn.bidirectional,
+        agentA: conn.agentA,
+        agentB: conn.agentB,
+      });
+
+      let refs = this._edgeElements.get(conn.id);
+      if (!refs) {
+        const line = createSvgEl(this._doc, "path", {
+          id: `line-${conn.id}`,
+          class: "edge",
+        });
+        const hit = createSvgEl(this._doc, "path", {
+          id: `hit-${conn.id}`,
+          class: "edge-hit",
+          tabindex: "0",
+          role: "button",
+        });
+        bindActivate(hit, () => this._onSelectConnection(conn.id));
+        this._edgesLayer.append(line, hit);
+
+        let label = null;
+        if (conn.label) {
+          label = createSvgEl(
+            this._doc,
+            "text",
+            {
+              id: `label-${conn.id}`,
+              "text-anchor": "middle",
+              class: "edge-label",
+            },
+            conn.label
+          );
+          this._edgesLayer.appendChild(label);
+        }
+
+        refs = { line, hit, label };
+        this._edgeElements.set(conn.id, refs);
+      }
+
+      const nameA = this._agentById[conn.agentA]?.name || conn.agentA;
+      const nameB = this._agentById[conn.agentB]?.name || conn.agentB;
+      const ariaLabel = conn.bidirectional
+        ? `${nameA} exchanges messages with ${nameB}`
+        : conn.aToB
+          ? `${nameA} sends to ${nameB}`
+          : `${nameB} sends to ${nameA}`;
+
+      refs.line.setAttribute("d", geom.d);
+      refs.hit.setAttribute("d", geom.d);
+      refs.hit.setAttribute("aria-label", ariaLabel);
+
+      if (refs.label) {
+        refs.label.setAttribute("x", String(geom.labelPos.x));
+        refs.label.setAttribute("y", String(geom.labelPos.y));
+      }
+
+      const isActive = activeConnectionIds.has(conn.id);
+      const isRecent = recentConnectionIds.has(conn.id);
+      const isSelected =
+        selection &&
+        selection.type === "connection" &&
+        selection.id === conn.id;
+      const isPending = pendingPairIds && pendingPairIds.has(conn.id);
+
+      const isHidden =
+        (filterMode === "active" && !isActive) ||
+        (filterMode === "recent" && !isActive && !isRecent);
+
+      const isDimmed =
+        !isActive &&
+        !isSelected &&
+        selection &&
+        selection.type === "agent" &&
+        selection.id !== conn.agentA &&
+        selection.id !== conn.agentB;
+
+      // Apply clean direction classes so CSS attaches markers to the exact permitted end(s).
+      const cls = ["edge"];
+      if (conn.peer) cls.push("peer");
+      if (conn.aToB) cls.push("dir-ab");
+      if (conn.bToA) cls.push("dir-ba");
+      if (conn.bidirectional) cls.push("bi");
+      if (isSelected) cls.push("selected");
+      if (isActive) cls.push("active");
+      if (isPending) cls.push("pending-edit");
+      if (isDimmed) cls.push("inactive");
+      if (isHidden) cls.push("hidden");
+      refs.line.setAttribute("class", cls.join(" "));
+
+      refs.hit.classList.toggle("hidden", isHidden);
+      refs.hit.setAttribute("tabindex", isHidden ? "-1" : "0");
+      if (refs.label) {
+        refs.label.classList.toggle("hidden", isHidden);
+      }
+    }
+
+    // Update node selection & status incrementally.
+    for (const agent of this._agents) {
+      const refs = this._nodeElements.get(agent.id);
+      if (!refs) continue;
+      const st = agentStatuses[agent.id] || "Waiting";
+      const isSelected =
+        selection && selection.type === "agent" && selection.id === agent.id;
+      refs.g.classList.toggle("selected", Boolean(isSelected));
+      refs.g.setAttribute("data-status", st);
+      refs.g.setAttribute(
+        "aria-label",
+        `${agent.name} — ${agent.role}, status ${st}`
+      );
+      refs.statusText.textContent = st;
+    }
+  }
+}
