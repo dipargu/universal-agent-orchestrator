@@ -129,7 +129,9 @@ universal-agent-orchestrator/
 │   ├── core/        # TaskEngine, PermissionEngine, auditoría acotada, redacción, máquina de estados y vistas
 │   ├── adapters/    # MockProvider offline (Codex y Antigravity CLI en Fase 0.6)
 │   └── index.ts     # Punto de entrada público
-├── tests/           # Suite de 127 pruebas con node:test
+├── tests/           # Suite de 129 pruebas con node:test
+├── tools/
+│   └── dev-runner/  # Herramienta interna de desarrollo (cola de prompts, fuera del núcleo)
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── ROADMAP.md
@@ -144,7 +146,7 @@ universal-agent-orchestrator/
 
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-024).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-025).
 - [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 
 ## Licencia

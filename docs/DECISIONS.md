@@ -460,3 +460,32 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - Un sujeto con permisos estrictamente operativos (por ejemplo `task.queue`, `task.cancel` o `task.start` sin `task.read`/`result.read`) puede operar sin obtener contenido confidencial ni provocar fugas por errores de estado o concurrencia.
 - Ningún identificador confidencial arbitrario (coincida o no con patrones de secretos conocidos) se almacena en el registro de auditoría, manteniendo correlación determinista por instancia entre sujeto, entidad (`task`/`result`) y política.
 - Limitación conocida: no es posible congelar el estado interno de un `Provider` externo (requerido por ADR-009), aunque su identidad registrada (`id` y `name`) sí queda congelada en `ProviderRegistry`.
+
+## ADR-025 — Herramienta interna de cola de desarrollo (`tools/dev-runner/`)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** antes de iniciar la Fase 0.5 se necesita automatizar de forma segura y repetible la ejecución de tareas de desarrollo previamente especificadas y autorizadas alternando Antigravity CLI (`agy` 1.5.32) y Codex CLI (`codex` 0.178.0), sin acoplar el núcleo de UAO ni introducir dependencias externas ni construir un segundo orquestador completo.
+
+**Decisión:**
+
+- **Aislamiento total del producto:** ubicar el runner en `tools/dev-runner/` con su propio `tsconfig.json` (`outDir: dist-dev-runner/`) y cero dependencias de runtime. El artefacto `dist/`, el núcleo `src/` y las 129 pruebas de `tests/` permanecen intactos. El estado temporal, locks, checkpoints y resultados se almacenan en `tools/dev-runner/.runtime/` (excluido de Git).
+- **Adaptadores mínimos sobre capacidades CLI reales verificadas:**
+  - `AntigravityCliAdapter`: usa `agy -p <prompt> --output-format json --sandbox --disable-slash-commands --mode <accept-edits|plan> --model <id> --effort <level> [--conversation <id>]`, consulta cuota mediante `agy usage --json` y compacta sesiones inactivas mediante `agy conversations compact --yes <id>` solo al superar un umbral de tokens configurable.
+  - `CodexCliAdapter`: usa `codex exec --json -C <cwd> -s <workspace-write|read-only> -m <id> -c model_reasoning_effort="<level>" -` (prompt por stdin) y `codex exec resume --json ... <session_id> -`. Dado que `codex` 0.178.0 no ofrece consulta previa de cuota ni compactación headless, la cuota se declara `unknown` hasta detectar un error de cuota confirmado y la gestión de contexto largo usa sesiones nuevas a partir de checkpoints.
+- **Seguridad y control determinista:**
+  - Escritor único garantizado por bloqueo en memoria más lockfile atómico (`writer.lock` con comprobación de PID vivo) y bloqueo de invocaciones recursivas (`UAO_DEV_RUNNER_ACTIVE=1`).
+  - Rechazo estricto de rama `main`/`master`, flags YOLO (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `danger-full-access`), rutas externas/Runehalo y comandos arbitrarios procedentes de salida de agentes.
+  - Validación independiente tras cada turno mediante comandos fijos autorizados (`git diff --check`, `npm run build`, `npm run typecheck`, `npm test`), comprobación de alcance, verificación de integridad SHA-256 de archivos protegidos del runner/checks, escaneo lineal de secretos, preservación de la línea base de 129 pruebas y revisión independiente en modo de solo lectura cuando esté habilitada.
+- **Cuotas, checkpoints y métricas observables:**
+  - Diferenciación explícita entre `quota_exhausted`, `auth_failure`, `security_denial`, `timeout`, `cancelled`, `malformed_output`, `execution_error` y `validation_failed`.
+  - Máximo un cambio automático de proveedor por tarea únicamente ante cuota agotada confirmada, siempre desde un checkpoint estructurado sin secretos ni transcripciones completas; pausa automática de la cola si ambos proveedores están agotados.
+  - Máximo dos intentos correctivos ante fallo de validación antes de marcar la tarea como `failed` y bloquear sus dependientes.
+  - Métricas estrictamente observables distinguiendo `null` (desconocido) de `0`, sin estimaciones de coste ni ahorro.
+
+**Consecuencias:**
+
+- Se dispone de un prototipo interno comprobado mediante procesos simulados (`tools/dev-runner/tests/`) que valida en la práctica patrones reutilizables para futuras fases (0.5 y 0.6) sin adelantarlas ni contaminar `src/`.
+- Antes de ejecutar una cola real, el propietario debe verificar los identificadores exactos de modelos instalados (`agy models` y configuración local de Codex) y marcar explícitamente `authorized: true` en cada tarea.
+- Las limitaciones de consulta de cuota de `codex` 0.178.0 y de `agy usage --json` en entornos sin red/escritura quedan explícitamente declaradas como `unknown` en lugar de inventar porcentajes.

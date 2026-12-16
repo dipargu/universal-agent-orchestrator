@@ -8,13 +8,13 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 - Objetivo de producto: plataforma universal de orquestación multiagente, agnóstica de proveedor, diferenciada por **maximizar la calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
 - Meta de entrega: **Hack Club Clanker** — MVP funcional, open source y con demo web pública antes del **31 de diciembre de 2026**, con presupuesto adicional de **0 €**.
 - Entornos de trabajo: Windows y Linux (Node.js >= 22, bajo consumo de recursos).
-- Fase actual: **0.4-A completada y validada** (commit `e030ee9`: `build`, `typecheck` y 80 comprobaciones satisfactorias). Siguiente fase planificada: **0.4-B — Correcciones de seguridad pendientes** (pendiente de autorización explícita antes de modificar código).
+- Fase actual: **0.4-B completada y validada** (`build`, `typecheck` y 129 pruebas en 29 suites). Siguiente fase planificada: **0.5 — Contexto compartido y detección de trabajo redundante** (pendiente de autorización explícita antes de modificar código del producto).
 
 ## 2. Reglas de alcance
 
 Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 
-- No iniciar fases ni funcionalidades no autorizadas (0.4-B a 1.0-MVP ni elementos Post-MVP como SQLite, MCP, scheduler avanzado o FreeLLMAPI).
+- No iniciar fases ni funcionalidades no autorizadas (0.5 a 1.0-MVP ni elementos Post-MVP como SQLite, MCP, scheduler avanzado o FreeLLMAPI).
 - No integrar proveedores reales ni instalar dependencias sin autorización expresa.
 - No solicitar claves API ni usar modelos o servicios de pago (presupuesto adicional de 0 €).
 - No inventar funcionalidades implementadas ni métricas.
@@ -33,6 +33,17 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 - **Reutilización de contexto y caché:** evitar lecturas e investigaciones duplicadas.
 - **Eficiencia con calidad:** maximizar la calidad por token consumido sin sacrificar rigor técnico.
 - **Presupuesto adicional:** 0 €.
+
+## 2.2 Reglas de ejecución de la cola interna (`tools/dev-runner/`)
+
+- La cola interna es una herramienta de desarrollo en `tools/dev-runner/`, separada del núcleo (`src/`) y sin dependencias de runtime.
+- Solo ejecuta tareas previamente especificadas y marcadas con `authorized: true`; nunca genera ni autoriza tareas de forma autónoma.
+- Mantiene un único escritor activo (bloqueo en memoria + `writer.lock`) y prohíbe invocaciones recursivas (`UAO_DEV_RUNNER_ACTIVE=1`) o delegaciones entre agentes.
+- Rechaza ejecutarse en `main`/`master` o fuera de la rama esperada; mantiene siempre el sandbox de las CLI sin flags YOLO ni `sudo`.
+- El informe de éxito del agente nunca basta por sí solo: cada tarea pasa validación independiente (`git diff --check`, `npm run build`, `npm run typecheck`, `npm test`, alcance, integridad SHA-256 de archivos protegidos, secretos y revisión independiente en modo solo lectura cuando esté configurada).
+- Ante agotamiento de cuota confirmado, guarda checkpoint y permite como máximo **un cambio automático de proveedor por tarea** si el proveedor alternativo está autorizado; si ambos están agotados, pausa la cola. Si la cuota no es verificable, se declara `unknown` sin inventar porcentajes ni activar créditos de pago.
+- Ante fallos de validación, guarda checkpoint y permite un máximo de **dos intentos correctivos** antes de detener la tarea y bloquear sus dependientes.
+- Nunca ejecuta `git commit`, `git push`, `git merge` ni eliminación de ramas automáticamente.
 
 ## 3. Stack y convenciones
 

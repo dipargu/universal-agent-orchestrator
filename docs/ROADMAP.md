@@ -86,6 +86,8 @@ Completado en **Fases 0.4-B4 a 0.4-B6 — Remediación de seguridad tras revisi�
 
 **Criterio de salida:** cumplido (`build`, `typecheck` y 129 pruebas en verde). Siguiente fase planificada (requiere autorización explícita): **Fase 0.5**.
 
+> **Nota sobre tooling interno:** `tools/dev-runner/` es una herramienta interna de desarrollo para automatizar colas de tareas previamente autorizadas mediante Antigravity CLI y Codex CLI. Vive separada de `src/`, no añade dependencias de runtime y **no** constituye una funcionalidad terminada del producto ni un avance de la Fase 0.5 o 0.6.
+
 ### Fase 0.5 — Contexto compartido y detección de trabajo redundante
 
 **Objetivo:** materializar la propuesta de valor de UAO (calidad por token consumido) dentro del núcleo.
