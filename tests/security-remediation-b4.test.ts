@@ -1282,6 +1282,194 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     assert.notEqual(entryA.policyId, entryB.policyId);
   });
 
+  it("distingue el alcance por operación y evita colisiones con identificadores all/new/singleton (0.4-B6)", async () => {
+    const engine = createFixture([]);
+
+    // 1. Creación sin id explícito -> singleton "new".
+    engine.createTask(HOST_SUBJECT, { description: "Autogenerada sin id" });
+
+    // 2. Entidades cuyos IDs colisionan con identificadores predefinidos ("all", "new", "execution", "permissions", "task").
+    engine.registerProvider(HOST_SUBJECT, {
+      id: "all",
+      name: "Proveedor llamado all",
+      async execute(task, agent) {
+        return validSuccess(task.id, "ok-all", agent.id);
+      },
+    });
+    engine.providerRegistry.get(HOST_SUBJECT, "all");
+    engine.providerRegistry.list(HOST_SUBJECT);
+
+    engine.registerAgent(HOST_SUBJECT, {
+      id: "all",
+      name: "Agente llamado all",
+      providerId: "all",
+      role: "worker",
+      tier: "free",
+      enabled: true,
+    });
+    engine.agentRegistry.get(HOST_SUBJECT, "all");
+    engine.agentRegistry.list(HOST_SUBJECT);
+
+    engine.createTask(HOST_SUBJECT, { id: "all", description: "Tarea llamada all" });
+    engine.queueTask(HOST_SUBJECT, "all", "all");
+    await engine.startTask(HOST_SUBJECT, "all");
+    engine.getTask(HOST_SUBJECT, "all");
+    engine.getResult(HOST_SUBJECT, "all");
+    engine.taskRegistry.list(HOST_SUBJECT);
+
+    engine.createTask(HOST_SUBJECT, { id: "new", description: "Tarea llamada new" });
+    engine.queueTask(HOST_SUBJECT, "new", "all");
+    await engine.startTask(HOST_SUBJECT, "new");
+    engine.getTask(HOST_SUBJECT, "new");
+    engine.getResult(HOST_SUBJECT, "new");
+
+    engine.createTask(HOST_SUBJECT, {
+      id: "execution",
+      description: "Tarea llamada execution",
+    });
+    engine.cancelTask(HOST_SUBJECT, "execution");
+    engine.getTask(HOST_SUBJECT, "permissions");
+    engine.getTask(HOST_SUBJECT, "task");
+
+    engine.subscribe(HOST_SUBJECT, () => {});
+    engine.getExecutionState(HOST_SUBJECT);
+
+    const entries = engine.auditLog.list(AUDITOR_SUBJECT);
+    const opaqueEntityPattern = /^opaque:entity:[0-9a-f]{16}$/;
+
+    // Colecciones y singletons predefinidos se clasifican correctamente y conservan su identificador seguro.
+    for (const [action, expectedId] of [
+      ["provider.list", "all"],
+      ["agent.list", "all"],
+      ["task.list", "all"],
+    ] as const) {
+      const entry = entries.find((item) => item.action === action);
+      assert.ok(entry !== undefined, `Falta entrada para ${action}`);
+      assert.equal(entry.resourceScope, "collection");
+      assert.equal(entry.resource.id, expectedId);
+    }
+
+    for (const [action, expectedId] of [
+      ["task.create", "new"],
+      ["event.subscribe", "task"],
+      ["system.read", "execution"],
+      ["audit.read", "permissions"],
+    ] as const) {
+      const entry = entries.find(
+        (item) => item.action === action && item.resourceScope === "singleton",
+      );
+      assert.ok(entry !== undefined, `Falta singleton para ${action}`);
+      assert.equal(entry.resource.id, expectedId);
+    }
+
+    // Ninguna operación de entidad almacena "all", "new", "execution", "permissions" ni "task" en claro.
+    const entityEntries = entries.filter(
+      (entry) =>
+        entry.action !== "provider.list" &&
+        entry.action !== "agent.list" &&
+        entry.action !== "task.list" &&
+        entry.action !== "event.subscribe" &&
+        entry.action !== "system.read" &&
+        entry.action !== "audit.read" &&
+        !(entry.action === "task.create" && entry.resourceScope === "singleton"),
+    );
+    assert.ok(entityEntries.length > 0);
+    for (const entry of entityEntries) {
+      assert.equal(
+        entry.resourceScope,
+        "entity",
+        `La operación ${entry.action} sobre entidad debe clasificarse como entity`,
+      );
+      assert.match(
+        entry.resource.id,
+        opaqueEntityPattern,
+        `La operación ${entry.action} no debe exponer resource.id en claro: ${entry.resource.id}`,
+      );
+    }
+
+    // Correlación exacta task <-> result para las tareas con id "all" y "new".
+    const taskEntityCreates = entries.filter(
+      (entry) => entry.action === "task.create" && entry.resourceScope === "entity",
+    );
+    assert.equal(taskEntityCreates.length, 3); // "all", "new", "execution"
+    const [allCreate, newCreate, execCreate] = taskEntityCreates;
+    assert.ok(allCreate && newCreate && execCreate);
+
+    const allResultRead = entries.find(
+      (entry) =>
+        entry.action === "result.read" &&
+        entry.resource.id === allCreate.resource.id,
+    );
+    const newResultRead = entries.find(
+      (entry) =>
+        entry.action === "result.read" &&
+        entry.resource.id === newCreate.resource.id,
+    );
+    const execCancel = entries.find(
+      (entry) =>
+        entry.action === "task.cancel" &&
+        entry.resource.id === execCreate.resource.id,
+    );
+    assert.ok(allResultRead !== undefined);
+    assert.ok(newResultRead !== undefined);
+    assert.ok(execCancel !== undefined);
+    assert.notEqual(allCreate.resource.id, newCreate.resource.id);
+    assert.notEqual(newCreate.resource.id, execCreate.resource.id);
+
+    // Validación estricta directa en PermissionAuditLog.record frente a alcances/tipos incompatibles.
+    const log = new PermissionAuditLog();
+    const makeDecision = (
+      action: string,
+      type: PermissionDecision["resource"]["type"],
+      id: string,
+    ): PermissionDecision => ({
+      allowed: true,
+      effect: "allow",
+      reasonCode: "explicit-allow",
+      reason: "ok",
+      policyId: "allow-op",
+      subjectId: "operator:test",
+      action,
+      resource: { type, id },
+      evaluatedAt: T0,
+    });
+
+    // Positivo directo: task.read sobre "all" y "new" siempre produce entity opaco.
+    const directReadAll = log.record(makeDecision("task.read", "task", "all"), "operator");
+    const directResultAll = log.record(
+      makeDecision("result.read", "result", "all"),
+      "operator",
+    );
+    const directReadNew = log.record(makeDecision("task.read", "task", "new"), "operator");
+    const directCreateExplicitNew = log.record(
+      makeDecision("task.create", "task", "new"),
+      "operator",
+      "entity",
+    );
+    assert.equal(directReadAll.resourceScope, "entity");
+    assert.equal(directResultAll.resourceScope, "entity");
+    assert.equal(directReadAll.resource.id, directResultAll.resource.id);
+    assert.equal(directReadNew.resourceScope, "entity");
+    assert.equal(directCreateExplicitNew.resourceScope, "entity");
+    assert.equal(directReadNew.resource.id, directCreateExplicitNew.resource.id);
+
+    // Negativo directo: rechaza alcances, tipos o identificadores predefinidos incoherentes.
+    const invalidScopeCases: Array<() => unknown> = [
+      () => log.record(makeDecision("task.read", "task", "all"), "operator", "collection"),
+      () => log.record(makeDecision("task.read", "task", "new"), "operator", "singleton"),
+      () => log.record(makeDecision("task.list", "task", "all"), "operator", "entity"),
+      () => log.record(makeDecision("task.list", "task", "custom"), "operator", "collection"),
+      () => log.record(makeDecision("system.read", "system", "other"), "operator", "singleton"),
+      () => log.record(makeDecision("task.create", "task", "custom"), "operator", "singleton"),
+      () => log.record(makeDecision("task.create", "task", "all"), "operator", "collection"),
+      () => log.record(makeDecision("task.read", "result", "task-1"), "operator", "entity"),
+      () => log.record(makeDecision("task.read", "task", "task-1"), "operator", "bogus" as never),
+    ];
+    for (const invalidCall of invalidScopeCases) {
+      assert.throws(invalidCall, TypeError);
+    }
+  });
+
   it("rechaza decisiones con categorías/acciones no predefinidas o incoherentes y descarta campos extra en PermissionAuditLog", () => {
     const log = new PermissionAuditLog();
 

@@ -2,6 +2,7 @@ import type {
   Action,
   Agent,
   AgentId,
+  AuditResourceScope,
   PermissionAuditEntry,
   PermissionAuditSnapshot,
   ProviderId,
@@ -25,6 +26,7 @@ export interface ReadAuthorizer {
     subject: Subject,
     action: Action,
     resource: Resource,
+    resourceScope: AuditResourceScope,
   ) => Subject;
   readonly isAllowed: (
     subject: Subject,
@@ -69,19 +71,24 @@ export function toReadonlyTaskRegistry(
   return Object.freeze({
     get: (subject: Subject, id: TaskId): Task | undefined => {
       assertValidIdentifier(id, "Task id");
-      authorizer.authorize(subject, "task.read", { type: "task", id });
+      authorizer.authorize(subject, "task.read", { type: "task", id }, "entity");
       return registry.get(id);
     },
     has: (subject: Subject, id: TaskId): boolean => {
       assertValidIdentifier(id, "Task id");
-      authorizer.authorize(subject, "task.read", { type: "task", id });
+      authorizer.authorize(subject, "task.read", { type: "task", id }, "entity");
       return registry.has(id);
     },
     list: (subject: Subject): readonly Task[] => {
-      const caller = authorizer.authorize(subject, "task.list", {
-        type: "task",
-        id: "all",
-      });
+      const caller = authorizer.authorize(
+        subject,
+        "task.list",
+        {
+          type: "task",
+          id: "all",
+        },
+        "collection",
+      );
       return Object.freeze(
         registry
           .list()
@@ -94,10 +101,15 @@ export function toReadonlyTaskRegistry(
       );
     },
     listByStatus: (subject: Subject, status: TaskStatus): readonly Task[] => {
-      const caller = authorizer.authorize(subject, "task.list", {
-        type: "task",
-        id: "all",
-      });
+      const caller = authorizer.authorize(
+        subject,
+        "task.list",
+        {
+          type: "task",
+          id: "all",
+        },
+        "collection",
+      );
       return Object.freeze(
         registry
           .listByStatus(status)
@@ -120,19 +132,34 @@ export function toReadonlyAgentRegistry(
   return Object.freeze({
     get: (subject: Subject, id: AgentId): Agent | undefined => {
       assertValidIdentifier(id, "Agent id");
-      authorizer.authorize(subject, "agent.read", { type: "agent", id });
+      authorizer.authorize(
+        subject,
+        "agent.read",
+        { type: "agent", id },
+        "entity",
+      );
       return registry.get(id);
     },
     has: (subject: Subject, id: AgentId): boolean => {
       assertValidIdentifier(id, "Agent id");
-      authorizer.authorize(subject, "agent.read", { type: "agent", id });
+      authorizer.authorize(
+        subject,
+        "agent.read",
+        { type: "agent", id },
+        "entity",
+      );
       return registry.has(id);
     },
     list: (subject: Subject): readonly Agent[] => {
-      const caller = authorizer.authorize(subject, "agent.list", {
-        type: "agent",
-        id: "all",
-      });
+      const caller = authorizer.authorize(
+        subject,
+        "agent.list",
+        {
+          type: "agent",
+          id: "all",
+        },
+        "collection",
+      );
       return Object.freeze(
         registry
           .list()
@@ -158,19 +185,34 @@ export function toReadonlyProviderRegistry(
   return Object.freeze({
     get: (subject: Subject, id: ProviderId): ProviderSummary | undefined => {
       assertValidIdentifier(id, "Provider id");
-      authorizer.authorize(subject, "provider.read", { type: "provider", id });
+      authorizer.authorize(
+        subject,
+        "provider.read",
+        { type: "provider", id },
+        "entity",
+      );
       return registry.getSummary(id);
     },
     has: (subject: Subject, id: ProviderId): boolean => {
       assertValidIdentifier(id, "Provider id");
-      authorizer.authorize(subject, "provider.read", { type: "provider", id });
+      authorizer.authorize(
+        subject,
+        "provider.read",
+        { type: "provider", id },
+        "entity",
+      );
       return registry.has(id);
     },
     list: (subject: Subject): readonly ProviderSummary[] => {
-      const caller = authorizer.authorize(subject, "provider.list", {
-        type: "provider",
-        id: "all",
-      });
+      const caller = authorizer.authorize(
+        subject,
+        "provider.list",
+        {
+          type: "provider",
+          id: "all",
+        },
+        "collection",
+      );
       return Object.freeze(
         registry
           .listSummaries()
@@ -192,17 +234,27 @@ export function toReadonlyPermissionAuditLog(
 ): ReadonlyPermissionAuditLog {
   return Object.freeze({
     list: (subject: Subject): readonly PermissionAuditEntry[] => {
-      authorizer.authorize(subject, "audit.read", {
-        type: "audit",
-        id: "permissions",
-      });
+      authorizer.authorize(
+        subject,
+        "audit.read",
+        {
+          type: "audit",
+          id: "permissions",
+        },
+        "singleton",
+      );
       return auditLog.list();
     },
     snapshot: (subject: Subject): PermissionAuditSnapshot => {
-      authorizer.authorize(subject, "audit.read", {
-        type: "audit",
-        id: "permissions",
-      });
+      authorizer.authorize(
+        subject,
+        "audit.read",
+        {
+          type: "audit",
+          id: "permissions",
+        },
+        "singleton",
+      );
       return auditLog.snapshot();
     },
   });

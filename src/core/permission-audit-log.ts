@@ -58,34 +58,138 @@ const AUDIT_REASON_CODES: ReadonlySet<PermissionDecisionReason> =
     "default-deny",
   ]);
 
+const AUDIT_RESOURCE_SCOPES: ReadonlySet<AuditResourceScope> =
+  new Set<AuditResourceScope>(["entity", "collection", "singleton"]);
+
+type AuditActionSpec =
+  | {
+      readonly category: AuditActionCategory;
+      readonly resourceType: ResourceType;
+      readonly kind: "entity";
+    }
+  | {
+      readonly category: AuditActionCategory;
+      readonly resourceType: ResourceType;
+      readonly kind: "collection";
+      readonly fixedResourceId: "all";
+    }
+  | {
+      readonly category: AuditActionCategory;
+      readonly resourceType: ResourceType;
+      readonly kind: "singleton";
+      readonly fixedResourceId: "task" | "permissions" | "execution";
+    }
+  | {
+      readonly category: AuditActionCategory;
+      readonly resourceType: "task";
+      readonly kind: "task-create";
+      readonly singletonResourceId: "new";
+    };
+
+const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
+  Action,
+  AuditActionSpec
+>([
+  [
+    "provider.register",
+    { category: "mutate", resourceType: "provider", kind: "entity" },
+  ],
+  [
+    "provider.read",
+    { category: "read", resourceType: "provider", kind: "entity" },
+  ],
+  [
+    "provider.list",
+    {
+      category: "list",
+      resourceType: "provider",
+      kind: "collection",
+      fixedResourceId: "all",
+    },
+  ],
+  [
+    "agent.register",
+    { category: "mutate", resourceType: "agent", kind: "entity" },
+  ],
+  ["agent.read", { category: "read", resourceType: "agent", kind: "entity" }],
+  [
+    "agent.list",
+    {
+      category: "list",
+      resourceType: "agent",
+      kind: "collection",
+      fixedResourceId: "all",
+    },
+  ],
+  [
+    "task.create",
+    {
+      category: "mutate",
+      resourceType: "task",
+      kind: "task-create",
+      singletonResourceId: "new",
+    },
+  ],
+  ["task.queue", { category: "mutate", resourceType: "task", kind: "entity" }],
+  ["task.start", { category: "mutate", resourceType: "task", kind: "entity" }],
+  ["task.cancel", { category: "mutate", resourceType: "task", kind: "entity" }],
+  ["task.read", { category: "read", resourceType: "task", kind: "entity" }],
+  [
+    "task.list",
+    {
+      category: "list",
+      resourceType: "task",
+      kind: "collection",
+      fixedResourceId: "all",
+    },
+  ],
+  ["result.read", { category: "read", resourceType: "result", kind: "entity" }],
+  [
+    "event.subscribe",
+    {
+      category: "event",
+      resourceType: "event",
+      kind: "singleton",
+      fixedResourceId: "task",
+    },
+  ],
+  [
+    "audit.read",
+    {
+      category: "audit",
+      resourceType: "audit",
+      kind: "singleton",
+      fixedResourceId: "permissions",
+    },
+  ],
+  [
+    "system.read",
+    {
+      category: "system",
+      resourceType: "system",
+      kind: "singleton",
+      fixedResourceId: "execution",
+    },
+  ],
+  [
+    "system.recover",
+    {
+      category: "system",
+      resourceType: "system",
+      kind: "singleton",
+      fixedResourceId: "execution",
+    },
+  ],
+]);
+
 /** Mapa predefinido de acciones permitidas en auditoría a sus categorías seguras. */
 export const AUDIT_ACTION_CATEGORIES: ReadonlyMap<Action, AuditActionCategory> =
-  new Map<Action, AuditActionCategory>([
-    ["provider.register", "mutate"],
-    ["provider.read", "read"],
-    ["provider.list", "list"],
-    ["agent.register", "mutate"],
-    ["agent.read", "read"],
-    ["agent.list", "list"],
-    ["task.create", "mutate"],
-    ["task.queue", "mutate"],
-    ["task.start", "mutate"],
-    ["task.cancel", "mutate"],
-    ["task.read", "read"],
-    ["task.list", "list"],
-    ["result.read", "read"],
-    ["event.subscribe", "event"],
-    ["audit.read", "audit"],
-    ["system.read", "system"],
-    ["system.recover", "system"],
-  ]);
-
-const AUDIT_SINGLETON_RESOURCES: ReadonlySet<string> = new Set([
-  "task:new",
-  "event:task",
-  "audit:permissions",
-  "system:execution",
-]);
+  new Map<Action, AuditActionCategory>(
+    Array.from(AUDIT_ACTION_SPECS.entries(), ([action, spec]) => [
+      action,
+      spec.category,
+    ]),
+  );
 
 /** Valida el límite de entradas configurado para auditoría en memoria. */
 export function assertValidMaxAuditEntries(
@@ -108,17 +212,78 @@ type OpaqueRefNamespace = "subject" | "entity" | "policy";
 
 const OPAQUE_REF_HEX_LENGTH = 16;
 
-function classifyResourceScope(
-  type: ResourceType,
-  id: string,
+function resolveResourceScope(
+  spec: AuditActionSpec,
+  resourceType: ResourceType,
+  rawResourceId: string,
+  explicitScope?: AuditResourceScope,
 ): AuditResourceScope {
-  if (id === "all") {
-    return "collection";
+  if (resourceType !== spec.resourceType) {
+    throw new TypeError(
+      "PermissionAuditLog resource.type does not match action.",
+    );
   }
-  if (AUDIT_SINGLETON_RESOURCES.has(`${type}:${id}`)) {
-    return "singleton";
+  if (
+    explicitScope !== undefined &&
+    (typeof explicitScope !== "string" ||
+      !AUDIT_RESOURCE_SCOPES.has(explicitScope))
+  ) {
+    throw new TypeError("PermissionAuditLog resourceScope is invalid.");
   }
-  return "entity";
+
+  switch (spec.kind) {
+    case "entity":
+      if (explicitScope !== undefined && explicitScope !== "entity") {
+        throw new TypeError(
+          "PermissionAuditLog entity action requires entity resourceScope.",
+        );
+      }
+      return "entity";
+    case "collection":
+      if (rawResourceId !== spec.fixedResourceId) {
+        throw new TypeError(
+          "PermissionAuditLog collection action requires predefined collection resource.",
+        );
+      }
+      if (explicitScope !== undefined && explicitScope !== "collection") {
+        throw new TypeError(
+          "PermissionAuditLog collection action requires collection resourceScope.",
+        );
+      }
+      return "collection";
+    case "singleton":
+      if (rawResourceId !== spec.fixedResourceId) {
+        throw new TypeError(
+          "PermissionAuditLog singleton action requires predefined singleton resource.",
+        );
+      }
+      if (explicitScope !== undefined && explicitScope !== "singleton") {
+        throw new TypeError(
+          "PermissionAuditLog singleton action requires singleton resourceScope.",
+        );
+      }
+      return "singleton";
+    case "task-create":
+      if (explicitScope === "collection") {
+        throw new TypeError(
+          "PermissionAuditLog task.create cannot use collection resourceScope.",
+        );
+      }
+      if (explicitScope === "singleton") {
+        if (rawResourceId !== spec.singletonResourceId) {
+          throw new TypeError(
+            "PermissionAuditLog task.create singleton requires predefined resource.",
+          );
+        }
+        return "singleton";
+      }
+      if (explicitScope === "entity") {
+        return "entity";
+      }
+      return rawResourceId === spec.singletonResourceId
+        ? "singleton"
+        : "entity";
+  }
 }
 
 function requireOwnField(
@@ -178,6 +343,7 @@ export class PermissionAuditLog {
   record(
     decision: PermissionDecision,
     subjectKind: SubjectKind,
+    explicitResourceScope?: AuditResourceScope,
   ): PermissionAuditEntry {
     assertSafePlainObject(decision, "PermissionAuditLog decision");
     if (
@@ -209,13 +375,14 @@ export class PermissionAuditLog {
       "action",
       "PermissionAuditLog action",
     );
-    const actionCategory =
+    const actionSpec =
       typeof rawAction === "string"
-        ? AUDIT_ACTION_CATEGORIES.get(rawAction)
+        ? AUDIT_ACTION_SPECS.get(rawAction)
         : undefined;
-    if (typeof rawAction !== "string" || actionCategory === undefined) {
+    if (typeof rawAction !== "string" || actionSpec === undefined) {
       throw new TypeError("PermissionAuditLog action is not a predefined safe action.");
     }
+    const actionCategory = actionSpec.category;
 
     const rawResource = requireOwnField(
       decision as unknown as Record<string, unknown>,
@@ -242,7 +409,12 @@ export class PermissionAuditLog {
       "PermissionAuditLog resource.id",
     );
     assertValidIdentifier(rawResourceId, "PermissionAuditLog resource.id");
-    const resourceScope = classifyResourceScope(resourceType, rawResourceId);
+    const resourceScope = resolveResourceScope(
+      actionSpec,
+      resourceType,
+      rawResourceId,
+      explicitResourceScope,
+    );
     const resourceId =
       resourceScope === "entity"
         ? this.#toOpaqueRef("entity", rawResourceId)

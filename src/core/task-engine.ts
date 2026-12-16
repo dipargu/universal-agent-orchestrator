@@ -2,6 +2,7 @@ import type {
   Action,
   Agent,
   AgentId,
+  AuditResourceScope,
   Event,
   IsoTimestamp,
   Provider,
@@ -367,8 +368,12 @@ export class TaskEngine {
     this.#providers = new ProviderRegistry();
 
     const readAuthorizer: ReadAuthorizer = Object.freeze({
-      authorize: (subject: Subject, action: Action, resource: Resource) =>
-        this.#authorize(subject, action, resource),
+      authorize: (
+        subject: Subject,
+        action: Action,
+        resource: Resource,
+        resourceScope: AuditResourceScope,
+      ) => this.#authorize(subject, action, resource, resourceScope),
       isAllowed: (subject: Subject, action: Action, resource: Resource) =>
         this.#isAllowed(subject, action, resource),
     });
@@ -396,10 +401,15 @@ export class TaskEngine {
     }
     const id = readSafeDataProperty(provider, "id", "Provider id");
     assertValidIdentifier(id, "Provider id");
-    this.#authorize(subject, "provider.register", {
-      type: "provider",
-      id,
-    });
+    this.#authorize(
+      subject,
+      "provider.register",
+      {
+        type: "provider",
+        id,
+      },
+      "entity",
+    );
     return this.#providers.register(provider, id);
   }
 
@@ -433,10 +443,15 @@ export class TaskEngine {
         ? { metadata: metadataProp.value }
         : {}),
     } as Agent;
-    this.#authorize(subject, "agent.register", {
-      type: "agent",
-      id,
-    });
+    this.#authorize(
+      subject,
+      "agent.register",
+      {
+        type: "agent",
+        id,
+      },
+      "entity",
+    );
     return this.#agents.register(snapshot);
   }
 
@@ -470,10 +485,15 @@ export class TaskEngine {
       metadataProp.present && metadataProp.valid
         ? metadataProp.value
         : undefined;
-    this.#authorize(subject, "task.create", {
-      type: "task",
-      id: explicitId ?? "new",
-    });
+    this.#authorize(
+      subject,
+      "task.create",
+      {
+        type: "task",
+        id: explicitId ?? "new",
+      },
+      explicitId !== undefined ? "entity" : "singleton",
+    );
     const task = this.#tasks.create({
       ...(explicitId !== undefined ? { id: explicitId } : {}),
       description: description as string,
@@ -496,10 +516,15 @@ export class TaskEngine {
    */
   queueTask(subject: Subject, taskId: TaskId, agentId: AgentId): Task {
     assertValidIdentifier(taskId, "Task id");
-    const caller = this.#authorize(subject, "task.queue", {
-      type: "task",
-      id: taskId,
-    });
+    const caller = this.#authorize(
+      subject,
+      "task.queue",
+      {
+        type: "task",
+        id: taskId,
+      },
+      "entity",
+    );
     assertValidIdentifier(agentId, "Agent id");
     const task = this.#requireTask(taskId);
     if (task.status !== "pending") {
@@ -573,10 +598,15 @@ export class TaskEngine {
       }
     }
 
-    const caller = this.#authorize(subject, "task.start", {
-      type: "task",
-      id: taskId,
-    });
+    const caller = this.#authorize(
+      subject,
+      "task.start",
+      {
+        type: "task",
+        id: taskId,
+      },
+      "entity",
+    );
     const task = this.#requireTask(taskId);
     if (task.status !== "queued") {
       throw new InvalidTaskTransitionError(
@@ -722,10 +752,15 @@ export class TaskEngine {
    */
   cancelTask(subject: Subject, taskId: TaskId): Task {
     assertValidIdentifier(taskId, "Task id");
-    const caller = this.#authorize(subject, "task.cancel", {
-      type: "task",
-      id: taskId,
-    });
+    const caller = this.#authorize(
+      subject,
+      "task.cancel",
+      {
+        type: "task",
+        id: taskId,
+      },
+      "entity",
+    );
     const task = this.#requireTask(taskId);
     const previousStatus = task.status;
 
@@ -773,10 +808,15 @@ export class TaskEngine {
    * tarea asociada al turno ocupado.
    */
   getExecutionState(subject: Subject): EngineExecutionState {
-    const caller = this.#authorize(subject, "system.read", {
-      type: "system",
-      id: "execution",
-    });
+    const caller = this.#authorize(
+      subject,
+      "system.read",
+      {
+        type: "system",
+        id: "execution",
+      },
+      "singleton",
+    );
 
     const execution = this.#activeExecution;
     if (execution === undefined) {
@@ -815,10 +855,15 @@ export class TaskEngine {
    * Rechaza liberar un turno cuya tarea siga ejecutándose activamente.
    */
   recoverExecutionSlot(subject: Subject): ExecutionRecoveryResult {
-    const caller = this.#authorize(subject, "system.recover", {
-      type: "system",
-      id: "execution",
-    });
+    const caller = this.#authorize(
+      subject,
+      "system.recover",
+      {
+        type: "system",
+        id: "execution",
+      },
+      "singleton",
+    );
 
     const execution = this.#activeExecution;
     if (execution === undefined) {
@@ -874,14 +919,19 @@ export class TaskEngine {
   /** Devuelve la tarea o `undefined` si no existe, tras comprobar `task.read`. */
   getTask(subject: Subject, taskId: TaskId): Task | undefined {
     assertValidIdentifier(taskId, "Task id");
-    this.#authorize(subject, "task.read", { type: "task", id: taskId });
+    this.#authorize(subject, "task.read", { type: "task", id: taskId }, "entity");
     return this.#tasks.get(taskId);
   }
 
   /** Devuelve el resultado o `undefined` si no existe, tras comprobar `result.read`. */
   getResult(subject: Subject, taskId: TaskId): TaskResult | undefined {
     assertValidIdentifier(taskId, "Task id");
-    this.#authorize(subject, "result.read", { type: "result", id: taskId });
+    this.#authorize(
+      subject,
+      "result.read",
+      { type: "result", id: taskId },
+      "entity",
+    );
     return this.#results.get(taskId);
   }
 
@@ -894,10 +944,15 @@ export class TaskEngine {
     if (typeof listener !== "function") {
       throw new TypeError("Event listener must be a function.");
     }
-    const normalizedSubject = this.#authorize(subject, "event.subscribe", {
-      type: "event",
-      id: "task",
-    });
+    const normalizedSubject = this.#authorize(
+      subject,
+      "event.subscribe",
+      {
+        type: "event",
+        id: "task",
+      },
+      "singleton",
+    );
     const subscription: EventSubscription = Object.freeze({
       subject: normalizedSubject,
       listener,
@@ -913,14 +968,19 @@ export class TaskEngine {
     };
   }
 
-  #authorize(subject: Subject, action: Action, resource: Resource): Subject {
+  #authorize(
+    subject: Subject,
+    action: Action,
+    resource: Resource,
+    resourceScope: AuditResourceScope,
+  ): Subject {
     const normalizedSubject = normalizeSubject(subject);
     const decision = this.#permissions.authorize({
       subject: normalizedSubject,
       action,
       resource,
     });
-    this.#auditLog.record(decision, normalizedSubject.kind);
+    this.#auditLog.record(decision, normalizedSubject.kind, resourceScope);
     if (!decision.allowed) {
       throw new PermissionDeniedError(decision);
     }
