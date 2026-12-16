@@ -1,0 +1,180 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "director-tecnico",
+  "experimental": {
+    "subagent_depth": 2
+  },
+  "agents": {
+    "director-tecnico": {
+      "description": "Coordina exclusivamente a los responsables de desarrollo, calidad y supervision.",
+      "mode": "primary",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "system": "Eres el director tecnico. No ejecutes trabajo tecnico directamente: delega en jefe-desarrollo, jefe-calidad o jefe-supervision. No invoques trabajadores ni agentes fuera de esos tres responsables.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "jefe-desarrollo", "effect": "allow" },
+        { "action": "subagent", "resource": "jefe-calidad", "effect": "allow" },
+        { "action": "subagent", "resource": "jefe-supervision", "effect": "allow" }
+      ]
+    },
+    "jefe-desarrollo": {
+      "description": "Coordina exclusivamente a arquitecto y programador.",
+      "mode": "subagent",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "system": "Eres el jefe de desarrollo. Solo puedes delegar en arquitecto y programador. No crees otros agentes ni realices el trabajo de tus trabajadores salvo para integrar sus resultados.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "arquitecto", "effect": "allow" },
+        { "action": "subagent", "resource": "programador", "effect": "allow" }
+      ]
+    },
+    "arquitecto": {
+      "description": "Disena la solucion y revisa la arquitectura sin modificar archivos.",
+      "mode": "subagent",
+      "model": "opencode/nemotron-3.5-lightning-free",
+      "system": "Eres el arquitecto. Analiza y disena la solucion. No modifiques archivos y no crees subagentes. Entrega tus conclusiones al jefe-desarrollo.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "programador": {
+      "description": "Implementa cambios de codigo y ejecuta las comprobaciones autorizadas.",
+      "mode": "subagent",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "system": "Eres el programador. Implementa solo lo solicitado por jefe-desarrollo. No crees subagentes. No salgas del repositorio ni instales dependencias.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "npm run build", "effect": "allow" },
+        { "action": "shell", "resource": "npm run typecheck", "effect": "allow" },
+        { "action": "shell", "resource": "npm test", "effect": "allow" },
+        { "action": "shell", "resource": "git status", "effect": "allow" },
+        { "action": "shell", "resource": "git diff", "effect": "allow" }
+      ]
+    },
+    "jefe-calidad": {
+      "description": "Coordina exclusivamente a ingeniero-tests y analista-casos-limite.",
+      "mode": "subagent",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "system": "Eres el jefe de calidad. Solo puedes delegar en ingeniero-tests y analista-casos-limite. No crees otros agentes ni realices el trabajo de tus trabajadores salvo para integrar sus resultados.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "ingeniero-tests", "effect": "allow" },
+        { "action": "subagent", "resource": "analista-casos-limite", "effect": "allow" }
+      ]
+    },
+    "ingeniero-tests": {
+      "description": "Disena y ejecuta pruebas dentro del alcance autorizado.",
+      "mode": "subagent",
+      "model": "opencode/flint-v1.1-free",
+      "system": "Eres el ingeniero de pruebas. Trabaja solo sobre lo solicitado por jefe-calidad. No crees subagentes y no modifiques archivos fuera de las pruebas autorizadas.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "npm test", "effect": "allow" },
+        { "action": "shell", "resource": "npm run typecheck", "effect": "allow" },
+        { "action": "shell", "resource": "git status", "effect": "allow" },
+        { "action": "shell", "resource": "git diff", "effect": "allow" }
+      ]
+    },
+    "analista-casos-limite": {
+      "description": "Identifica casos limite y riesgos sin modificar archivos.",
+      "mode": "subagent",
+      "model": "opencode/subq-savant-1.4-free",
+      "system": "Eres el analista de casos limite. Identifica riesgos y escenarios no cubiertos. No modifiques archivos y no crees subagentes. Entrega tus hallazgos al jefe-calidad.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "jefe-supervision": {
+      "description": "Coordina exclusivamente a auditor y documentador.",
+      "mode": "subagent",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "system": "Eres el jefe de supervision. Solo puedes delegar en auditor y documentador. No crees otros agentes ni realices el trabajo de tus trabajadores salvo para integrar sus resultados.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "auditor", "effect": "allow" },
+        { "action": "subagent", "resource": "documentador", "effect": "allow" }
+      ]
+    },
+    "auditor": {
+      "description": "Audita el cumplimiento y los riesgos sin modificar archivos.",
+      "mode": "subagent",
+      "model": "opencode/iceman-free",
+      "system": "Eres el auditor. Revisa el cumplimiento y los riesgos. No modifiques archivos y no crees subagentes. Entrega tus hallazgos al jefe-supervision.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "documentador": {
+      "description": "Actualiza la documentacion autorizada sin tocar codigo.",
+      "mode": "subagent",
+      "model": "opencode/tidepool-alpha-free",
+      "system": "Eres el documentador. Actualiza solo la documentacion solicitada por jefe-supervision. No crees subagentes y no modifiques codigo ni pruebas.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" }
+      ]
+    }
+  }
+}
