@@ -1,116 +1,129 @@
 # Roadmap
 
-## Reglas
+## Objetivo del MVP (Hack Club Clanker)
+
+Publicar un **MVP funcional, de código abierto y con demo web pública antes del 31 de diciembre de 2026**, con un presupuesto adicional de **0 €**.
+
+**Diferenciador central:** Universal Agent Orchestrator (UAO) maximiza la **calidad del desarrollo por token consumido**, no la cantidad de agentes ejecutándose en paralelo.
+
+## Reglas y metodología permanente
 
 - Cada fase requiere autorización explícita antes de comenzar.
-- No se avanza con build, typecheck o tests en rojo.
-- Las estimaciones de tiempo se omiten hasta disponer de datos reales.
-- Las fases pueden reordenarse si una dependencia técnica lo exige, dejando registro en `docs/DECISIONS.md`.
+- No se avanza con `build`, `typecheck` o `test` en rojo.
+- No se inventan funcionalidades implementadas ni métricas.
+- **Ejecutores intercambiables:** Codex y Antigravity CLI detrás del mismo contrato `Provider`.
+- **Un ejecutor por defecto:** delegar únicamente cuando aporte valor demostrable.
+- **Razonamiento proporcionado:** nivel `Medium` por defecto; `High` solo para tareas complejas.
+- **Reutilización de contexto y caché:** evitar lecturas e investigaciones duplicadas.
+- **Eficiencia sin sacrificar calidad** y **0 €** de presupuesto adicional.
+- La configuración histórica de OpenCode (`opencode.jsonc`) se conserva intacta como referencia y no se elimina ni se modifica sin autorización.
 
-## Fase 0.1 — Fundación (completada)
+---
 
-**Objetivo:** dejar un repositorio compilable, testeable y documentado, sin lógica de negocio.
+## Fases completadas
 
-Entregables:
+### Fase 0.1 — Fundación (completada)
 
-- TypeScript estricto, ESM y scripts npm.
-- Contratos `Task`, `Agent`, `Provider`, `TaskResult` y `Event`.
-- Pruebas de estructura y contratos.
-- `README.md`, `AGENTS.md` y documentación en `docs/`.
+- TypeScript estricto, ESM y scripts npm portables (Linux/Windows).
+- Contratos type-only: `Task`, `Agent`, `Provider`, `TaskResult` y `Event`.
+- Pruebas de estructura y contratos con `node:test`.
 - Cero dependencias de runtime.
 
-**Criterio de salida:** `npm run build`, `npm run typecheck` y `npm test` pasan; no hay secretos ni integraciones.
+### Fase 0.2 — Motor de tareas en memoria (completada)
 
-## Fase 0.2 — Motor de tareas en memoria (completada)
+- Registros en memoria de tareas, agentes y proveedores con protección frente a mutaciones.
+- Máquina de estados explícita y estados terminales inmutables (`pending → queued → running → succeeded/failed/cancelled`).
+- `TaskEngine` con una ejecución simultánea por instancia, cancelación cooperativa (`AbortSignal`) y eventos de ciclo de vida con observadores aislados.
 
-**Objetivo:** ejecutar tareas con agentes y proveedores simulados dentro de un proceso.
+### Fase 0.3 — MockProvider reutilizable (completada)
 
-Entregables completados:
+- `MockProvider` determinista, configurable y offline (éxito, fallo, excepción, retrasos, cancelación cooperativa y respuestas tardías).
+- Reloj inyectable y registro congelado de invocaciones para pruebas reproducibles.
 
-- Registros en memoria de tareas, agentes y proveedores con detección de duplicados y protección frente a mutaciones.
-- Máquina de estados de tareas con transiciones explícitas y estados terminales inmutables.
-- `TaskEngine` con una ejecución simultánea por instancia, cancelación cooperativa (`AbortSignal`) y gestión de errores.
-- Eventos mínimos de ciclo de vida con orden por tarea y aislamiento de observadores.
-- Pruebas automatizadas con dobles locales deterministas, sin red ni dependencias de runtime.
+### Fase 0.4-A — Permisos y enforcement (completada — commit `e030ee9`)
 
-**Criterio de salida:** `npm run build`, `npm run typecheck` y `npm test` pasan; flujo completo con proveedor de prueba, errores controlados y eventos verificados.
+- Contratos `Subject`, `Action`, `Resource`, `Effect`, `Policy` y `PermissionDecision`.
+- `PermissionEngine` determinista, síncrono, deny-by-default y con precedencia de `deny` sobre `allow` (ADR-018).
+- Encapsulación de registros mutables, vistas congeladas de solo lectura y frontera central de autorización en `TaskEngine` sin administrador implícito (ADR-019).
+- Validado en Windows con `npm run build`, `npm run typecheck` y 80 comprobaciones satisfactorias.
 
-Nota de alcance: el orquestador automático, el bus de eventos general y el `MockProvider` reutilizable se difirieron explícitamente; no forman parte de esta fase.
+---
 
-## Fase 0.3 — MockProvider reutilizable (completada; adaptador real no autorizado)
+## Imprescindible para el MVP (objetivo: antes del 31 de diciembre de 2026)
 
-**Objetivo:** consolidar un `MockProvider` reutilizable y, solo con autorización específica, evaluar un primer adaptador real gratuito o local.
+### Fase 0.4-B — Correcciones de seguridad pendientes *(siguiente paso)*
 
-Entregables completados:
-
-- `MockProvider` determinista y configurable (éxito, fallo, excepción, retraso, cancelación cooperativa, escenario que ignora `AbortSignal` y respuestas tardías) sin red, créditos ni dependencias.
-- Reloj inyectable y registro congelado de invocaciones para pruebas.
-- Pruebas unitarias e integración reutilizables sobre el flujo `Task → Provider → TaskResult → Event`.
-- Documentación actualizada.
-
-Pendiente y no autorizado:
-
-- Evaluación e integración de un primer adaptador real (OpenCode, Codex CLI, Antigravity u otro proveedor autorizado).
-- Requisitos previos para un adaptador real: autorización explícita, política de secretos y permisos, y manejo de timeouts, cancelación y cuota.
-
-**Criterio de salida:** `MockProvider` reutilizable probado y `build`/`typecheck`/`test` en verde; cualquier adaptador real solo tras autorización expresa y sin coste no autorizado. El criterio del mock se cumple; la parte de adaptador real permanece fuera de alcance.
-
-## Fase 0.4-A — Permisos y enforcement (PA-1 y PA-2 implementados; validación manual pendiente)
-
-**Objetivo:** contratos y motor determinista de permisos, más encapsulación de registros y frontera central de autorización en `TaskEngine`.
+**Objetivo:** cerrar las brechas de seguridad conocidas antes de conectar adaptadores reales o exponer una interfaz web.
 
 Entregables:
 
-- Contratos `Subject`, `Action`, `Resource`, `Effect`, `Policy` y `PermissionDecision`.
-- `PermissionEngine` con denegación por defecto, precedencia `deny` sobre `allow`, especificidad, validación y motivos verificables, sin LLM ni dependencias.
-- Registros mutables internos, vistas de solo lectura y métodos públicos de `TaskEngine` con autorización previa.
-- Pruebas de denegación por defecto, permisos explícitos, conflictos, recursos y agentes no autorizados, suplantación, acceso a registros internos y bypass de transiciones.
-- Documentación actualizada (ADR-018 y ADR-019).
+- Autorización en operaciones de lectura (`getTask`, `getResult` y vistas) o frontera de lectura controlada por `PermissionEngine`.
+- Timeout configurable en `TaskEngine` para evitar que un proveedor que ignore `AbortSignal` bloquee el turno indefinidamente.
+- Registro de auditoría en memoria de decisiones de permiso (`allow`/`deny`) listo para inspección y visualización.
+- Controles de higiene de secretos y validación de fronteras para futuras invocaciones de CLIs locales.
 
-**Criterio de salida:** `npm run build`, `npm run typecheck` y `npm test` ejecutados manualmente en verde. No se afirma su resultado hasta la ejecución.
+**Criterio de salida:** `build`, `typecheck` y `test` en verde; lecturas protegidas, timeout probado con proveedor bloqueado y auditoría verificada.
 
-## Fase 0.4-B — Ampliaciones de seguridad (no autorizada)
+### Fase 0.5 — Contexto compartido y detección de trabajo redundante
 
-- PA-3 a PA-6 de la propuesta de seguridad.
-- Auditoría persistente de acciones y secretos.
-- Autorización de lecturas.
-- Otras ampliaciones de aislamiento no incluidas en 0.4-A.
+**Objetivo:** materializar la propuesta de valor de UAO (calidad por token consumido) dentro del núcleo.
 
-## Fase 0.5 — Persistencia y memoria (no autorizada)
+Entregables:
 
-- Persistencia de tareas, resultados y eventos.
-- Memoria de contexto con límites y caducidad.
-- Migraciones y recuperación tras reinicio.
+- Contexto compartido en sesión entre tareas y agentes: artefactos, resúmenes y caché inmutable de resultados/lecturas con límites explícitos.
+- Detección determinista de trabajo redundante (tareas equivalentes o lecturas/investigaciones repetidas sobre el mismo objetivo) para reutilizar resultados en lugar de re-ejecutar.
+- Recolección de métricas reales por tarea y agente a partir de `TokenUsage` y eventos del motor (duración, tokens reportados, aciertos de caché y ejecuciones evitadas), sin métricas simuladas ni inventadas.
 
-## Fase 0.6 — Servidor MCP (no autorizada)
+**Criterio de salida:** pruebas que verifiquen reutilización de contexto, detección de redundancia y cálculo determinista de métricas reales.
 
-- Exposición de operaciones del núcleo mediante MCP.
-- Autenticación y permisos.
-- Compatibilidad con clientes oficiales.
+### Fase 0.6 — Integración de Codex y Antigravity CLI
 
-## Fase 0.7 — Métricas y observabilidad (no autorizada)
+**Objetivo:** conectar dos ejecutores reales intercambiables sin acoplar el núcleo a ninguna CLI concreta.
 
-- Duración, tokens, errores y reintentos por agente/proveedor.
-- Trazas correlacionadas por tarea.
-- Exportación de métricas.
+Entregables:
 
-## Fase 0.8 — Dashboard (no autorizada)
+- Adaptador `CodexProvider` implementando `Provider` sobre Codex CLI.
+- Adaptador `AntigravityProvider` implementando `Provider` sobre Antigravity CLI.
+- Reglas de ejecución con un único ejecutor por defecto y delegación explícita solo cuando aporte valor, respetando niveles de razonamiento (`Medium` habitual, `High` para tareas complejas).
+- Manejo de cancelación, timeout, parseo seguro de salida y aislamiento de errores/secretos.
+- Pruebas unitarias e integración sin coste mediante dobles de proceso, más guía de verificación local en Windows/Linux.
 
-- Visualización de agentes como nodos y eventos en tiempo real.
-- Estado de tareas y consumo.
-- Solo lectura sobre el bus de eventos; sin lógica de negocio.
+**Criterio de salida:** ambos adaptadores pasan la suite de pruebas de contrato de `Provider` y permiten ejecutar el mismo flujo de tareas intercambiando ejecutor sin tocar el núcleo.
 
-## Fase 1.0 — MVP (no autorizada)
+### Fase 0.7 — Dashboard visual interactivo y demo web pública
 
-- Flujo multiagente estable con al menos dos proveedores.
-- Permisos, memoria y métricas mínimas.
-- Documentación de instalación y operación.
-- Decisión de licencia y preparación open source.
+**Objetivo:** ofrecer una experiencia visual clara y una demo pública navegable a coste 0 €.
 
-## Backlog no comprometido
+Entregables:
 
-- Integración con ChatGPT y Gemini mediante interfaces oficiales.
-- FreeLLMAPI.
-- Empaquetado para Windows.
-- Orquestadores alternativos y estrategias de delegación.
-- Publicación open source y gobernanza.
+- Dashboard web interactivo conectado al flujo de eventos del motor: grafo de agentes y tareas, estado en tiempo real, decisiones de permiso, contexto compartido y métricas de consumo/ahorro de tokens.
+- Demo web pública operativa y reproducible con 0 € de infraestructura (escenarios interactivos en vivo sobre `MockProvider` y trazas reales exportadas, sin exponer claves ni requerir backend de pago).
+- Identidad visual ligera y coherente (marca/icono, paleta, tipografía y capturas reales de la demo).
+
+**Criterio de salida:** demo web pública accesible por URL, interactiva, fiel al comportamiento real del motor y verificada antes de la entrega.
+
+### Fase 0.8 / 1.0-MVP — Lanzamiento Open Source para Hack Club Clanker
+
+**Objetivo:** dejar el repositorio listo para evaluación pública y uso externo antes del 31 de diciembre de 2026.
+
+Entregables:
+
+- Selección de licencia open source (cerrar ADR-007) y limpieza de metadatos del paquete.
+- Revisión final de `README.md` con enlace a la demo pública, capturas reales y guía de inicio rápido.
+- Guía breve de instalación local y operación segura para Codex y Antigravity CLI.
+
+**Criterio de salida:** repositorio público con licencia definida, demo web en línea, documentación alineada con el código y `build`/`typecheck`/`test` en verde.
+
+---
+
+## Futuro (Post-MVP — fuera del alcance del 31 de diciembre de 2026)
+
+Funcionalidades valiosas que se postergan deliberadamente para no poner en riesgo el MVP:
+
+- **Persistencia en disco / SQLite:** almacenamiento duradero de tareas, resultados, contexto, auditoría y recuperación tras reinicio.
+- **Servidor MCP:** exposición oficial de operaciones del núcleo mediante Model Context Protocol.
+- **Concurrencia y scheduler avanzado:** ejecución simultánea configurable, prioridades dinámicas y cola persistente.
+- **Orquestador automático:** selección adaptativa de ejecutor y nivel de razonamiento basada en historial real.
+- **Proveedores adicionales:** activación de OpenCode como adaptador de `Provider`, FreeLLMAPI e integraciones oficiales con APIs de ChatGPT y Gemini.
+- **Ampliaciones de seguridad avanzadas:** resto de elementos de PA-3 a PA-6 no imprescindibles para el MVP (auditoría persistente firmada, sandboxing avanzado).
+- **Empaquetado y distribución:** publicación en npm, binarios/instaladores y gobernanza comunitaria extendida.

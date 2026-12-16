@@ -328,3 +328,24 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - Las lecturas (`getTask`, `getResult` y vistas) siguen siendo públicas y sin autorización en esta subfase; queda registrado como deuda explícita.
 - No hay registro de auditoría persistente. Las importaciones profundas de módulos internos quedan fuera del mapa `exports` del paquete.
 - La prohibición de `any` y la cero dependencias de runtime se mantienen; no se modificó `opencode.jsonc`.
+
+## ADR-020 — Reorientación del roadmap al MVP Hack Club Clanker y metodología permanente
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** retomado el proyecto en Windows desde el commit `e030ee9` (con `build`, `typecheck` y 80 comprobaciones en verde), se fija como meta presentar un MVP funcional, open source y con demo web pública para **Hack Club Clanker** antes del **31 de diciembre de 2026**, manteniendo un presupuesto adicional de **0 €**. El roadmap anterior secuenciaba persistencia SQLite y servidor MCP antes del dashboard y de los primeros adaptadores reales, lo que ponía en riesgo el MVP dentro del plazo.
+
+**Decisión:**
+
+- **Posicionamiento:** diferenciar UAO por maximizar la **calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
+- **Separación MVP vs. Post-MVP:** priorizar en el MVP (antes del 31/12/2026) las correcciones de seguridad pendientes (Fase 0.4-B), contexto compartido y detección de trabajo redundante con métricas reales (Fase 0.5), adaptadores intercambiables para Codex CLI y Antigravity CLI (Fase 0.6), dashboard visual interactivo con demo web pública e identidad visual ligera (Fase 0.7), y cierre open source con licencia y documentación final (Fase 0.8 / 1.0-MVP).
+- **Postergación explícita:** mover a Post-MVP la persistencia en disco/SQLite, el servidor MCP, el scheduler concurrente avanzado, el orquestador automático, FreeLLMAPI y los proveedores adicionales.
+- **Metodología permanente de trabajo:** usar Codex y Antigravity CLI como ejecutores intercambiables; trabajar con un único ejecutor por defecto y delegar solo cuando aporte valor demostrable; emplear razonamiento `Medium` de forma habitual y `High` únicamente en tareas complejas; reutilizar contexto y caché para evitar lecturas e investigaciones duplicadas; mantener presupuesto adicional de 0 €.
+- **Configuración histórica:** conservar `opencode.jsonc` sin eliminarla ni modificarla.
+
+**Consecuencias:**
+
+- La ruta al MVP es más corta, verificable y coherente con el plazo del 31 de diciembre de 2026.
+- El núcleo en memoria sigue siendo la base del MVP; no se añade complejidad de base de datos ni de servidor MCP hasta después de entregar la demo pública.
+- Ninguna fase nueva comienza sin autorización explícita y las métricas publicadas deberán basarse siempre en mediciones reales, nunca estimadas o inventadas.

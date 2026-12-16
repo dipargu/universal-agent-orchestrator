@@ -1,247 +1,152 @@
-# Universal Agent Orchestrator
+# Universal Agent Orchestrator (UAO)
 
-Plataforma universal de orquestación multiagente, independiente del proveedor y con un objetivo de coste inicial cero.
+**Más calidad de desarrollo por token consumido, no más agentes haciendo ruido en paralelo.**
 
-> **Estado:** Fase 0.4-A — contratos y motor determinista de permisos (PA-1) y enforcement con encapsulación de registros (PA-2) implementados. El proyecto todavía no integra proveedores reales ni persiste datos. La validación manual de `build`, `typecheck` y pruebas está pendiente.
+Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-## Visión
+> **Estado actual:** Fase 0.4-A completada (commit `e030ee9`, con `build`, `typecheck` y 80 pruebas en verde).  
+> **Meta actual:** MVP open source con demo web pública para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €).
 
-Coordinar agentes de distintos ecosistemas —OpenCode, Codex, Antigravity, FreeLLMAPI y otros proveedores autorizados— bajo una misma capa de orquestación.
+---
 
-La plataforma evolucionará hacia:
+## Por qué existe UAO
 
-- Orquestadores intercambiables.
-- Trabajadores gratuitos y premium.
-- Delegación opcional entre agentes.
-- Motor de tareas y adaptadores de proveedores.
-- Sistema de permisos y memoria persistente.
-- Servidor MCP y métricas de consumo.
-- Dashboard visual con agentes, nodos y eventos en tiempo real.
+Lanzar muchos agentes a la vez suele multiplicar el gasto de tokens, repetir lecturas del mismo repositorio y diluir el control sobre qué puede tocar cada agente.
 
-La arquitectura completa y las fases previstas están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/ROADMAP.md`](docs/ROADMAP.md).
+UAO parte de la idea opuesta:
 
-## Estado actual (Fase 0.4-A)
+- **Un ejecutor por defecto; delegación solo si suma.** Si una tarea se resuelve mejor en un solo hilo, no se fragmenta.
+- **Ejecutores intercambiables.** El núcleo habla contra un contrato `Provider`; cambiar entre Codex, Antigravity CLI o un mock offline no cambia la lógica de orquestación.
+- **Permisos deterministas, sin LLM de por medio.** Toda acción mutante pasa por reglas `allow`/`deny` con denegación por defecto.
+- **Contexto compartido y menos redundancia** *(en el roadmap del MVP)*. Reutilizar hallazgos y evitar trabajo repetido antes de gastar más tokens.
 
-Incluido:
+---
 
-- TypeScript estricto sobre Node.js con módulos ESM.
-- Contratos fundamentales: `Task`, `Agent`, `Provider`, `TaskResult` y `Event`.
-- Contratos de permisos: `Subject`, `Action`, `Resource`, `Effect`, `Policy` y `PermissionDecision`.
-- Motor determinista de permisos con denegación por defecto, precedencia de `deny` sobre `allow`, especificidad, validación y motivos verificables, sin LLM ni dependencias externas.
-- Registros en memoria para tareas, agentes y proveedores, encapsulados como internos del motor y expuestos mediante vistas de solo lectura.
-- Máquina de estados explícita y validada para tareas.
-- `TaskEngine` con ejecución de una tarea simultánea por instancia, cancelación cooperativa mediante `AbortSignal`, eventos de ciclo de vida y una frontera central de autorización antes de cada operación pública mutante.
-- `MockProvider` reutilizable, determinista, configurable y completamente offline: éxito, fallo controlado, excepciones simuladas, retrasos, cancelación cooperativa, escenario que ignora la cancelación y respuestas tardías.
-- Registro inmutable de invocaciones del `MockProvider` para pruebas.
-- Protección frente a mutaciones externas, vistas sin métodos mutantes y aislamiento de errores en observadores.
-- Pruebas con el runner nativo `node:test` para contratos, permisos, enforcement, registros, estados, motor, eventos y `MockProvider`.
-- Documentación de arquitectura, roadmap y decisiones.
-- Cero dependencias de runtime.
+## Qué funciona hoy vs. qué viene en el MVP
 
-No incluido todavía:
+### Implementado y probado hoy (Fase 0.4-A)
 
-- PA-3 a PA-6 de la propuesta de seguridad: auditoría persistente, autorización de lecturas y otras ampliaciones no autorizadas.
-- Persistencia en disco o SQLite, scheduler avanzado y cola persistente.
-- Orquestador automático o selección inteligente de proveedores/modelos.
-- Adaptadores de proveedores reales y FreeLLMAPI; el primer adaptador real requiere autorización expresa.
-- Bus de eventos general (se ampliará en fases posteriores).
-- Dashboard, MCP, memoria o métricas.
-- Publicación o licencia definitiva.
+- **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event` y permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`).
+- **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones y motivos verificables, sin LLM ni dependencias externas.
+- **Núcleo en memoria (`TaskEngine`):** máquina de estados explícita (`pending → queued → running → succeeded | failed | cancelled`), ejecución de una tarea a la vez, cancelación cooperativa con `AbortSignal`, eventos ordenados con observadores aislados y frontera central de autorización.
+- **Registros encapsulados:** los registros mutables son internos del motor; el exterior solo consume vistas congeladas de solo lectura y métodos autorizados.
+- **`MockProvider` determinista y offline:** simula éxito, fallo controlado, excepciones, latencia, cancelación cooperativa y respuestas tardías, con reloj inyectable y registro congelado de invocaciones.
+- **Cero dependencias de runtime** y **80 pruebas automatizadas** con `node:test`.
 
-## Requisitos
+### En camino para el MVP (antes del 31 de diciembre de 2026)
 
-- Node.js >= 22.0.0 (probado con 26.15.0).
-- npm >= 10 (probado con 11.21.3).
-- Linux, macOS o Windows. Los scripts usan npm y Node, sin comandos específicos de shell.
+| Fase | Entregable clave | Estado |
+|---|---|---|
+| **0.4-B** | Autorización de lecturas, auditoría de permisos en memoria y timeout de ejecución | Siguiente paso |
+| **0.5** | Contexto compartido entre agentes, detección de trabajo redundante y métricas reales de tokens | Planificada |
+| **0.6** | Adaptadores intercambiables para **Codex CLI** y **Antigravity CLI** | Planificada |
+| **0.7** | **Dashboard visual interactivo**, identidad visual ligera y **demo web pública** (coste 0 €) | Planificada |
+| **0.8 / 1.0-MVP** | Licencia open source, documentación final y lanzamiento para Hack Club Clanker | Planificada |
 
-## Puesta en marcha
+### Post-MVP (fuera del alcance del 31/12/2026)
 
-```bash
-npm ci        # instalación reproducible (usa package-lock.json)
-npm run build # compila a dist/
-npm test      # compila las pruebas y las ejecuta
-```
+Persistencia en disco/SQLite, servidor MCP, scheduler concurrente avanzado, orquestador automático adaptativo y proveedores adicionales (activación de OpenCode como adaptador, FreeLLMAPI y APIs oficiales de terceros). El detalle completo está en [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-Para desarrollo:
+---
 
-```bash
-npm run dev       # recompilación en modo watch
-npm run typecheck # verificación de tipos sin emitir
-```
+## Ejemplo rápido (código funcional actual)
 
-## Scripts
-
-| Script | Función |
-|---|---|
-| `npm run dev` | Compilación incremental en modo watch. |
-| `npm run build` | Compila `src/` a `dist/` con declaraciones. |
-| `npm run typecheck` | Verifica tipos de `src/` y `tests/` sin emitir. |
-| `npm test` | Compila `src/` y `tests/` a `dist-test/` y ejecuta `node --test`. |
-
-## Estructura
-
-```text
-UniversalAgentOrchestrator/
-├── src/
-│   ├── contracts/          # Contratos type-only (sin lógica)
-│   │   ├── agent.ts
-│   │   ├── common.ts
-│   │   ├── event.ts
-│   │   ├── permission.ts
-│   │   ├── provider.ts
-│   │   ├── task-result.ts
-│   │   ├── task.ts
-│   │   └── index.ts
-│   ├── core/               # Núcleo en memoria
-│   │   ├── agent-registry.ts
-│   │   ├── errors.ts
-│   │   ├── immutable.ts
-│   │   ├── permission-engine.ts
-│   │   ├── provider-registry.ts
-│   │   ├── registry-views.ts
-│   │   ├── runtime.ts
-│   │   ├── task-engine.ts
-│   │   ├── task-registry.ts
-│   │   ├── task-state-machine.ts
-│   │   └── index.ts
-│   ├── adapters/           # Adaptadores offline
-│   │   ├── mock-provider.ts
-│   │   └── index.ts
-│   └── index.ts            # Punto de entrada público
-├── tests/                  # Pruebas de contratos, permisos, enforcement, registros, estados, motor, eventos y MockProvider
-│   └── support/            # Ayudas de prueba para sujetos y host de confianza
-├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── DECISIONS.md
-│   └── ROADMAP.md
-├── AGENTS.md               # Instrucciones canónicas para agentes
-├── package.json
-├── tsconfig.json
-└── tsconfig.test.json
-```
-
-## Contratos
-
-| Contrato | Propósito |
-|---|---|
-| `Task` | Unidad de trabajo con estado (`pending`, `queued`, `running`, `succeeded`, `failed`, `cancelled`), prioridad y jerarquía opcional. |
-| `Agent` | Agente registrado, ligado a un proveedor, con rol y nivel de coste. |
-| `Provider` | Interfaz que deben implementar los adaptadores; `execute(task, agent, options?)` recibe `AbortSignal` opcional. |
-| `TaskResult` | Resultado normalizado de una ejecución. |
-| `Event` | Evento inmutable del dominio para métricas y dashboard; incluye `task.queued`. |
-| `Subject` | Identidad del solicitante (`id`, `kind`, `agentId?`, `taskId?`) procedente de una frontera de confianza. |
-| `Action` | Acción validada, por ejemplo `task.create`, `task.start`, `agent.register`. |
-| `Resource` | Recurso protegido (`type` e `id`). |
-| `Effect` | `"allow"` o `"deny"`. |
-| `Policy` | Regla con `id`, `effect`, patrones `subjects`, `actions` y `resources`, y descripción opcional. |
-| `PermissionDecision` | Resultado congelado con `allowed`, `effect`, `reasonCode`, `reason`, `policyId?`, sujeto, acción, recurso y `evaluatedAt`. |
-
-Todos los contratos son tipos puros: describen datos y límites, no implementan comportamiento. Las reglas de evolución están en [`docs/DECISIONS.md`](docs/DECISIONS.md).
-
-## Núcleo en memoria
-
-`TaskEngine` ejecuta tareas con dobles de proveedor locales y deterministas. Todas las operaciones públicas mutantes exigen un `Subject` explícito y pasan por la frontera central de autorización:
-
-- `registerProvider(subject, provider)` y `registerAgent(subject, agent)` autorizan `provider.register` / `agent.register`.
-- `createTask(subject, request)` crea la tarea en `pending`.
-- `queueTask(subject, taskId, agentId)` valida agente y proveedor, asigna el agente y pasa a `queued`.
-- `startTask(subject, taskId)` ejecuta como máximo una tarea simultánea por motor y devuelve el `TaskResult` normalizado.
-- `cancelTask(subject, taskId)` cancela antes o durante la ejecución; si el proveedor ignora el `AbortSignal`, el turno sigue ocupado hasta que su promesa termine.
-- Las transiciones inválidas, estados terminales, referencias inexistentes y permisos denegados se rechazan sin mutar estado ni emitir eventos.
-- Los eventos se emiten en orden por tarea y los errores de los observadores quedan aislados.
-- `taskRegistry`, `agentRegistry` y `providerRegistry` son vistas congeladas de solo lectura; los registros mutables son internos del motor.
-
-Los detalles de concurrencia, cancelación, permisos y límites están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/DECISIONS.md`](docs/DECISIONS.md).
-
-## Permisos y enforcement
-
-`PermissionEngine` evalúa solicitudes de forma síncrona y determinista, sin LLM ni dependencias externas:
-
-1. Si alguna política `deny` coincide, deniega (`explicit-deny`).
-2. Si no hay `deny` y alguna `allow` coincide, permite (`explicit-allow`).
-3. Si ninguna política coincide, deniega (`default-deny`).
-
-Entre políticas del mismo efecto prevalece la más específica y, en empate, el `id` lexicográficamente menor. Los patrones admiten `*`.
+El núcleo actual permite registrar proveedores y agentes, definir políticas explícitas y ejecutar tareas de forma determinista sin red ni claves:
 
 ```ts
-import { PermissionEngine, TaskEngine } from "universal-agent-orchestrator";
+import { MockProvider, PermissionEngine, TaskEngine } from "universal-agent-orchestrator";
 
 const permissions = new PermissionEngine({
   policies: [
     {
-      id: "host-register",
+      id: "host-setup",
       effect: "allow",
       subjects: ["system:host"],
-      actions: ["agent.register", "provider.register"],
+      actions: ["provider.register", "agent.register", "task.*"],
       resources: ["*"],
     },
     {
-      id: "worker-tasks",
-      effect: "allow",
-      subjects: ["agent:worker-1"],
-      actions: ["task.*"],
-      resources: ["task:*"],
-    },
-    {
-      id: "deny-protected-cancel",
+      id: "protect-critical-cancel",
       effect: "deny",
       subjects: ["agent:worker-1"],
       actions: ["task.cancel"],
-      resources: ["task:protected-*"],
+      resources: ["task:critical-*"],
     },
   ],
 });
 
 const engine = new TaskEngine({ permissions });
 const host = { id: "system:host", kind: "system" } as const;
-engine.registerProvider(host, provider);
-engine.registerAgent(host, agent);
-const task = engine.createTask(host, { description: "Trabajo" });
-```
 
-- El `Subject` debe venir de una frontera de confianza; nunca se deriva de `Task.description` o `Task.metadata`.
-- No existe un actor administrador implícito: todo sujeto, incluido uno llamado `admin`, necesita una política que lo autorice.
-- Los registros mutables no se exportan; `TaskEngine` expone vistas de solo lectura y protege las transiciones.
-- Las lecturas (`getTask`, `getResult` y vistas) siguen sin autorización en esta subfase; es una deuda documentada.
+engine.registerProvider(host, new MockProvider({
+  defaultResponse: { kind: "success", output: "ok" },
+}));
 
-## MockProvider
-
-`MockProvider` implementa el contrato `Provider` sin red, créditos ni dependencias externas:
-
-```ts
-import { MockProvider } from "universal-agent-orchestrator";
-
-const provider = new MockProvider({
-  responses: [
-    { kind: "success", output: "resultado", delayMs: 10 },
-    { kind: "failure", code: "rate_limited", message: "Cuota", retryable: true },
-    { kind: "exception", message: "fallo simulado" },
-  ],
-  defaultResponse: { kind: "success" },
+engine.registerAgent(host, {
+  id: "worker-1",
+  name: "Worker local",
+  providerId: "mock",
+  role: "worker",
+  tier: "free",
+  enabled: true,
 });
+
+const task = engine.createTask(host, { description: "Revisar contratos" });
+engine.queueTask(host, task.id, "worker-1");
+const result = await engine.startTask(host, task.id);
 ```
 
-- Las respuestas (`responses`) se consumen en orden y después se usa `defaultResponse`; sin configuración devuelve un éxito con salida `mock:<taskId>:<agentId>`.
-- `delayMs` simula latencia; `respectAbort: false` ignora la cancelación para probar respuestas tardías.
-- Por defecto respeta `AbortSignal` y devuelve un `TaskResult` cancelado.
-- `clock` es inyectable para timestamps deterministas y `invocations` expone un registro congelado de llamadas para pruebas.
-- Puede registrarse en `ProviderRegistry` y usarse con `TaskEngine` como cualquier otro proveedor.
+- El `Subject` procede siempre de una frontera de confianza, nunca del texto o metadatos de una tarea.
+- No existe ningún administrador implícito: cualquier sujeto necesita una política que lo autorice.
 
-## Principios
+---
 
-- **Agnóstico de proveedor:** el núcleo no conoce APIs ni CLIs concretas.
-- **Dependencias mínimas:** cero dependencias de runtime; solo herramientas de desarrollo imprescindibles.
-- **Contratos antes que implementación:** primero se estabilizan las fronteras, luego se implementa.
-- **Seguridad explícita:** permisos y secretos se tratarán como ciudadanos de primera clase.
-- **Portabilidad:** Linux y Windows desde el diseño, sin depender de shell scripts.
+## Puesta en marcha
+
+Requisitos: **Node.js >= 22.0.0** y **npm >= 10** en Windows, Linux o macOS.
+
+```bash
+npm ci            # instalación reproducible
+npm run build     # compila src/ a dist/
+npm run typecheck # verificación estricta de tipos en src/ y tests/
+npm test          # compila pruebas a dist-test/ y ejecuta node --test
+```
+
+Para compilar en modo watch durante el desarrollo:
+
+```bash
+npm run dev
+```
+
+---
+
+## Estructura del repositorio
+
+```text
+universal-agent-orchestrator/
+├── src/
+│   ├── contracts/   # Tipos puros (Task, Agent, Provider, Event, Permission)
+│   ├── core/        # TaskEngine, PermissionEngine, máquina de estados y vistas
+│   ├── adapters/    # MockProvider offline (Codex y Antigravity CLI en Fase 0.6)
+│   └── index.ts     # Punto de entrada público
+├── tests/           # Suite de 80 pruebas con node:test
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── ROADMAP.md
+│   └── DECISIONS.md
+├── AGENTS.md        # Reglas canónicas y metodología permanente
+└── package.json
+```
+
+---
 
 ## Documentación
 
-- [`AGENTS.md`](AGENTS.md): instrucciones canónicas para agentes que trabajen en el repositorio.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual y prevista.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md): fases y criterios de salida.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-020).
+- [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 
 ## Licencia
 
-Pendiente de decisión. El paquete permanece marcado como `private` y `UNLICENSED` hasta que se acuerde una licencia.
+Pendiente de decisión antes del lanzamiento open source del MVP (ver ADR-007 en [`docs/DECISIONS.md`](docs/DECISIONS.md)). El paquete permanece marcado como `private` y `UNLICENSED` hasta que se acuerde la licencia definitiva.

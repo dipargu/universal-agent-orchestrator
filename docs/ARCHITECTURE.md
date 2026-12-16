@@ -2,14 +2,15 @@
 
 ## 1. Visión
 
-Universal Agent Orchestrator coordina agentes de distintos proveedores mediante una capa común. El núcleo no debe conocer detalles de OpenCode, Codex, Antigravity, FreeLLMAPI ni de ningún otro proveedor: solo contratos y capacidades.
+Universal Agent Orchestrator (UAO) coordina agentes de distintos proveedores mediante una capa común, con un foco claro: **maximizar la calidad del desarrollo por token consumido**, no ejecutar muchos agentes en paralelo. El núcleo no debe conocer detalles de Codex, Antigravity CLI, OpenCode ni de ningún otro proveedor: solo contratos y capacidades.
 
 Objetivos de diseño:
 
-- Intercambiabilidad de orquestadores y trabajadores.
-- Delegación opcional y explícita.
-- Ejecución gratuita por defecto; premium solo con autorización.
-- Trazabilidad de tareas, eventos y consumo.
+- Ejecutores intercambiables (Codex y Antigravity CLI en el MVP; otros proveedores después).
+- Un único ejecutor por defecto; delegación explícita solo cuando aporte valor demostrable.
+- Reutilización de contexto compartido y detección de trabajo redundante para evitar consumo innecesario de tokens.
+- Ejecución con presupuesto adicional de 0 €; modelos o servicios de pago solo con autorización.
+- Trazabilidad real de tareas, permisos, eventos y consumo.
 - Portabilidad Linux/Windows y bajo consumo de recursos.
 
 ## 2. Principios
@@ -60,14 +61,14 @@ Regla de dependencias actual: `contracts` no importa nada fuera de `contracts`; 
 
 ```text
 ┌─────────────────────────────────────────────────────┐
-│ Interfaces: CLI · MCP · Dashboard                   │
+│ Interfaces: CLI · Dashboard interactivo · MCP (post)│
 ├─────────────────────────────────────────────────────┤
-│ Núcleo: orquestador · motor de tareas · registro    │
-│         de agentes · bus de eventos                 │
+│ Núcleo: motor de tareas · contexto compartido ·     │
+│         detector de redundancia · eventos           │
 ├─────────────────────────────────────────────────────┤
-│ Adaptadores: OpenCode · Codex · Antigravity · ...   │
+│ Adaptadores: Codex CLI · Antigravity CLI · Mock ... │
 ├─────────────────────────────────────────────────────┤
-│ Transversal: permisos · memoria · métricas          │
+│ Transversal: permisos · auditoría · métricas        │
 └─────────────────────────────────────────────────────┘
               Todos dependen de src/contracts
 ```
@@ -76,16 +77,17 @@ Dirección permitida: `interfaces` y `adaptadores` → `núcleo` → `contratos`
 
 Componentes previstos:
 
-| Componente | Responsabilidad |
-|---|---|
-| Motor de tareas | Crear, asignar, ejecutar y cerrar tareas; gestionar estados. |
-| Orquestador | Elegir agente/proveedor y decidir delegaciones. |
-| Registro de agentes | Mantener agentes disponibles, roles y estado. |
-| Bus de eventos | Publicar eventos de dominio para métricas y dashboard. |
-| Adaptadores | Implementar `Provider` para cada proveedor autorizado. |
-| Permisos | Autorizar acciones y acceso a recursos. |
-| Memoria | Persistir contexto y resultados entre tareas. |
-| Métricas | Registrar duración, tokens y errores. |
+| Componente | Responsabilidad | Alcance |
+|---|---|---|
+| Motor de tareas | Crear, asignar, ejecutar, cancelar y aplicar timeouts a tareas. | Implementado (timeout en 0.4-B) |
+| Permisos y auditoría | Autorizar mutaciones y lecturas; registrar decisiones en memoria. | Parcial en 0.4-A (cierre en 0.4-B) |
+| Contexto compartido | Compartir artefactos, resúmenes y caché de sesión entre tareas/agentes. | MVP (Fase 0.5) |
+| Detector de redundancia | Identificar lecturas o tareas equivalentes para reutilizar resultados y ahorrar tokens. | MVP (Fase 0.5) |
+| Métricas | Registrar duración, tokens reales reportados, aciertos de caché y trabajo evitado. | MVP (Fase 0.5) |
+| Adaptadores CLI | Implementar `Provider` para Codex CLI y Antigravity CLI como ejecutores intercambiables. | MVP (Fase 0.6) |
+| Dashboard interactivo | Visualizar agentes, tareas, permisos, contexto y consumo en tiempo real y en demo pública. | MVP (Fase 0.7) |
+| Persistencia / SQLite | Persistir tareas, resultados, contexto y auditoría entre reinicios. | Post-MVP |
+| Orquestador automático / MCP | Selección adaptativa de ejecutor y exposición mediante servidor MCP. | Post-MVP |
 
 ## 5. Contratos
 
@@ -147,17 +149,17 @@ Detalles de funcionamiento actual:
 - **Datos:** sin persistencia; resultados, tareas e invocaciones del mock viven solo en memoria del proceso.
 - **Lecturas:** `getTask`, `getResult` y las vistas de solo lectura siguen siendo públicas sin autorización en esta subfase; es una deuda explícita.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-019).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-020).
 
 ## 7. Evolución
 
-- **Persistencia:** empezar en memoria; añadir SQLite solo si se justifica.
-- **Proveedores:** un adaptador por proveedor, sin lógica compartida implícita; `MockProvider` está disponible desde la Fase 0.3 y los proveedores reales quedan para fases posteriores con autorización expresa.
-- **Permisos:** deny-by-default en acciones externas.
-- **Memoria:** separar contexto de tarea de conocimiento persistente.
-- **Dashboard:** consumidor de eventos, nunca fuente de verdad.
-- **MCP:** interfaz oficial sobre el núcleo, sin duplicar reglas.
+- **Seguridad primero:** cerrar autorización de lecturas, auditoría en memoria y timeouts de ejecución antes de abrir adaptadores reales o dashboard.
+- **Eficiencia por token:** introducir contexto compartido en sesión y detección de trabajo redundante en memoria antes de considerar persistencia en disco.
+- **Proveedores:** un adaptador por proveedor, sin lógica compartida implícita; `MockProvider` está disponible desde la Fase 0.3 y los primeros adaptadores reales del MVP serán Codex CLI y Antigravity CLI con autorización expresa.
+- **Permisos:** deny-by-default en acciones externas y mutaciones internas.
+- **Dashboard y demo:** consumidor de eventos y frontera controlada sobre el núcleo, nunca fuente de verdad; la demo pública funcionará a coste 0 € sin secretos en cliente.
+- **Post-MVP:** persistencia SQLite, servidor MCP, concurrencia avanzada y proveedores adicionales (OpenCode, FreeLLMAPI y otros) quedan para fases posteriores al 31 de diciembre de 2026.
 
-## 8. Fuera de alcance (Fase 0.4-A)
+## 8. Fuera de alcance actual (estado tras Fase 0.4-A)
 
-Quedan fuera PA-3 a PA-6 de la propuesta de seguridad, la auditoría persistente de permisos, la autorización de lecturas, dashboard, proveedores reales, FreeLLMAPI, claves API, modelos de pago, MCP, persistencia/SQLite, memoria, scheduler avanzado, bus de eventos general, métricas y publicación. Tampoco hay timeout automático para proveedores que ignoran la cancelación.
+A día de hoy (commit `e030ee9`) siguen sin implementarse: autorización de lecturas, auditoría de permisos, timeout de ejecución, contexto compartido, detección de trabajo redundante, métricas agregadas, adaptadores reales (Codex CLI, Antigravity CLI u otros), dashboard, demo web, persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).

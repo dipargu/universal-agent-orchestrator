@@ -4,25 +4,35 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 
 ## 1. Contexto
 
-- Proyecto: Universal Agent Orchestrator.
-- Objetivo: plataforma universal de orquestación multiagente, agnóstica de proveedor.
-- Entorno de referencia: Linux Mint, 2 vCPU, 8 GB RAM, Node.js 26, presupuesto inicial 0 €.
-- Fase actual: **0.4-A — PA-1 (motor de permisos) y PA-2 (enforcement y encapsulación) implementados**, pendiente de validación manual de `build`, `typecheck` y pruebas. PA-3 a PA-6 no están autorizados.
+- Proyecto: Universal Agent Orchestrator (UAO).
+- Objetivo de producto: plataforma universal de orquestación multiagente, agnóstica de proveedor, diferenciada por **maximizar la calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
+- Meta de entrega: **Hack Club Clanker** — MVP funcional, open source y con demo web pública antes del **31 de diciembre de 2026**, con presupuesto adicional de **0 €**.
+- Entornos de trabajo: Windows y Linux (Node.js >= 22, bajo consumo de recursos).
+- Fase actual: **0.4-A completada y validada** (commit `e030ee9`: `build`, `typecheck` y 80 comprobaciones satisfactorias). Siguiente fase planificada: **0.4-B — Correcciones de seguridad pendientes** (pendiente de autorización explícita antes de modificar código).
 
 ## 2. Reglas de alcance
 
-Mientras no se autorice otra fase:
+Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 
-- Mantener la Fase 0.4-A acotada a PA-1 y PA-2: contratos y motor de permisos, encapsulación de registros, vistas de solo lectura, frontera de autorización en `TaskEngine`, tooling, documentación y pruebas.
-- No implementar PA-3 a PA-6, auditoría persistente, autorización de lecturas, dashboard, MCP, persistencia/SQLite, memoria, timeout ni scheduler avanzado.
-- No integrar proveedores reales ni instalar FreeLLMAPI.
-- No solicitar claves API ni usar modelos o servicios de pago.
+- No iniciar fases ni funcionalidades no autorizadas (0.4-B a 1.0-MVP ni elementos Post-MVP como SQLite, MCP, scheduler avanzado o FreeLLMAPI).
+- No integrar proveedores reales ni instalar dependencias sin autorización expresa.
+- No solicitar claves API ni usar modelos o servicios de pago (presupuesto adicional de 0 €).
+- No inventar funcionalidades implementadas ni métricas.
 - No acceder a otros proyectos ni modificar archivos fuera de este repositorio.
-- No modificar `opencode.jsonc` ni ampliar permisos de la configuración de agentes.
+- No modificar ni eliminar la configuración histórica de OpenCode (`opencode.jsonc`) ni ampliar permisos de la configuración de agentes.
 - No usar `sudo` ni instalar servicios globales.
-- No crear subagentes sin autorización explícita y verificación de permisos técnicos y modelo gratuito efectivo.
-- No realizar commits ni pushes sin autorización explícita.
+- No crear subagentes sin autorización explícita y justificación de valor real.
+- No realizar commits, pushes ni publicar el repositorio sin autorización explícita.
 - Solicitar autorización antes de instalar cualquier dependencia.
+
+## 2.1 Metodología permanente
+
+- **Ejecutores intercambiables:** Codex y Antigravity CLI sobre el mismo contrato de trabajo.
+- **Un ejecutor por defecto:** delegar únicamente cuando aporte valor demostrable.
+- **Nivel de razonamiento:** `Medium` de forma habitual; `High` solo para tareas complejas.
+- **Reutilización de contexto y caché:** evitar lecturas e investigaciones duplicadas.
+- **Eficiencia con calidad:** maximizar la calidad por token consumido sin sacrificar rigor técnico.
+- **Presupuesto adicional:** 0 €.
 
 ## 3. Stack y convenciones
 
