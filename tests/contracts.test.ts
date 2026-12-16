@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { Agent, Event, Provider, Task, TaskResult } from "../src/contracts/index.js";
+import type {
+  Action,
+  Agent,
+  Effect,
+  Event,
+  PermissionDecision,
+  PermissionRequest,
+  Policy,
+  Provider,
+  Resource,
+  Subject,
+  Task,
+  TaskResult,
+} from "../src/contracts/index.js";
 
 const agent: Agent = {
   id: "agent-1",
@@ -83,5 +96,47 @@ describe("contratos fundamentales", () => {
 
     const result = await provider.execute(task, agent);
     assert.equal(result.output, "resultado simulado");
+  });
+});
+
+describe("contratos de permisos", () => {
+  it("modela sujeto, acción, recurso, efecto y política", () => {
+    const subject: Subject = {
+      id: "agent:agent-1",
+      kind: "agent",
+      agentId: agent.id,
+    };
+    const action: Action = "task.create";
+    const resource: Resource = { type: "task", id: task.id };
+    const effect: Effect = "allow";
+    const policy: Policy = {
+      id: "allow-create",
+      effect,
+      subjects: ["agent:*"],
+      actions: [action],
+      resources: ["task:*"],
+    };
+    const request: PermissionRequest = { subject, action, resource };
+
+    assert.equal(request.subject.kind, "agent");
+    assert.equal(request.resource.type, "task");
+    assert.equal(policy.effect, "allow");
+  });
+
+  it("modela una decisión de permiso con motivo verificable", () => {
+    const decision: PermissionDecision = {
+      allowed: false,
+      effect: "deny",
+      reasonCode: "default-deny",
+      reason: "No policy matched; denied by default.",
+      subjectId: "agent:agent-1",
+      action: "task.start",
+      resource: { type: "task", id: task.id },
+      evaluatedAt: "2026-12-16T10:00:00.000Z",
+    };
+
+    assert.equal(decision.allowed, false);
+    assert.equal(decision.effect, "deny");
+    assert.equal(decision.reasonCode, "default-deny");
   });
 });

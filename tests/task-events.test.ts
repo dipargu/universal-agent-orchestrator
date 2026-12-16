@@ -3,10 +3,10 @@ import { describe, it } from "node:test";
 
 import type { Agent, Provider, TaskResult } from "../src/contracts/index.js";
 import {
-  TaskEngine,
   isIsoUtcTimestamp,
   type TaskLifecycleEvent,
 } from "../src/core/index.js";
+import { HostTaskEngine } from "./support/test-engine.js";
 
 const BASE_TIME = Date.parse("2026-12-16T10:00:00.000Z");
 
@@ -32,17 +32,17 @@ function successResult(taskId: string): TaskResult {
 }
 
 function setup(provider: Provider): {
-  readonly engine: TaskEngine;
+  readonly engine: HostTaskEngine;
   readonly events: TaskLifecycleEvent[];
 } {
   let sequence = 0;
   let tick = 0;
-  const engine = new TaskEngine({
+  const engine = new HostTaskEngine({
     clock: () => new Date(BASE_TIME + 1000 * tick++).toISOString(),
     idGenerator: () => `id-${++sequence}`,
   });
-  engine.providerRegistry.register(provider);
-  engine.agentRegistry.register(agentFixture);
+  engine.registerProvider(provider);
+  engine.registerAgent(agentFixture);
   const events: TaskLifecycleEvent[] = [];
   engine.subscribe((event) => {
     events.push(event);
@@ -173,12 +173,12 @@ describe("eventos del motor de tareas", () => {
       },
     };
     let sequence = 0;
-    const engine = new TaskEngine({
+    const engine = new HostTaskEngine({
       clock: () => new Date(BASE_TIME).toISOString(),
       idGenerator: () => `id-${++sequence}`,
     });
-    engine.providerRegistry.register(provider);
-    engine.agentRegistry.register(agentFixture);
+    engine.registerProvider(provider);
+    engine.registerAgent(agentFixture);
 
     const received: string[] = [];
     let queued = false;

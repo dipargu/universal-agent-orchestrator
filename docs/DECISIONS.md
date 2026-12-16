@@ -274,3 +274,57 @@ Estados: `propuesta`, `aceptada`, `reemplazada`.
 - El cambio de configuración se aplica en caliente; para forzarlo en una sesión abierta se recarga con `/reload` (o `opencode reload`). No requiere reiniciar el servicio de fondo.
 
 **Verificación:** con OpenCode 2.5.1 instalado, `opencode debug config` y `opencode debug agents` terminaron con código 0 y mostraron los diez perfiles con sus permisos efectivos. Se ejecutaron 972 comprobaciones no destructivas contra esa configuración efectiva (lectura de rutas permitidas y sensibles, acciones denegadas, delegación y catálogo de modelos), sin leer credenciales ni archivos `.env` reales; todas pasaron.
+
+## ADR-018 — Contratos y motor determinista de permisos (Fase 0.4-A, PA-1)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** PA-1 exige contratos `Subject`, `Action`, `Resource`, `Effect`, `Policy` y `PermissionDecision`, denegación por defecto, precedencia de `deny` sobre `allow`, reglas por agente, tarea y recurso, validación de identificadores, acciones y patrones, motivos verificables y ausencia de dependencias de un LLM o de paquetes nuevos.
+
+**Decisión:** definir los contratos en `src/contracts/permission.ts` e implementar `PermissionEngine` en `src/core/permission-engine.ts`. El motor es síncrono, no realiza E/S, no importa red ni proveedores externos y admite un `Clock` inyectable. Cada política tiene `id`, `effect`, listas no vacías de patrones `subjects`, `actions` y `resources` (formato `tipo:id`) y `description` opcional. Los patrones admiten `*`; el resto de caracteres se compara de forma literal. La validación en runtime rechaza sujetos, acciones, recursos, efectos, patrones y políticas duplicadas inválidos.
+
+Tabla de precedencia:
+
+| Orden | Condición | Resultado | Motivo |
+|---|---|---|---|
+| 1 | Alguna política `deny` coincide | Denegar | `explicit-deny` |
+| 2 | Ninguna `deny` coincide y alguna `allow` coincide | Permitir | `explicit-allow` |
+| 3 | Ninguna política coincide | Denegar | `default-deny` |
+
+Entre políticas del mismo efecto prevalece la más específica: suma del número de caracteres literales de los patrones coincidentes en las tres dimensiones. En empate gana el `id` de política lexicográficamente menor. Un `deny` explícito prevalece aunque exista un `allow` más específico.
+
+La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa explícitamente al motor y al `TaskEngine`. El núcleo nunca lee identidad de `Task.description`, `Task.metadata` ni del resultado de un proveedor. No existe un sujeto administrador implícito: un sujeto llamado `admin` no obtiene privilegios si ninguna política lo autoriza.
+
+**Consecuencias:**
+
+- Las decisiones incluyen `allowed`, `effect`, `reasonCode`, `reason`, `policyId` opcional, `subjectId`, `action`, `resource` y `evaluatedAt`; son congeladas y deterministas.
+- Las políticas se copian y congelan al construir el motor; `listPolicies()` devuelve una instantánea congelada.
+- No hay registro de auditoría persistente ni autorización de lecturas en esta subfase; se documentan como pendientes de PA-3 en adelante.
+- Los comodines en acciones (`*`, `task.*`) son válidos y amplían el alcance de la política que los concede; deben usarse de forma deliberada.
+
+## ADR-019 — Encapsulación de registros y frontera de autorización en TaskEngine (Fase 0.4-A, PA-2/P-02)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** P-02 señalaba que `TaskRegistry.create/transition`, `AgentRegistry.register` y `ProviderRegistry.register` eran públicos y que `TaskEngine` exponía esos objetos como propiedades `readonly`, lo que no impedía mutarlos. Las pruebas usaban esa vía para fabricar estados, saltándose el motor. PA-2 exige eliminar la exposición pública de operaciones mutantes, ofrecer consultas de solo lectura, impedir saltarse las transiciones, introducir una frontera central de autorización, evitar vías alternativas y no crear un administrador implícito.
+
+**Decisión:**
+
+- Los registros mutables (`TaskRegistry`, `AgentRegistry`, `ProviderRegistry`) dejan de exportarse desde `src/core/index.ts` y pasan a ser campos privados del `TaskEngine`. El motor crea sus propias instancias; `TaskEngineOptions` ya no acepta registros inyectados.
+- El motor expone vistas congeladas de solo lectura (`ReadonlyTaskRegistry`, `ReadonlyAgentRegistry`, `ReadonlyProviderRegistry`) sin métodos `create`, `transition`, `register` ni equivalentes internos.
+- El estado interno y los métodos auxiliares del motor usan campos y métodos `#private` de JavaScript, de modo que no son accesibles en runtime desde fuera de la clase.
+- Las operaciones públicas mutantes son `registerProvider`, `registerAgent`, `createTask`, `queueTask`, `startTask` y `cancelTask`. Todas exigen un `Subject` explícito y llaman primero a un único método privado de autorización; si se deniega, se lanza `PermissionDeniedError` sin mutar estado ni emitir eventos.
+- Las transiciones internas consecuentes a una operación ya autorizada se aplican mediante un método privado no reautorizado. No son solicitudes de agentes y no se pueden invocar desde el exterior.
+- El alta inicial de agentes y proveedores se autoriza con las acciones `agent.register` y `provider.register`. El host debe concederlas explícitamente en sus políticas; no hay un administrador implícito.
+- `createTask` autoriza el recurso virtual `task:new` cuando no se proporciona `id`, porque el identificador aún no existe; las demás operaciones de tarea usan `task:<id>`.
+- `TaskEngineOptions.permissions` es obligatorio. Sin políticas, el motor deniega por defecto.
+
+**Consecuencias:**
+
+- Se rompe la API pública anterior que permitía inyectar o mutar registros; las pruebas afectadas se adaptaron para usar la frontera del motor.
+- `AgentNotAssignedError` se conserva como invariante interna, pero ya no es alcanzable a través de la API pública porque `queueTask` siempre asigna un agente.
+- Las lecturas (`getTask`, `getResult` y vistas) siguen siendo públicas y sin autorización en esta subfase; queda registrado como deuda explícita.
+- No hay registro de auditoría persistente. Las importaciones profundas de módulos internos quedan fuera del mapa `exports` del paquete.
+- La prohibición de `any` y la cero dependencias de runtime se mantienen; no se modificó `opencode.jsonc`.

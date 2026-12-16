@@ -1,9 +1,12 @@
 import type {
+  Action,
   Agent,
   AgentId,
   Event,
   IsoTimestamp,
   Provider,
+  Resource,
+  Subject,
   Task,
   TaskError,
   TaskId,
@@ -19,12 +22,22 @@ import {
   AgentNotAssignedError,
   EngineBusyError,
   InvalidTaskTransitionError,
+  PermissionDeniedError,
   TaskNotFoundError,
   UnknownAgentError,
   UnknownProviderError,
 } from "./errors.js";
 import { cloneImmutable } from "./immutable.js";
+import type { PermissionEngine } from "./permission-engine.js";
 import { ProviderRegistry } from "./provider-registry.js";
+import {
+  toReadonlyAgentRegistry,
+  toReadonlyProviderRegistry,
+  toReadonlyTaskRegistry,
+  type ReadonlyAgentRegistry,
+  type ReadonlyProviderRegistry,
+  type ReadonlyTaskRegistry,
+} from "./registry-views.js";
 import {
   defaultIdGenerator,
   isIsoUtcTimestamp,
@@ -32,10 +45,12 @@ import {
   type Clock,
   type IdGenerator,
 } from "./runtime.js";
-import { TaskRegistry } from "./task-registry.js";
+import { TaskRegistry, type TaskTransitionUpdate } from "./task-registry.js";
 
 /** Datos para crear una tarea desde el motor. */
 export interface CreateTaskRequest {
+  /** Identificador explícito opcional; si falta, se genera uno. */
+  readonly id?: TaskId;
   readonly description: string;
   readonly priority?: TaskPriority;
   readonly parentId?: TaskId;
@@ -65,11 +80,10 @@ export type TaskEventListener = (
   event: TaskLifecycleEvent,
 ) => void | Promise<void>;
 
-/** Opciones del motor; los registros y el reloj son inyectables. */
+/** Opciones del motor; el reloj y el generador de IDs son inyectables. */
 export interface TaskEngineOptions {
-  readonly taskRegistry?: TaskRegistry;
-  readonly agentRegistry?: AgentRegistry;
-  readonly providerRegistry?: ProviderRegistry;
+  /** Motor de permisos obligatorio; sin políticas todo queda denegado. */
+  readonly permissions: PermissionEngine;
   readonly clock?: Clock;
   readonly idGenerator?: IdGenerator;
 }
@@ -109,41 +123,76 @@ function terminalEventType(status: TaskResultStatus): TaskLifecycleEventType {
 /**
  * Motor de tareas en memoria.
  *
- * Ejecuta como máximo una tarea simultánea por instancia. La comprobación y
- * adquisición del turno son síncronas antes de cualquier espera al proveedor.
+ * Ejecuta como máximo una tarea simultánea por instancia. Las operaciones
+ * públicas mutantes exigen un `Subject` procedente de una frontera de
+ * confianza y pasan por una única comprobación de permisos antes de tocar el
+ * estado. Las transiciones internas consecuentes no se reautorizan y no son
+ * accesibles desde fuera.
  */
 export class TaskEngine {
-  readonly taskRegistry: TaskRegistry;
-  readonly agentRegistry: AgentRegistry;
-  readonly providerRegistry: ProviderRegistry;
+  readonly taskRegistry: ReadonlyTaskRegistry;
+  readonly agentRegistry: ReadonlyAgentRegistry;
+  readonly providerRegistry: ReadonlyProviderRegistry;
 
-  private readonly clock: Clock;
-  private readonly idGenerator: IdGenerator;
-  private readonly results = new Map<TaskId, TaskResult>();
-  private readonly listeners = new Set<TaskEventListener>();
-  private readonly pendingEvents: TaskLifecycleEvent[] = [];
-  private activeExecution: ActiveExecution | undefined;
-  private emitting = false;
+  #permissions: PermissionEngine;
+  #clock: Clock;
+  #idGenerator: IdGenerator;
+  #tasks: TaskRegistry;
+  #agents: AgentRegistry;
+  #providers: ProviderRegistry;
+  #results = new Map<TaskId, TaskResult>();
+  #listeners = new Set<TaskEventListener>();
+  #pendingEvents: TaskLifecycleEvent[] = [];
+  #activeExecution: ActiveExecution | undefined;
+  #emitting = false;
 
-  constructor(options: TaskEngineOptions = {}) {
-    this.clock = options.clock ?? systemClock;
-    this.idGenerator = options.idGenerator ?? defaultIdGenerator;
-    this.taskRegistry =
-      options.taskRegistry ??
-      new TaskRegistry({ clock: this.clock, idGenerator: this.idGenerator });
-    this.agentRegistry = options.agentRegistry ?? new AgentRegistry();
-    this.providerRegistry = options.providerRegistry ?? new ProviderRegistry();
+  constructor(options: TaskEngineOptions) {
+    this.#permissions = options.permissions;
+    this.#clock = options.clock ?? systemClock;
+    this.#idGenerator = options.idGenerator ?? defaultIdGenerator;
+    this.#tasks = new TaskRegistry({
+      clock: this.#clock,
+      idGenerator: this.#idGenerator,
+    });
+    this.#agents = new AgentRegistry();
+    this.#providers = new ProviderRegistry();
+    this.taskRegistry = toReadonlyTaskRegistry(this.#tasks);
+    this.agentRegistry = toReadonlyAgentRegistry(this.#agents);
+    this.providerRegistry = toReadonlyProviderRegistry(this.#providers);
+  }
+
+  /** Registra un proveedor tras comprobar `provider.register`. */
+  registerProvider(subject: Subject, provider: Provider): Provider {
+    this.#authorize(subject, "provider.register", {
+      type: "provider",
+      id: provider.id,
+    });
+    return this.#providers.register(provider);
+  }
+
+  /** Registra un agente tras comprobar `agent.register`. */
+  registerAgent(subject: Subject, agent: Agent): Agent {
+    this.#authorize(subject, "agent.register", {
+      type: "agent",
+      id: agent.id,
+    });
+    return this.#agents.register(agent);
   }
 
   /** Crea una tarea en `pending` y emite `task.created`. */
-  createTask(request: CreateTaskRequest): Task {
-    const task = this.taskRegistry.create({
+  createTask(subject: Subject, request: CreateTaskRequest): Task {
+    this.#authorize(subject, "task.create", {
+      type: "task",
+      id: request.id ?? "new",
+    });
+    const task = this.#tasks.create({
+      ...(request.id !== undefined ? { id: request.id } : {}),
       description: request.description,
       ...(request.priority !== undefined ? { priority: request.priority } : {}),
       ...(request.parentId !== undefined ? { parentId: request.parentId } : {}),
       ...(request.metadata !== undefined ? { metadata: request.metadata } : {}),
     });
-    this.emitTaskEvent("task.created", task, { status: "pending" });
+    this.#emitTaskEvent("task.created", task, { status: "pending" });
     return task;
   }
 
@@ -151,26 +200,27 @@ export class TaskEngine {
    * Valida agente y proveedor, asigna el agente y pasa la tarea a `queued`.
    * La tarea permanece `pending` si la validación falla.
    */
-  queueTask(taskId: TaskId, agentId: AgentId): Task {
-    const task = this.requireTask(taskId);
+  queueTask(subject: Subject, taskId: TaskId, agentId: AgentId): Task {
+    this.#authorize(subject, "task.queue", { type: "task", id: taskId });
+    const task = this.#requireTask(taskId);
     if (task.status !== "pending") {
       throw new InvalidTaskTransitionError(task.status, "queued");
     }
-    const agent = this.agentRegistry.get(agentId);
+    const agent = this.#agents.get(agentId);
     if (agent === undefined) {
       throw new UnknownAgentError(agentId);
     }
     if (!agent.enabled) {
       throw new AgentDisabledError(agent.id);
     }
-    if (!this.providerRegistry.has(agent.providerId)) {
+    if (!this.#providers.has(agent.providerId)) {
       throw new UnknownProviderError(agent.providerId);
     }
 
-    const queued = this.taskRegistry.transition(taskId, "queued", {
+    const queued = this.#applyTransition(taskId, "queued", {
       assignedAgentId: agent.id,
     });
-    this.emitTaskEvent("task.queued", queued, {
+    this.#emitTaskEvent("task.queued", queued, {
       status: "queued",
       previousStatus: "pending",
     });
@@ -181,67 +231,68 @@ export class TaskEngine {
    * Ejecuta una tarea en cola con el proveedor de su agente asignado.
    *
    * Resuelve con el `TaskResult` final normalizado (incluidos fallos del
-   * proveedor). Rechaza errores de uso: tarea inexistente, estado inválido,
-   * agente/proveedor inválido o motor ocupado.
+   * proveedor). Rechaza errores de uso: permiso denegado, tarea inexistente,
+   * estado inválido, agente/proveedor inválido o motor ocupado.
    */
-  async startTask(taskId: TaskId): Promise<TaskResult> {
-    const task = this.requireTask(taskId);
+  async startTask(subject: Subject, taskId: TaskId): Promise<TaskResult> {
+    this.#authorize(subject, "task.start", { type: "task", id: taskId });
+    const task = this.#requireTask(taskId);
     if (task.status !== "queued") {
       throw new InvalidTaskTransitionError(task.status, "running");
     }
-    if (this.activeExecution !== undefined) {
-      throw new EngineBusyError(this.activeExecution.taskId);
+    if (this.#activeExecution !== undefined) {
+      throw new EngineBusyError(this.#activeExecution.taskId);
     }
 
     const agentId = task.assignedAgentId;
     if (agentId === undefined) {
       throw new AgentNotAssignedError(taskId);
     }
-    const agent = this.agentRegistry.get(agentId);
+    const agent = this.#agents.get(agentId);
     if (agent === undefined) {
       throw new UnknownAgentError(agentId);
     }
     if (!agent.enabled) {
       throw new AgentDisabledError(agent.id);
     }
-    const provider = this.providerRegistry.get(agent.providerId);
+    const provider = this.#providers.get(agent.providerId);
     if (provider === undefined) {
       throw new UnknownProviderError(agent.providerId);
     }
 
-    const startedAt = this.clock();
+    const startedAt = this.#clock();
     const abortController = new AbortController();
     const execution: ActiveExecution = { taskId, abortController };
-    this.activeExecution = execution;
+    this.#activeExecution = execution;
 
     try {
-      const runningTask = this.taskRegistry.transition(taskId, "running");
-      this.emitTaskEvent("task.started", runningTask, {
+      const runningTask = this.#applyTransition(taskId, "running");
+      this.#emitTaskEvent("task.started", runningTask, {
         status: "running",
         previousStatus: "queued",
       });
 
-      const afterStart = this.requireTask(taskId);
+      const afterStart = this.#requireTask(taskId);
       if (afterStart.status === "cancelled") {
-        return this.completeCancelledExecution(taskId, agentId, startedAt);
+        return this.#completeCancelledExecution(taskId, agentId, startedAt);
       }
       if (afterStart.status !== "running") {
         throw new InvalidTaskTransitionError(afterStart.status, "running");
       }
 
-      const outcome = await this.invokeProvider(
+      const outcome = await this.#invokeProvider(
         provider,
         runningTask,
         agent,
         abortController.signal,
       );
 
-      const afterProvider = this.requireTask(taskId);
+      const afterProvider = this.#requireTask(taskId);
       if (afterProvider.status === "cancelled") {
-        return this.completeCancelledExecution(taskId, agentId, startedAt);
+        return this.#completeCancelledExecution(taskId, agentId, startedAt);
       }
       if (afterProvider.status !== "running") {
-        const existing = this.results.get(taskId);
+        const existing = this.#results.get(taskId);
         if (existing !== undefined) {
           return existing;
         }
@@ -249,24 +300,24 @@ export class TaskEngine {
       }
 
       const result = outcome.thrown
-        ? this.createFailureResult(
+        ? this.#createFailureResult(
             taskId,
             agentId,
             startedAt,
             "provider_error",
             "Provider execution failed.",
           )
-        : this.normalizeProviderResult(
+        : this.#normalizeProviderResult(
             outcome.value,
             taskId,
             agentId,
             startedAt,
           );
 
-      return this.finalizeResult(taskId, result);
+      return this.#finalizeResult(taskId, result);
     } finally {
-      if (this.activeExecution === execution) {
-        this.activeExecution = undefined;
+      if (this.#activeExecution === execution) {
+        this.#activeExecution = undefined;
       }
     }
   }
@@ -278,23 +329,24 @@ export class TaskEngine {
    * `AbortSignal` y mantiene ocupado el turno hasta que el proveedor termine.
    * Los estados terminales rechazan cualquier cancelación posterior.
    */
-  cancelTask(taskId: TaskId): Task {
-    const task = this.requireTask(taskId);
+  cancelTask(subject: Subject, taskId: TaskId): Task {
+    this.#authorize(subject, "task.cancel", { type: "task", id: taskId });
+    const task = this.#requireTask(taskId);
     const previousStatus = task.status;
-    const cancelled = this.taskRegistry.transition(taskId, "cancelled");
+    const cancelled = this.#applyTransition(taskId, "cancelled");
 
     if (
       previousStatus === "running" &&
-      this.activeExecution?.taskId === taskId
+      this.#activeExecution?.taskId === taskId
     ) {
       try {
-        this.activeExecution.abortController.abort();
+        this.#activeExecution.abortController.abort();
       } catch {
         // Un oyente de abort defectuoso no debe romper la cancelación lógica.
       }
     }
 
-    this.emitTaskEvent("task.cancelled", cancelled, {
+    this.#emitTaskEvent("task.cancelled", cancelled, {
       status: "cancelled",
       previousStatus,
     });
@@ -303,12 +355,12 @@ export class TaskEngine {
 
   /** Devuelve la tarea o `undefined` si no existe. */
   getTask(taskId: TaskId): Task | undefined {
-    return this.taskRegistry.get(taskId);
+    return this.#tasks.get(taskId);
   }
 
   /** Devuelve el resultado conservado o `undefined` si aún no existe. */
   getResult(taskId: TaskId): TaskResult | undefined {
-    return this.results.get(taskId);
+    return this.#results.get(taskId);
   }
 
   /**
@@ -319,26 +371,41 @@ export class TaskEngine {
     if (typeof listener !== "function") {
       throw new TypeError("Event listener must be a function.");
     }
-    this.listeners.add(listener);
+    this.#listeners.add(listener);
     let active = true;
     return () => {
       if (!active) {
         return;
       }
       active = false;
-      this.listeners.delete(listener);
+      this.#listeners.delete(listener);
     };
   }
 
-  private requireTask(taskId: TaskId): Task {
-    const task = this.taskRegistry.get(taskId);
+  #authorize(subject: Subject, action: Action, resource: Resource): void {
+    const decision = this.#permissions.authorize({ subject, action, resource });
+    if (!decision.allowed) {
+      throw new PermissionDeniedError(decision);
+    }
+  }
+
+  #applyTransition(
+    taskId: TaskId,
+    toStatus: TaskStatus,
+    update?: TaskTransitionUpdate,
+  ): Task {
+    return this.#tasks.transition(taskId, toStatus, update);
+  }
+
+  #requireTask(taskId: TaskId): Task {
+    const task = this.#tasks.get(taskId);
     if (task === undefined) {
       throw new TaskNotFoundError(taskId);
     }
     return task;
   }
 
-  private async invokeProvider(
+  async #invokeProvider(
     provider: Provider,
     task: Task,
     agent: Agent,
@@ -352,22 +419,22 @@ export class TaskEngine {
     }
   }
 
-  private finalizeResult(taskId: TaskId, result: TaskResult): TaskResult {
-    const updated = this.taskRegistry.transition(taskId, result.status);
-    this.results.set(taskId, result);
-    this.emitTaskEvent(terminalEventType(result.status), updated, {
+  #finalizeResult(taskId: TaskId, result: TaskResult): TaskResult {
+    const updated = this.#applyTransition(taskId, result.status);
+    this.#results.set(taskId, result);
+    this.#emitTaskEvent(terminalEventType(result.status), updated, {
       status: result.status,
       previousStatus: "running",
     });
     return result;
   }
 
-  private completeCancelledExecution(
+  #completeCancelledExecution(
     taskId: TaskId,
     agentId: AgentId,
     startedAt: IsoTimestamp,
   ): TaskResult {
-    const existing = this.results.get(taskId);
+    const existing = this.#results.get(taskId);
     if (existing !== undefined) {
       return existing;
     }
@@ -378,13 +445,13 @@ export class TaskEngine {
       output: null,
       error: null,
       startedAt,
-      finishedAt: this.clock(),
+      finishedAt: this.#clock(),
     });
-    this.results.set(taskId, result);
+    this.#results.set(taskId, result);
     return result;
   }
 
-  private createFailureResult(
+  #createFailureResult(
     taskId: TaskId,
     agentId: AgentId,
     startedAt: IsoTimestamp,
@@ -403,18 +470,18 @@ export class TaskEngine {
       output: null,
       error,
       startedAt,
-      finishedAt: this.clock(),
+      finishedAt: this.#clock(),
     });
   }
 
-  private normalizeProviderResult(
+  #normalizeProviderResult(
     raw: unknown,
     taskId: TaskId,
     agentId: AgentId,
     startedAt: IsoTimestamp,
   ): TaskResult {
     const invalid = (): TaskResult =>
-      this.createFailureResult(
+      this.#createFailureResult(
         taskId,
         agentId,
         startedAt,
@@ -526,15 +593,15 @@ export class TaskEngine {
     });
   }
 
-  private emitTaskEvent(
+  #emitTaskEvent(
     type: TaskLifecycleEventType,
     task: Task,
     payload: TaskLifecycleEventPayload,
   ): void {
     const event: TaskLifecycleEvent = Object.freeze({
-      id: this.idGenerator(),
+      id: this.#idGenerator(),
       type,
-      timestamp: this.clock(),
+      timestamp: this.#clock(),
       taskId: task.id,
       ...(task.assignedAgentId !== undefined
         ? { agentId: task.assignedAgentId }
@@ -542,26 +609,26 @@ export class TaskEngine {
       payload: cloneImmutable(payload),
     });
 
-    this.pendingEvents.push(event);
-    if (this.emitting) {
+    this.#pendingEvents.push(event);
+    if (this.#emitting) {
       return;
     }
 
-    this.emitting = true;
+    this.#emitting = true;
     try {
-      while (this.pendingEvents.length > 0) {
-        const next = this.pendingEvents.shift();
+      while (this.#pendingEvents.length > 0) {
+        const next = this.#pendingEvents.shift();
         if (next !== undefined) {
-          this.dispatchEvent(next);
+          this.#dispatchEvent(next);
         }
       }
     } finally {
-      this.emitting = false;
+      this.#emitting = false;
     }
   }
 
-  private dispatchEvent(event: TaskLifecycleEvent): void {
-    for (const listener of [...this.listeners]) {
+  #dispatchEvent(event: TaskLifecycleEvent): void {
+    for (const listener of [...this.#listeners]) {
       try {
         const outcome = listener(event);
         if (isPromiseLike(outcome)) {

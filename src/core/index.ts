@@ -1,15 +1,16 @@
-export { AgentRegistry } from "./agent-registry.js";
 export {
   AgentDisabledError,
   AgentNotAssignedError,
   DuplicateEntityError,
   EngineBusyError,
   InvalidTaskTransitionError,
+  PermissionDeniedError,
   TaskNotFoundError,
   UnknownAgentError,
   UnknownProviderError,
 } from "./errors.js";
-export { ProviderRegistry } from "./provider-registry.js";
+export { PermissionEngine } from "./permission-engine.js";
+export type { PermissionEngineOptions } from "./permission-engine.js";
 export {
   defaultIdGenerator,
   isIsoUtcTimestamp,
@@ -26,12 +27,11 @@ export type {
   TaskLifecycleEventPayload,
   TaskLifecycleEventType,
 } from "./task-engine.js";
-export { TaskRegistry } from "./task-registry.js";
 export type {
-  CreateTaskInput,
-  TaskRegistryOptions,
-  TaskTransitionUpdate,
-} from "./task-registry.js";
+  ReadonlyAgentRegistry,
+  ReadonlyProviderRegistry,
+  ReadonlyTaskRegistry,
+} from "./registry-views.js";
 export {
   TASK_STATUSES,
   TERMINAL_TASK_STATUSES,

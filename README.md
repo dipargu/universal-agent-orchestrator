@@ -2,7 +2,7 @@
 
 Plataforma universal de orquestación multiagente, independiente del proveedor y con un objetivo de coste inicial cero.
 
-> **Estado:** Fase 0.3 — `MockProvider` reutilizable completado. El proyecto todavía no integra proveedores reales ni persiste datos.
+> **Estado:** Fase 0.4-A — contratos y motor determinista de permisos (PA-1) y enforcement con encapsulación de registros (PA-2) implementados. El proyecto todavía no integra proveedores reales ni persiste datos. La validación manual de `build`, `typecheck` y pruebas está pendiente.
 
 ## Visión
 
@@ -20,29 +20,32 @@ La plataforma evolucionará hacia:
 
 La arquitectura completa y las fases previstas están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-## Estado actual (Fase 0.3)
+## Estado actual (Fase 0.4-A)
 
 Incluido:
 
 - TypeScript estricto sobre Node.js con módulos ESM.
 - Contratos fundamentales: `Task`, `Agent`, `Provider`, `TaskResult` y `Event`.
-- Registros en memoria para tareas, agentes y proveedores.
+- Contratos de permisos: `Subject`, `Action`, `Resource`, `Effect`, `Policy` y `PermissionDecision`.
+- Motor determinista de permisos con denegación por defecto, precedencia de `deny` sobre `allow`, especificidad, validación y motivos verificables, sin LLM ni dependencias externas.
+- Registros en memoria para tareas, agentes y proveedores, encapsulados como internos del motor y expuestos mediante vistas de solo lectura.
 - Máquina de estados explícita y validada para tareas.
-- `TaskEngine` con ejecución de una tarea simultánea por instancia, cancelación cooperativa mediante `AbortSignal` y eventos de ciclo de vida.
+- `TaskEngine` con ejecución de una tarea simultánea por instancia, cancelación cooperativa mediante `AbortSignal`, eventos de ciclo de vida y una frontera central de autorización antes de cada operación pública mutante.
 - `MockProvider` reutilizable, determinista, configurable y completamente offline: éxito, fallo controlado, excepciones simuladas, retrasos, cancelación cooperativa, escenario que ignora la cancelación y respuestas tardías.
 - Registro inmutable de invocaciones del `MockProvider` para pruebas.
-- Protección básica frente a mutaciones externas y aislamiento de errores en observadores.
-- Pruebas con el runner nativo `node:test` para contratos, registros, estados, motor, eventos y `MockProvider`.
+- Protección frente a mutaciones externas, vistas sin métodos mutantes y aislamiento de errores en observadores.
+- Pruebas con el runner nativo `node:test` para contratos, permisos, enforcement, registros, estados, motor, eventos y `MockProvider`.
 - Documentación de arquitectura, roadmap y decisiones.
 - Cero dependencias de runtime.
 
 No incluido todavía:
 
+- PA-3 a PA-6 de la propuesta de seguridad: auditoría persistente, autorización de lecturas y otras ampliaciones no autorizadas.
 - Persistencia en disco o SQLite, scheduler avanzado y cola persistente.
 - Orquestador automático o selección inteligente de proveedores/modelos.
 - Adaptadores de proveedores reales y FreeLLMAPI; el primer adaptador real requiere autorización expresa.
 - Bus de eventos general (se ampliará en fases posteriores).
-- Dashboard, MCP, memoria, permisos de runtime o métricas.
+- Dashboard, MCP, memoria o métricas.
 - Publicación o licencia definitiva.
 
 ## Requisitos
@@ -84,6 +87,7 @@ UniversalAgentOrchestrator/
 │   │   ├── agent.ts
 │   │   ├── common.ts
 │   │   ├── event.ts
+│   │   ├── permission.ts
 │   │   ├── provider.ts
 │   │   ├── task-result.ts
 │   │   ├── task.ts
@@ -92,7 +96,9 @@ UniversalAgentOrchestrator/
 │   │   ├── agent-registry.ts
 │   │   ├── errors.ts
 │   │   ├── immutable.ts
+│   │   ├── permission-engine.ts
 │   │   ├── provider-registry.ts
+│   │   ├── registry-views.ts
 │   │   ├── runtime.ts
 │   │   ├── task-engine.ts
 │   │   ├── task-registry.ts
@@ -102,7 +108,8 @@ UniversalAgentOrchestrator/
 │   │   ├── mock-provider.ts
 │   │   └── index.ts
 │   └── index.ts            # Punto de entrada público
-├── tests/                  # Pruebas de contratos, registros, estados, motor, eventos y MockProvider
+├── tests/                  # Pruebas de contratos, permisos, enforcement, registros, estados, motor, eventos y MockProvider
+│   └── support/            # Ayudas de prueba para sujetos y host de confianza
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── DECISIONS.md
@@ -122,21 +129,80 @@ UniversalAgentOrchestrator/
 | `Provider` | Interfaz que deben implementar los adaptadores; `execute(task, agent, options?)` recibe `AbortSignal` opcional. |
 | `TaskResult` | Resultado normalizado de una ejecución. |
 | `Event` | Evento inmutable del dominio para métricas y dashboard; incluye `task.queued`. |
+| `Subject` | Identidad del solicitante (`id`, `kind`, `agentId?`, `taskId?`) procedente de una frontera de confianza. |
+| `Action` | Acción validada, por ejemplo `task.create`, `task.start`, `agent.register`. |
+| `Resource` | Recurso protegido (`type` e `id`). |
+| `Effect` | `"allow"` o `"deny"`. |
+| `Policy` | Regla con `id`, `effect`, patrones `subjects`, `actions` y `resources`, y descripción opcional. |
+| `PermissionDecision` | Resultado congelado con `allowed`, `effect`, `reasonCode`, `reason`, `policyId?`, sujeto, acción, recurso y `evaluatedAt`. |
 
 Todos los contratos son tipos puros: describen datos y límites, no implementan comportamiento. Las reglas de evolución están en [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ## Núcleo en memoria
 
-`TaskEngine` ejecuta tareas con dobles de proveedor locales y deterministas:
+`TaskEngine` ejecuta tareas con dobles de proveedor locales y deterministas. Todas las operaciones públicas mutantes exigen un `Subject` explícito y pasan por la frontera central de autorización:
 
-- `createTask` crea la tarea en `pending`.
-- `queueTask` valida agente y proveedor, asigna el agente y pasa a `queued`.
-- `startTask` ejecuta como máximo una tarea simultánea por motor y devuelve el `TaskResult` normalizado.
-- `cancelTask` cancela antes o durante la ejecución; si el proveedor ignora el `AbortSignal`, el turno sigue ocupado hasta que su promesa termine.
-- Las transiciones inválidas, estados terminales y referencias inexistentes se rechazan.
+- `registerProvider(subject, provider)` y `registerAgent(subject, agent)` autorizan `provider.register` / `agent.register`.
+- `createTask(subject, request)` crea la tarea en `pending`.
+- `queueTask(subject, taskId, agentId)` valida agente y proveedor, asigna el agente y pasa a `queued`.
+- `startTask(subject, taskId)` ejecuta como máximo una tarea simultánea por motor y devuelve el `TaskResult` normalizado.
+- `cancelTask(subject, taskId)` cancela antes o durante la ejecución; si el proveedor ignora el `AbortSignal`, el turno sigue ocupado hasta que su promesa termine.
+- Las transiciones inválidas, estados terminales, referencias inexistentes y permisos denegados se rechazan sin mutar estado ni emitir eventos.
 - Los eventos se emiten en orden por tarea y los errores de los observadores quedan aislados.
+- `taskRegistry`, `agentRegistry` y `providerRegistry` son vistas congeladas de solo lectura; los registros mutables son internos del motor.
 
-Los detalles de concurrencia, cancelación y límites están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/DECISIONS.md`](docs/DECISIONS.md).
+Los detalles de concurrencia, cancelación, permisos y límites están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/DECISIONS.md`](docs/DECISIONS.md).
+
+## Permisos y enforcement
+
+`PermissionEngine` evalúa solicitudes de forma síncrona y determinista, sin LLM ni dependencias externas:
+
+1. Si alguna política `deny` coincide, deniega (`explicit-deny`).
+2. Si no hay `deny` y alguna `allow` coincide, permite (`explicit-allow`).
+3. Si ninguna política coincide, deniega (`default-deny`).
+
+Entre políticas del mismo efecto prevalece la más específica y, en empate, el `id` lexicográficamente menor. Los patrones admiten `*`.
+
+```ts
+import { PermissionEngine, TaskEngine } from "universal-agent-orchestrator";
+
+const permissions = new PermissionEngine({
+  policies: [
+    {
+      id: "host-register",
+      effect: "allow",
+      subjects: ["system:host"],
+      actions: ["agent.register", "provider.register"],
+      resources: ["*"],
+    },
+    {
+      id: "worker-tasks",
+      effect: "allow",
+      subjects: ["agent:worker-1"],
+      actions: ["task.*"],
+      resources: ["task:*"],
+    },
+    {
+      id: "deny-protected-cancel",
+      effect: "deny",
+      subjects: ["agent:worker-1"],
+      actions: ["task.cancel"],
+      resources: ["task:protected-*"],
+    },
+  ],
+});
+
+const engine = new TaskEngine({ permissions });
+const host = { id: "system:host", kind: "system" } as const;
+engine.registerProvider(host, provider);
+engine.registerAgent(host, agent);
+const task = engine.createTask(host, { description: "Trabajo" });
+```
+
+- El `Subject` debe venir de una frontera de confianza; nunca se deriva de `Task.description` o `Task.metadata`.
+- No existe un actor administrador implícito: todo sujeto, incluido uno llamado `admin`, necesita una política que lo autorice.
+- Los registros mutables no se exportan; `TaskEngine` expone vistas de solo lectura y protege las transiciones.
+- Las lecturas (`getTask`, `getResult` y vistas) siguen sin autorización en esta subfase; es una deuda documentada.
 
 ## MockProvider
 

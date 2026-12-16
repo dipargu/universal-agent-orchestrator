@@ -4,14 +4,13 @@ import { describe, it } from "node:test";
 import type { Agent, Provider, TaskResult } from "../src/contracts/index.js";
 import {
   AgentDisabledError,
-  AgentNotAssignedError,
   EngineBusyError,
   InvalidTaskTransitionError,
-  TaskEngine,
   TaskNotFoundError,
   UnknownAgentError,
   UnknownProviderError,
 } from "../src/core/index.js";
+import { HostTaskEngine } from "./support/test-engine.js";
 
 const T0 = "2026-12-16T10:00:00.000Z";
 const T1 = "2026-12-16T10:00:01.000Z";
@@ -77,16 +76,16 @@ function failedResult(
 }
 
 function createEngine(provider: Provider): {
-  readonly engine: TaskEngine;
+  readonly engine: HostTaskEngine;
   readonly events: string[];
 } {
   let sequence = 0;
-  const engine = new TaskEngine({
+  const engine = new HostTaskEngine({
     clock: () => T0,
     idGenerator: () => `id-${++sequence}`,
   });
-  engine.providerRegistry.register(provider);
-  engine.agentRegistry.register(agentFixture);
+  engine.registerProvider(provider);
+  engine.registerAgent(agentFixture);
   const events: string[] = [];
   engine.subscribe((event) => {
     events.push(event.type);
@@ -357,7 +356,7 @@ describe("TaskEngine — concurrencia e impedimento de dobles ejecuciones", () =
     );
     assert.equal(engine.getTask(task.id)?.status, "pending");
 
-    engine.agentRegistry.register({
+    engine.registerAgent({
       id: "agent-sin-proveedor",
       name: "Huérfano",
       providerId: "proveedor-inexistente",
@@ -371,7 +370,7 @@ describe("TaskEngine — concurrencia e impedimento de dobles ejecuciones", () =
     );
     assert.equal(engine.getTask(task.id)?.status, "pending");
 
-    engine.agentRegistry.register({
+    engine.registerAgent({
       id: "agent-deshabilitado",
       name: "Deshabilitado",
       providerId: "fake",
@@ -398,11 +397,10 @@ describe("TaskEngine — concurrencia e impedimento de dobles ejecuciones", () =
       TaskNotFoundError,
     );
 
-    const unassigned = engine.createTask({ description: "Sin agente" });
-    engine.taskRegistry.transition(unassigned.id, "queued");
+    const pending = engine.createTask({ description: "Pendiente" });
     await assert.rejects(
-      () => engine.startTask(unassigned.id),
-      AgentNotAssignedError,
+      () => engine.startTask(pending.id),
+      InvalidTaskTransitionError,
     );
     assert.equal(calls, 0);
     assert.equal(

@@ -7,7 +7,8 @@ import type {
   MockProviderResponse,
   Task,
 } from "../src/index.js";
-import { EngineBusyError, MockProvider, TaskEngine } from "../src/index.js";
+import { EngineBusyError, MockProvider } from "../src/index.js";
+import { HostTaskEngine } from "./support/test-engine.js";
 
 const T0 = "2026-12-16T10:00:00.000Z";
 
@@ -36,16 +37,16 @@ function sequentialClock(start = T0, stepMs = 1000): () => string {
 }
 
 function setupEngine(provider: Provider): {
-  readonly engine: TaskEngine;
+  readonly engine: HostTaskEngine;
   readonly events: string[];
 } {
   let sequence = 0;
-  const engine = new TaskEngine({
+  const engine = new HostTaskEngine({
     clock: () => T0,
     idGenerator: () => `id-${++sequence}`,
   });
-  engine.providerRegistry.register(provider);
-  engine.agentRegistry.register(agentFixture);
+  engine.registerProvider(provider);
+  engine.registerAgent(agentFixture);
   const events: string[] = [];
   engine.subscribe((event) => {
     events.push(event.type);

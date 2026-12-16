@@ -1,4 +1,4 @@
-import type { TaskStatus } from "../contracts/index.js";
+import type { PermissionDecision, TaskStatus } from "../contracts/index.js";
 
 /** Error de identificador duplicado en un registro en memoria. */
 export class DuplicateEntityError extends Error {
@@ -89,5 +89,18 @@ export class EngineBusyError extends Error {
     super(`TaskEngine is busy executing task: ${activeTaskId}`);
     this.name = "EngineBusyError";
     this.activeTaskId = activeTaskId;
+  }
+}
+
+/** La frontera de autorización denegó una operación protegida. */
+export class PermissionDeniedError extends Error {
+  readonly decision: PermissionDecision;
+
+  constructor(decision: PermissionDecision) {
+    super(
+      `Permission denied: ${decision.action} on ${decision.resource.type}:${decision.resource.id} for subject ${decision.subjectId} (${decision.reasonCode}${decision.policyId !== undefined ? `: ${decision.policyId}` : ""})`,
+    );
+    this.name = "PermissionDeniedError";
+    this.decision = decision;
   }
 }

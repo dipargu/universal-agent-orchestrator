@@ -23,7 +23,14 @@ const requiredFiles = [
   "src/contracts/provider.ts",
   "src/contracts/task-result.ts",
   "src/contracts/event.ts",
+  "src/contracts/permission.ts",
+  "src/core/permission-engine.ts",
+  "src/core/registry-views.ts",
   "tests/contracts.test.ts",
+  "tests/permissions.test.ts",
+  "tests/permission-enforcement.test.ts",
+  "tests/support/permissions.ts",
+  "tests/support/test-engine.ts",
 ];
 
 describe("estructura inicial del proyecto", () => {

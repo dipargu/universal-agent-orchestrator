@@ -3,13 +3,11 @@ import { describe, it } from "node:test";
 
 import type { Agent, Provider, TaskResult } from "../src/contracts/index.js";
 import {
-  AgentRegistry,
   DuplicateEntityError,
   InvalidTaskTransitionError,
-  ProviderRegistry,
   TaskNotFoundError,
-  TaskRegistry,
 } from "../src/core/index.js";
+import { HostTaskEngine } from "./support/test-engine.js";
 
 const TIMESTAMP = "2026-12-16T10:00:00.000Z";
 
@@ -40,111 +38,112 @@ const providerFixture: Provider = {
 
 describe("TaskRegistry en memoria", () => {
   it("crea tareas pendientes con identificadores únicos y las consulta", () => {
-    let id = 0;
-    const registry = new TaskRegistry({
+    let sequence = 0;
+    const engine = new HostTaskEngine({
       clock: () => TIMESTAMP,
-      idGenerator: () => `task-${++id}`,
+      idGenerator: () => `id-${++sequence}`,
     });
 
-    const first = registry.create({ description: "Primera" });
-    const second = registry.create({
+    const first = engine.createTask({ description: "Primera" });
+    const second = engine.createTask({
       description: "Segunda",
       priority: "high",
       metadata: { nested: { value: 1 } },
     });
 
-    assert.equal(first.id, "task-1");
+    assert.notEqual(first.id, second.id);
     assert.equal(first.status, "pending");
     assert.equal(first.priority, "normal");
     assert.equal(first.createdAt, TIMESTAMP);
-    assert.equal(second.id, "task-2");
     assert.equal(second.priority, "high");
-    assert.equal(registry.get("task-1")?.description, "Primera");
-    assert.equal(registry.get("missing"), undefined);
-    assert.equal(registry.has("task-2"), true);
-    assert.deepEqual(registry.list(), [first, second]);
+    assert.equal(engine.taskRegistry.get(first.id)?.description, "Primera");
+    assert.equal(engine.taskRegistry.get("missing"), undefined);
+    assert.equal(engine.taskRegistry.has(second.id), true);
+    assert.deepEqual(engine.taskRegistry.list(), [first, second]);
   });
 
   it("rechaza identificadores duplicados e identificadores inválidos", () => {
-    const registry = new TaskRegistry({ clock: () => TIMESTAMP });
-    registry.create({ id: "task-1", description: "Original" });
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+    engine.createTask({ id: "task-1", description: "Original" });
 
     assert.throws(
-      () => registry.create({ id: "task-1", description: "Duplicada" }),
+      () => engine.createTask({ id: "task-1", description: "Duplicada" }),
       (error: unknown) =>
         error instanceof DuplicateEntityError &&
         error.entity === "task" &&
         error.entityId === "task-1",
     );
     assert.throws(
-      () => registry.create({ description: "   " }),
+      () => engine.createTask({ description: "   " }),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        engine.createTask({
+          description: "Prioridad inválida",
+          priority: "urgent" as never,
+        }),
       TypeError,
     );
   });
 
   it("enumera y filtra tareas por estado", () => {
-    let id = 0;
-    const registry = new TaskRegistry({
-      clock: () => TIMESTAMP,
-      idGenerator: () => `task-${++id}`,
-    });
-    const one = registry.create({ description: "Uno" });
-    const two = registry.create({ description: "Dos" });
-    const three = registry.create({ description: "Tres" });
-    registry.transition(one.id, "queued");
-    registry.transition(two.id, "cancelled");
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+    engine.registerProvider(providerFixture);
+    engine.registerAgent(agentFixture);
+    const one = engine.createTask({ description: "Uno" });
+    const two = engine.createTask({ description: "Dos" });
+    const three = engine.createTask({ description: "Tres" });
+    engine.queueTask(one.id, "agent-1");
+    engine.cancelTask(two.id);
 
     assert.deepEqual(
-      registry.listByStatus("pending").map((task) => task.id),
+      engine.taskRegistry.listByStatus("pending").map((task) => task.id),
       [three.id],
     );
     assert.deepEqual(
-      registry.listByStatus("queued").map((task) => task.id),
+      engine.taskRegistry.listByStatus("queued").map((task) => task.id),
       [one.id],
     );
     assert.deepEqual(
-      registry.listByStatus("cancelled").map((task) => task.id),
+      engine.taskRegistry.listByStatus("cancelled").map((task) => task.id),
       [two.id],
     );
-    assert.deepEqual(registry.listByStatus("running"), []);
+    assert.deepEqual(engine.taskRegistry.listByStatus("running"), []);
   });
 
   it("actualiza solo mediante transiciones válidas y rechaza inexistentes", () => {
-    let id = 0;
-    const registry = new TaskRegistry({
-      clock: () => TIMESTAMP,
-      idGenerator: () => `task-${++id}`,
-    });
-    const task = registry.create({ description: "Transición" });
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+    engine.registerProvider(providerFixture);
+    engine.registerAgent(agentFixture);
+    const task = engine.createTask({ description: "Transición" });
 
-    const queued = registry.transition(task.id, "queued", {
-      assignedAgentId: "agent-1",
-    });
+    const queued = engine.queueTask(task.id, "agent-1");
     assert.equal(queued.status, "queued");
     assert.equal(queued.assignedAgentId, "agent-1");
 
     assert.throws(
-      () => registry.transition(task.id, "succeeded"),
+      () => engine.queueTask(task.id, "agent-1"),
       InvalidTaskTransitionError,
     );
-    assert.equal(registry.get(task.id)?.status, "queued");
+    assert.equal(engine.getTask(task.id)?.status, "queued");
 
-    const cancelled = registry.transition(task.id, "cancelled");
+    const cancelled = engine.cancelTask(task.id);
     assert.equal(cancelled.status, "cancelled");
     assert.throws(
-      () => registry.transition(task.id, "running"),
+      () => engine.queueTask(task.id, "agent-1"),
       InvalidTaskTransitionError,
     );
     assert.throws(
-      () => registry.transition("missing", "queued"),
+      () => engine.cancelTask("missing"),
       TaskNotFoundError,
     );
   });
 
   it("protege las tareas frente a mutaciones externas accidentales", () => {
     const metadata = { nested: { value: 1 } };
-    const registry = new TaskRegistry({ clock: () => TIMESTAMP });
-    const task = registry.create({
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+    const task = engine.createTask({
       id: "task-1",
       description: "Inmutable",
       metadata,
@@ -162,46 +161,100 @@ describe("TaskRegistry en memoria", () => {
       const nested = task.metadata?.["nested"] as { value: number };
       nested.value = 99;
     }, TypeError);
-    const listed = registry.list();
+    const listed = engine.taskRegistry.list();
     assert.equal(Object.isFrozen(listed), true);
     assert.throws(() => {
       (listed as unknown[]).push(task);
     }, TypeError);
-    assert.equal(registry.get("task-1")?.status, "pending");
+    assert.equal(engine.getTask("task-1")?.status, "pending");
   });
 });
 
 describe("AgentRegistry y ProviderRegistry en memoria", () => {
   it("registra, consulta y enumera agentes evitando duplicados", () => {
-    const registry = new AgentRegistry();
-    const stored = registry.register({
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+    const stored = engine.registerAgent({
       ...agentFixture,
       metadata: { tag: "uno" },
     });
 
-    assert.equal(registry.get("agent-1")?.name, "Agente de prueba");
-    assert.equal(registry.has("agent-1"), true);
-    assert.deepEqual(registry.list(), [stored]);
-    assert.equal(registry.get("missing"), undefined);
+    assert.equal(engine.agentRegistry.get("agent-1")?.name, "Agente de prueba");
+    assert.equal(engine.agentRegistry.has("agent-1"), true);
+    assert.deepEqual(engine.agentRegistry.list(), [stored]);
+    assert.equal(engine.agentRegistry.get("missing"), undefined);
     assert.equal(Object.isFrozen(stored), true);
     assert.equal(Object.isFrozen(stored.metadata), true);
-    assert.throws(() => registry.register(agentFixture), DuplicateEntityError);
+    assert.throws(() => engine.registerAgent(agentFixture), DuplicateEntityError);
+  });
+
+  it("rechaza agentes con campos inválidos", () => {
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+
+    assert.throws(
+      () => engine.registerAgent({ ...agentFixture, id: "   " }),
+      TypeError,
+    );
+    assert.throws(
+      () => engine.registerAgent({ ...agentFixture, name: "" }),
+      TypeError,
+    );
+    assert.throws(
+      () => engine.registerAgent({ ...agentFixture, providerId: "  " }),
+      TypeError,
+    );
+    assert.throws(
+      () => engine.registerAgent({ ...agentFixture, role: "admin" as never }),
+      TypeError,
+    );
+    assert.throws(
+      () => engine.registerAgent({ ...agentFixture, tier: "enterprise" as never }),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        engine.registerAgent({
+          ...agentFixture,
+          enabled: "yes" as unknown as boolean,
+        }),
+      TypeError,
+    );
   });
 
   it("registra, consulta y enumera proveedores evitando duplicados", () => {
-    const registry = new ProviderRegistry();
-    const stored = registry.register(providerFixture);
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+    const stored = engine.registerProvider(providerFixture);
 
     assert.equal(stored, providerFixture);
-    assert.equal(registry.get("fake"), providerFixture);
-    assert.equal(registry.has("fake"), true);
-    assert.deepEqual(registry.list(), [providerFixture]);
-    assert.equal(Object.isFrozen(registry.list()), true);
-    assert.equal(registry.get("missing"), undefined);
+    assert.equal(engine.providerRegistry.get("fake"), providerFixture);
+    assert.equal(engine.providerRegistry.has("fake"), true);
+    assert.deepEqual(engine.providerRegistry.list(), [providerFixture]);
+    assert.equal(Object.isFrozen(engine.providerRegistry.list()), true);
+    assert.equal(engine.providerRegistry.get("missing"), undefined);
     assert.throws(
-      () => registry.register(providerFixture),
+      () => engine.registerProvider(providerFixture),
       (error: unknown) =>
         error instanceof DuplicateEntityError && error.entity === "provider",
+    );
+  });
+
+  it("rechaza proveedores con campos inválidos", () => {
+    const engine = new HostTaskEngine({ clock: () => TIMESTAMP });
+
+    assert.throws(
+      () => engine.registerProvider({ ...providerFixture, id: "   " }),
+      TypeError,
+    );
+    assert.throws(
+      () => engine.registerProvider({ ...providerFixture, name: "" }),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        engine.registerProvider({
+          ...providerFixture,
+          execute: null as unknown as Provider["execute"],
+        }),
+      TypeError,
     );
   });
 });

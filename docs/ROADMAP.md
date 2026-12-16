@@ -55,12 +55,26 @@ Pendiente y no autorizado:
 
 **Criterio de salida:** `MockProvider` reutilizable probado y `build`/`typecheck`/`test` en verde; cualquier adaptador real solo tras autorización expresa y sin coste no autorizado. El criterio del mock se cumple; la parte de adaptador real permanece fuera de alcance.
 
-## Fase 0.4 — Permisos y seguridad (no autorizada)
+## Fase 0.4-A — Permisos y enforcement (PA-1 y PA-2 implementados; validación manual pendiente)
 
-- Modelo deny-by-default.
-- Políticas por agente, tarea y proveedor.
-- Auditoría de acciones y secretos.
-- Pruebas de aislamiento.
+**Objetivo:** contratos y motor determinista de permisos, más encapsulación de registros y frontera central de autorización en `TaskEngine`.
+
+Entregables:
+
+- Contratos `Subject`, `Action`, `Resource`, `Effect`, `Policy` y `PermissionDecision`.
+- `PermissionEngine` con denegación por defecto, precedencia `deny` sobre `allow`, especificidad, validación y motivos verificables, sin LLM ni dependencias.
+- Registros mutables internos, vistas de solo lectura y métodos públicos de `TaskEngine` con autorización previa.
+- Pruebas de denegación por defecto, permisos explícitos, conflictos, recursos y agentes no autorizados, suplantación, acceso a registros internos y bypass de transiciones.
+- Documentación actualizada (ADR-018 y ADR-019).
+
+**Criterio de salida:** `npm run build`, `npm run typecheck` y `npm test` ejecutados manualmente en verde. No se afirma su resultado hasta la ejecución.
+
+## Fase 0.4-B — Ampliaciones de seguridad (no autorizada)
+
+- PA-3 a PA-6 de la propuesta de seguridad.
+- Auditoría persistente de acciones y secretos.
+- Autorización de lecturas.
+- Otras ampliaciones de aislamiento no incluidas en 0.4-A.
 
 ## Fase 0.5 — Persistencia y memoria (no autorizada)
 
