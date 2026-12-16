@@ -1,11 +1,6 @@
 import type { Provider, ProviderId } from "../contracts/index.js";
 import { DuplicateEntityError } from "./errors.js";
-
-function assertNonEmptyString(value: unknown, label: string): asserts value is string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError(`${label} must be a non-empty string.`);
-  }
-}
+import { assertNonEmptyString, assertValidIdentifier } from "./runtime.js";
 
 /**
  * Registro en memoria de proveedores.
@@ -18,7 +13,28 @@ export class ProviderRegistry {
 
   /** Registra un proveedor y rechaza identificadores duplicados. */
   register(provider: Provider): Provider {
-    assertNonEmptyString(provider.id, "Provider id");
+    if (
+      typeof provider !== "object" ||
+      provider === null ||
+      Array.isArray(provider)
+    ) {
+      throw new TypeError("Provider must be an object.");
+    }
+    const idDescriptor = Object.getOwnPropertyDescriptor(provider, "id");
+    if (
+      idDescriptor !== undefined &&
+      (idDescriptor.get !== undefined || idDescriptor.set !== undefined)
+    ) {
+      throw new TypeError("Provider id must not be an accessor property.");
+    }
+    const nameDescriptor = Object.getOwnPropertyDescriptor(provider, "name");
+    if (
+      nameDescriptor !== undefined &&
+      (nameDescriptor.get !== undefined || nameDescriptor.set !== undefined)
+    ) {
+      throw new TypeError("Provider name must not be an accessor property.");
+    }
+    assertValidIdentifier(provider.id, "Provider id");
     assertNonEmptyString(provider.name, "Provider name");
     if (typeof provider.execute !== "function") {
       throw new TypeError("Provider execute must be a function.");
@@ -32,11 +48,13 @@ export class ProviderRegistry {
 
   /** Devuelve el proveedor o `undefined` si no existe. */
   get(id: ProviderId): Provider | undefined {
+    assertValidIdentifier(id, "Provider id");
     return this.providers.get(id);
   }
 
   /** Indica si existe un proveedor con ese identificador. */
   has(id: ProviderId): boolean {
+    assertValidIdentifier(id, "Provider id");
     return this.providers.has(id);
   }
 

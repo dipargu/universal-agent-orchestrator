@@ -7,7 +7,14 @@ import type {
   ResourceType,
   Subject,
 } from "../contracts/index.js";
-import { isIsoUtcTimestamp, systemClock, type Clock } from "./runtime.js";
+import {
+  assertClock,
+  assertSafePlainObject,
+  isValidIdentifier,
+  readClock,
+  systemClock,
+  type Clock,
+} from "./runtime.js";
 
 /** Opciones del motor de permisos. */
 export interface PermissionEngineOptions {
@@ -50,19 +57,12 @@ const RESOURCE_TYPES: ReadonlySet<ResourceType> = new Set<ResourceType>([
   "system",
 ]);
 
-const POLICY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const SUBJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const SUBJECT_PATTERN = /^[A-Za-z0-9*][A-Za-z0-9*._:-]*$/;
 const ACTION_PATTERN = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9-]*)+$/;
 const ACTION_POLICY_PATTERN = /^(?:\*|[a-z][a-z0-9]*(?:\.(?:[a-z][a-z0-9-]*|\*))+)$/;
 const RESOURCE_TYPE_PATTERN = /^[a-z][a-z0-9-]*$/;
-const RESOURCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const RESOURCE_PATTERN =
   /^(?:\*|[a-z][a-z0-9-]*:(?:[A-Za-z0-9*][A-Za-z0-9*._:-]*|\*))$/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function patternToRegExp(pattern: string): RegExp {
   const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
@@ -105,11 +105,9 @@ function validatePatternList(
 }
 
 function validatePolicy(raw: unknown, index: number): Policy {
-  if (!isRecord(raw)) {
-    throw new TypeError(`Policy at index ${index} must be an object.`);
-  }
+  assertSafePlainObject(raw, `Policy at index ${index}`);
   const id = raw["id"];
-  if (typeof id !== "string" || !POLICY_ID_PATTERN.test(id)) {
+  if (!isValidIdentifier(id)) {
     throw new TypeError(`Policy at index ${index} has an invalid id.`);
   }
   const effect = raw["effect"];
@@ -158,11 +156,9 @@ function compilePolicies(policies: readonly unknown[]): readonly CompiledPolicy[
 }
 
 function validateSubject(value: unknown): Subject {
-  if (!isRecord(value)) {
-    throw new TypeError("Permission subject must be an object.");
-  }
+  assertSafePlainObject(value, "Permission subject");
   const id = value["id"];
-  if (typeof id !== "string" || !SUBJECT_ID_PATTERN.test(id)) {
+  if (!isValidIdentifier(id)) {
     throw new TypeError("Permission subject id is invalid.");
   }
   const kind = value["kind"];
@@ -172,7 +168,7 @@ function validateSubject(value: unknown): Subject {
   const rawAgentId = value["agentId"];
   let agentId: string | undefined;
   if (kind === "agent") {
-    if (typeof rawAgentId !== "string" || !RESOURCE_ID_PATTERN.test(rawAgentId)) {
+    if (!isValidIdentifier(rawAgentId)) {
       throw new TypeError("Agent subject requires a valid agentId.");
     }
     agentId = rawAgentId;
@@ -182,7 +178,7 @@ function validateSubject(value: unknown): Subject {
   const rawTaskId = value["taskId"];
   let taskId: string | undefined;
   if (rawTaskId !== undefined) {
-    if (typeof rawTaskId !== "string" || !RESOURCE_ID_PATTERN.test(rawTaskId)) {
+    if (!isValidIdentifier(rawTaskId)) {
       throw new TypeError("Permission subject taskId is invalid.");
     }
     taskId = rawTaskId;
@@ -204,9 +200,7 @@ function validateAction(value: unknown): Action {
 }
 
 function validateResource(value: unknown): Resource {
-  if (!isRecord(value)) {
-    throw new TypeError("Permission resource must be an object.");
-  }
+  assertSafePlainObject(value, "Permission resource");
   const type = value["type"];
   if (
     typeof type !== "string" ||
@@ -216,7 +210,7 @@ function validateResource(value: unknown): Resource {
     throw new TypeError("Permission resource type is invalid.");
   }
   const id = value["id"];
-  if (typeof id !== "string" || !RESOURCE_ID_PATTERN.test(id)) {
+  if (!isValidIdentifier(id)) {
     throw new TypeError("Permission resource id is invalid.");
   }
   const resource: Resource = { type: type as ResourceType, id };
@@ -291,9 +285,13 @@ export class PermissionEngine {
   #clock: Clock;
 
   constructor(options: PermissionEngineOptions = {}) {
+    assertSafePlainObject(options, "PermissionEngine options");
     const policies = options.policies ?? [];
     if (!Array.isArray(policies)) {
       throw new TypeError("Permission policies must be an array.");
+    }
+    if (options.clock !== undefined) {
+      assertClock(options.clock, "PermissionEngine clock");
     }
     this.#clock = options.clock ?? systemClock;
     this.#policies = compilePolicies(policies);
@@ -301,9 +299,7 @@ export class PermissionEngine {
 
   /** Evalúa una solicitud sin efectos secundarios ni dependencias externas. */
   authorize(request: PermissionRequest): PermissionDecision {
-    if (!isRecord(request)) {
-      throw new TypeError("Permission request must be an object.");
-    }
+    assertSafePlainObject(request, "Permission request");
     const subject = validateSubject(request.subject);
     const action = validateAction(request.action);
     const resource = validateResource(request.resource);
@@ -324,10 +320,7 @@ export class PermissionEngine {
       }
     }
 
-    const evaluatedAt = this.#clock();
-    if (!isIsoUtcTimestamp(evaluatedAt)) {
-      throw new TypeError("Permission engine clock returned an invalid ISO UTC timestamp.");
-    }
+    const evaluatedAt = readClock(this.#clock, "PermissionEngine clock");
 
     if (denyWinner !== undefined) {
       return this.#decision({

@@ -28,7 +28,7 @@ import {
   UnknownProviderError,
 } from "./errors.js";
 import { cloneImmutable } from "./immutable.js";
-import type { PermissionEngine } from "./permission-engine.js";
+import { PermissionEngine } from "./permission-engine.js";
 import { ProviderRegistry } from "./provider-registry.js";
 import {
   toReadonlyAgentRegistry,
@@ -39,8 +39,16 @@ import {
   type ReadonlyTaskRegistry,
 } from "./registry-views.js";
 import {
+  assertClock,
+  assertIdGenerator,
+  assertSafePlainObject,
+  assertValidIdentifier,
   defaultIdGenerator,
+  generateIdentifier,
   isIsoUtcTimestamp,
+  normalizeTokenUsage,
+  readClock,
+  readOwnDataProperty,
   systemClock,
   type Clock,
   type IdGenerator,
@@ -97,10 +105,6 @@ type ProviderOutcome =
   | { readonly thrown: true }
   | { readonly thrown: false; readonly value: unknown };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
     (typeof value === "object" || typeof value === "function") &&
@@ -141,12 +145,25 @@ export class TaskEngine {
   #agents: AgentRegistry;
   #providers: ProviderRegistry;
   #results = new Map<TaskId, TaskResult>();
+  #lastEventTimestamps = new Map<TaskId, IsoTimestamp>();
   #listeners = new Set<TaskEventListener>();
   #pendingEvents: TaskLifecycleEvent[] = [];
   #activeExecution: ActiveExecution | undefined;
   #emitting = false;
 
   constructor(options: TaskEngineOptions) {
+    assertSafePlainObject(options, "TaskEngine options");
+    if (!(options.permissions instanceof PermissionEngine)) {
+      throw new TypeError(
+        "TaskEngine permissions must be a PermissionEngine instance.",
+      );
+    }
+    if (options.clock !== undefined) {
+      assertClock(options.clock, "TaskEngine clock");
+    }
+    if (options.idGenerator !== undefined) {
+      assertIdGenerator(options.idGenerator, "TaskEngine idGenerator");
+    }
     this.#permissions = options.permissions;
     this.#clock = options.clock ?? systemClock;
     this.#idGenerator = options.idGenerator ?? defaultIdGenerator;
@@ -163,6 +180,21 @@ export class TaskEngine {
 
   /** Registra un proveedor tras comprobar `provider.register`. */
   registerProvider(subject: Subject, provider: Provider): Provider {
+    if (
+      typeof provider !== "object" ||
+      provider === null ||
+      Array.isArray(provider)
+    ) {
+      throw new TypeError("Provider must be an object.");
+    }
+    const idDescriptor = Object.getOwnPropertyDescriptor(provider, "id");
+    if (
+      idDescriptor !== undefined &&
+      (idDescriptor.get !== undefined || idDescriptor.set !== undefined)
+    ) {
+      throw new TypeError("Provider id must not be an accessor property.");
+    }
+    assertValidIdentifier(provider.id, "Provider id");
     this.#authorize(subject, "provider.register", {
       type: "provider",
       id: provider.id,
@@ -172,6 +204,8 @@ export class TaskEngine {
 
   /** Registra un agente tras comprobar `agent.register`. */
   registerAgent(subject: Subject, agent: Agent): Agent {
+    assertSafePlainObject(agent, "Agent");
+    assertValidIdentifier(agent.id, "Agent id");
     this.#authorize(subject, "agent.register", {
       type: "agent",
       id: agent.id,
@@ -181,6 +215,10 @@ export class TaskEngine {
 
   /** Crea una tarea en `pending` y emite `task.created`. */
   createTask(subject: Subject, request: CreateTaskRequest): Task {
+    assertSafePlainObject(request, "CreateTaskRequest");
+    if (request.id !== undefined) {
+      assertValidIdentifier(request.id, "Task id");
+    }
     this.#authorize(subject, "task.create", {
       type: "task",
       id: request.id ?? "new",
@@ -201,7 +239,9 @@ export class TaskEngine {
    * La tarea permanece `pending` si la validación falla.
    */
   queueTask(subject: Subject, taskId: TaskId, agentId: AgentId): Task {
+    assertValidIdentifier(taskId, "Task id");
     this.#authorize(subject, "task.queue", { type: "task", id: taskId });
+    assertValidIdentifier(agentId, "Agent id");
     const task = this.#requireTask(taskId);
     if (task.status !== "pending") {
       throw new InvalidTaskTransitionError(task.status, "queued");
@@ -235,6 +275,7 @@ export class TaskEngine {
    * estado inválido, agente/proveedor inválido o motor ocupado.
    */
   async startTask(subject: Subject, taskId: TaskId): Promise<TaskResult> {
+    assertValidIdentifier(taskId, "Task id");
     this.#authorize(subject, "task.start", { type: "task", id: taskId });
     const task = this.#requireTask(taskId);
     if (task.status !== "queued") {
@@ -260,7 +301,11 @@ export class TaskEngine {
       throw new UnknownProviderError(agent.providerId);
     }
 
-    const startedAt = this.#clock();
+    const startedAt = readClock(
+      this.#clock,
+      "TaskEngine clock",
+      task.createdAt,
+    );
     const abortController = new AbortController();
     const execution: ActiveExecution = { taskId, abortController };
     this.#activeExecution = execution;
@@ -330,6 +375,7 @@ export class TaskEngine {
    * Los estados terminales rechazan cualquier cancelación posterior.
    */
   cancelTask(subject: Subject, taskId: TaskId): Task {
+    assertValidIdentifier(taskId, "Task id");
     this.#authorize(subject, "task.cancel", { type: "task", id: taskId });
     const task = this.#requireTask(taskId);
     const previousStatus = task.status;
@@ -355,11 +401,13 @@ export class TaskEngine {
 
   /** Devuelve la tarea o `undefined` si no existe. */
   getTask(taskId: TaskId): Task | undefined {
+    assertValidIdentifier(taskId, "Task id");
     return this.#tasks.get(taskId);
   }
 
   /** Devuelve el resultado conservado o `undefined` si aún no existe. */
   getResult(taskId: TaskId): TaskResult | undefined {
+    assertValidIdentifier(taskId, "Task id");
     return this.#results.get(taskId);
   }
 
@@ -438,6 +486,7 @@ export class TaskEngine {
     if (existing !== undefined) {
       return existing;
     }
+    const finishedAt = readClock(this.#clock, "TaskEngine clock", startedAt);
     const result: TaskResult = Object.freeze({
       taskId,
       agentId,
@@ -445,7 +494,7 @@ export class TaskEngine {
       output: null,
       error: null,
       startedAt,
-      finishedAt: this.#clock(),
+      finishedAt,
     });
     this.#results.set(taskId, result);
     return result;
@@ -458,6 +507,7 @@ export class TaskEngine {
     code: string,
     message: string,
   ): TaskResult {
+    const finishedAt = readClock(this.#clock, "TaskEngine clock", startedAt);
     const error: TaskError = Object.freeze({
       code,
       message,
@@ -470,7 +520,7 @@ export class TaskEngine {
       output: null,
       error,
       startedAt,
-      finishedAt: this.#clock(),
+      finishedAt,
     });
   }
 
@@ -489,108 +539,151 @@ export class TaskEngine {
         "Provider returned an invalid TaskResult.",
       );
 
-    if (!isRecord(raw)) {
-      return invalid();
-    }
-    if (raw["taskId"] !== taskId || raw["agentId"] !== agentId) {
-      return invalid();
-    }
+    try {
+      assertSafePlainObject(raw, "Provider result");
 
-    const status = raw["status"];
-    if (
-      status !== "succeeded" &&
-      status !== "failed" &&
-      status !== "cancelled"
-    ) {
-      return invalid();
-    }
-
-    const resultStartedAt = raw["startedAt"];
-    const finishedAt = raw["finishedAt"];
-    if (
-      !isIsoUtcTimestamp(resultStartedAt) ||
-      !isIsoUtcTimestamp(finishedAt) ||
-      Date.parse(finishedAt) < Date.parse(resultStartedAt)
-    ) {
-      return invalid();
-    }
-
-    let usage: TokenUsage | undefined;
-    const rawUsage = raw["usage"];
-    if (rawUsage !== undefined) {
-      if (!isRecord(rawUsage)) {
-        return invalid();
-      }
-      const inputTokens = rawUsage["inputTokens"];
-      const outputTokens = rawUsage["outputTokens"];
+      const rawTaskId = readOwnDataProperty(raw, "taskId");
+      const rawAgentId = readOwnDataProperty(raw, "agentId");
       if (
-        typeof inputTokens !== "number" ||
-        !Number.isFinite(inputTokens) ||
-        inputTokens < 0 ||
-        typeof outputTokens !== "number" ||
-        !Number.isFinite(outputTokens) ||
-        outputTokens < 0
+        !rawTaskId.present ||
+        !rawTaskId.valid ||
+        rawTaskId.value !== taskId ||
+        !rawAgentId.present ||
+        !rawAgentId.valid ||
+        rawAgentId.value !== agentId
       ) {
         return invalid();
       }
-      usage = Object.freeze({ inputTokens, outputTokens });
-    }
 
-    const output = raw["output"];
-    const rawError = raw["error"];
-    const common = {
-      taskId,
-      agentId,
-      startedAt: resultStartedAt,
-      finishedAt,
-      ...(usage !== undefined ? { usage } : {}),
-    };
-
-    if (status === "succeeded") {
-      if (typeof output !== "string" || rawError !== null) {
+      const rawStatus = readOwnDataProperty(raw, "status");
+      if (!rawStatus.present || !rawStatus.valid) {
         return invalid();
       }
-      return Object.freeze({
-        ...common,
-        status,
-        output,
-        error: null,
-      });
-    }
-
-    if (status === "failed") {
-      if (output !== null || !isRecord(rawError)) {
-        return invalid();
-      }
-      const code = rawError["code"];
-      const message = rawError["message"];
-      const retryable = rawError["retryable"];
+      const status = rawStatus.value;
       if (
-        typeof code !== "string" ||
-        code.length === 0 ||
-        typeof message !== "string" ||
-        typeof retryable !== "boolean"
+        status !== "succeeded" &&
+        status !== "failed" &&
+        status !== "cancelled"
       ) {
         return invalid();
       }
-      const error: TaskError = Object.freeze({ code, message, retryable });
+
+      const rawStartedAt = readOwnDataProperty(raw, "startedAt");
+      const rawFinishedAt = readOwnDataProperty(raw, "finishedAt");
+      if (
+        !rawStartedAt.present ||
+        !rawStartedAt.valid ||
+        !rawFinishedAt.present ||
+        !rawFinishedAt.valid
+      ) {
+        return invalid();
+      }
+      const resultStartedAt = rawStartedAt.value;
+      const finishedAt = rawFinishedAt.value;
+      if (
+        !isIsoUtcTimestamp(resultStartedAt) ||
+        !isIsoUtcTimestamp(finishedAt) ||
+        Date.parse(finishedAt) < Date.parse(resultStartedAt)
+      ) {
+        return invalid();
+      }
+
+      let usage: TokenUsage | undefined;
+      const rawUsageProp = readOwnDataProperty(raw, "usage");
+      if (rawUsageProp.present) {
+        if (!rawUsageProp.valid) {
+          return invalid();
+        }
+        if (rawUsageProp.value !== undefined) {
+          usage = normalizeTokenUsage(
+            rawUsageProp.value,
+            "Provider result usage",
+          );
+        }
+      }
+
+      const rawOutputProp = readOwnDataProperty(raw, "output");
+      const rawErrorProp = readOwnDataProperty(raw, "error");
+      if (
+        !rawOutputProp.present ||
+        !rawOutputProp.valid ||
+        !rawErrorProp.present ||
+        !rawErrorProp.valid
+      ) {
+        return invalid();
+      }
+      const output = rawOutputProp.value;
+      const rawError = rawErrorProp.value;
+      const common = {
+        taskId,
+        agentId,
+        startedAt: resultStartedAt,
+        finishedAt,
+        ...(usage !== undefined ? { usage } : {}),
+      };
+
+      if (status === "succeeded") {
+        if (typeof output !== "string" || rawError !== null) {
+          return invalid();
+        }
+        return Object.freeze({
+          ...common,
+          status,
+          output,
+          error: null,
+        });
+      }
+
+      if (status === "failed") {
+        if (output !== null) {
+          return invalid();
+        }
+        assertSafePlainObject(rawError, "Provider result error");
+        const codeProp = readOwnDataProperty(rawError, "code");
+        const messageProp = readOwnDataProperty(rawError, "message");
+        const retryableProp = readOwnDataProperty(rawError, "retryable");
+        if (
+          !codeProp.present ||
+          !codeProp.valid ||
+          !messageProp.present ||
+          !messageProp.valid ||
+          !retryableProp.present ||
+          !retryableProp.valid
+        ) {
+          return invalid();
+        }
+        const code = codeProp.value;
+        const message = messageProp.value;
+        const retryable = retryableProp.value;
+        if (
+          typeof code !== "string" ||
+          code.trim().length === 0 ||
+          typeof message !== "string" ||
+          typeof retryable !== "boolean"
+        ) {
+          return invalid();
+        }
+        const error: TaskError = Object.freeze({ code, message, retryable });
+        return Object.freeze({
+          ...common,
+          status,
+          output: null,
+          error,
+        });
+      }
+
+      if (output !== null || rawError !== null) {
+        return invalid();
+      }
       return Object.freeze({
         ...common,
         status,
         output: null,
-        error,
+        error: null,
       });
-    }
-
-    if (output !== null || rawError !== null) {
+    } catch {
       return invalid();
     }
-    return Object.freeze({
-      ...common,
-      status,
-      output: null,
-      error: null,
-    });
   }
 
   #emitTaskEvent(
@@ -598,10 +691,16 @@ export class TaskEngine {
     task: Task,
     payload: TaskLifecycleEventPayload,
   ): void {
+    const minTimestamp =
+      this.#lastEventTimestamps.get(task.id) ?? task.createdAt;
+    const timestamp = readClock(this.#clock, "TaskEngine clock", minTimestamp);
+    const id = generateIdentifier(this.#idGenerator, "Event id");
+    this.#lastEventTimestamps.set(task.id, timestamp);
+
     const event: TaskLifecycleEvent = Object.freeze({
-      id: this.#idGenerator(),
+      id,
       type,
-      timestamp: this.#clock(),
+      timestamp,
       taskId: task.id,
       ...(task.assignedAgentId !== undefined
         ? { agentId: task.assignedAgentId }

@@ -1,5 +1,10 @@
 import type { AgentId, IsoTimestamp, Task, TaskStatus } from "../contracts/index.js";
 import { InvalidTaskTransitionError } from "./errors.js";
+import {
+  assertSafePlainObject,
+  assertValidIdentifier,
+  isIsoUtcTimestamp,
+} from "./runtime.js";
 
 /** Todos los estados válidos del ciclo de vida de una tarea. */
 export const TASK_STATUSES: readonly TaskStatus[] = Object.freeze([
@@ -93,6 +98,31 @@ export function transitionTask(
   timestamp: IsoTimestamp,
   options?: TaskTransitionOptions,
 ): TaskStateTransition {
+  assertSafePlainObject(task, "Task");
+  if (!isTaskStatus(task.status)) {
+    throw new TypeError(`Unknown task status: ${String(task.status)}`);
+  }
+  if (!isTaskStatus(to)) {
+    throw new TypeError(`Unknown task status: ${String(to)}`);
+  }
+  if (!isIsoUtcTimestamp(task.createdAt)) {
+    throw new TypeError("Task createdAt must be a valid ISO UTC timestamp.");
+  }
+  if (!isIsoUtcTimestamp(timestamp)) {
+    throw new TypeError("Transition timestamp must be a valid ISO UTC timestamp.");
+  }
+  if (Date.parse(timestamp) < Date.parse(task.createdAt)) {
+    throw new TypeError(
+      "Transition timestamp cannot precede task creation timestamp.",
+    );
+  }
+  if (options !== undefined) {
+    assertSafePlainObject(options as unknown, "Task transition options");
+    if (options.assignedAgentId !== undefined) {
+      assertValidIdentifier(options.assignedAgentId, "Task assignedAgentId");
+    }
+  }
+
   assertTaskTransition(task.status, to);
 
   const nextTask: Task = Object.freeze({

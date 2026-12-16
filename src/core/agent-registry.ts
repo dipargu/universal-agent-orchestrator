@@ -1,12 +1,11 @@
 import type { Agent, AgentId } from "../contracts/index.js";
 import { DuplicateEntityError } from "./errors.js";
-import { cloneImmutable } from "./immutable.js";
-
-function assertNonEmptyString(value: unknown, label: string): asserts value is string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError(`${label} must be a non-empty string.`);
-  }
-}
+import { cloneMetadata } from "./immutable.js";
+import {
+  assertNonEmptyString,
+  assertSafePlainObject,
+  assertValidIdentifier,
+} from "./runtime.js";
 
 /**
  * Registro en memoria de agentes.
@@ -19,9 +18,10 @@ export class AgentRegistry {
 
   /** Registra un agente y rechaza identificadores duplicados. */
   register(agent: Agent): Agent {
-    assertNonEmptyString(agent.id, "Agent id");
+    assertSafePlainObject(agent, "Agent");
+    assertValidIdentifier(agent.id, "Agent id");
     assertNonEmptyString(agent.name, "Agent name");
-    assertNonEmptyString(agent.providerId, "Agent providerId");
+    assertValidIdentifier(agent.providerId, "Agent providerId");
     if (agent.role !== "orchestrator" && agent.role !== "worker") {
       throw new TypeError(`Unknown agent role: ${String(agent.role)}`);
     }
@@ -36,7 +36,9 @@ export class AgentRegistry {
     }
 
     const metadata =
-      agent.metadata !== undefined ? cloneImmutable(agent.metadata) : undefined;
+      agent.metadata !== undefined
+        ? cloneMetadata(agent.metadata, "Agent metadata")
+        : undefined;
 
     const stored: Agent = Object.freeze({
       id: agent.id,
@@ -54,11 +56,13 @@ export class AgentRegistry {
 
   /** Devuelve el agente o `undefined` si no existe. */
   get(id: AgentId): Agent | undefined {
+    assertValidIdentifier(id, "Agent id");
     return this.agents.get(id);
   }
 
   /** Indica si existe un agente con ese identificador. */
   has(id: AgentId): boolean {
+    assertValidIdentifier(id, "Agent id");
     return this.agents.has(id);
   }
 

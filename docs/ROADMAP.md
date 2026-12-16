@@ -51,11 +51,19 @@ Publicar un **MVP funcional, de código abierto y con demo web pública antes de
 
 ## Imprescindible para el MVP (objetivo: antes del 31 de diciembre de 2026)
 
-### Fase 0.4-B — Correcciones de seguridad pendientes *(siguiente paso)*
+### Fase 0.4-B — Correcciones de seguridad pendientes *(en curso: 0.4-B1 completada)*
 
 **Objetivo:** cerrar las brechas de seguridad conocidas antes de conectar adaptadores reales o exponer una interfaz web.
 
-Entregables:
+Completado en **Fase 0.4-B1 — Endurecimiento de fronteras del núcleo** (ADR-021):
+
+- P-04: protección de normalización de resultados de proveedor para impedir tareas atascadas en `running`.
+- P-01: endurecimiento de `cloneImmutable` frente a claves peligrosas, getters, referencias circulares, valores no planos y profundidad excesiva.
+- P-06: validación en runtime de identificadores, `metadata`, `usage` y objetos en fronteras del núcleo y `MockProvider`.
+- P-16: validación de `clock`, `idGenerator`, fechas ISO UTC reales y coherencia temporal no decreciente.
+- Corrección del descubrimiento de tests para excluir `tests/support/`.
+
+Pendiente para el resto de 0.4-B:
 
 - Autorización en operaciones de lectura (`getTask`, `getResult` y vistas) o frontera de lectura controlada por `PermissionEngine`.
 - Timeout configurable en `TaskEngine` para evitar que un proveedor que ignore `AbortSignal` bloquee el turno indefinidamente.

@@ -24,7 +24,7 @@
     "dev": "tsc -p tsconfig.json --watch --preserveWatchOutput",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests"
+    "test": "tsc -p tsconfig.test.json && node --test \"dist-test/tests/*.test.js\""
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

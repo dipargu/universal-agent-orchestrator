@@ -54,6 +54,10 @@ describe("estructura inicial del proyecto", () => {
     for (const script of ["dev", "build", "typecheck", "test"]) {
       assert.equal(typeof pkg.scripts?.[script], "string", `Falta el script ${script}`);
     }
+    assert.ok(
+      pkg.scripts?.["test"]?.includes("*.test.js"),
+      "El script test debe limitar el descubrimiento a archivos *.test.js",
+    );
     assert.deepEqual(
       pkg.dependencies ?? {},
       {},

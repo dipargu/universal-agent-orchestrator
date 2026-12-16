@@ -349,3 +349,24 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - La ruta al MVP es más corta, verificable y coherente con el plazo del 31 de diciembre de 2026.
 - El núcleo en memoria sigue siendo la base del MVP; no se añade complejidad de base de datos ni de servidor MCP hasta después de entregar la demo pública.
 - Ninguna fase nueva comienza sin autorización explícita y las métricas publicadas deberán basarse siempre en mediciones reales, nunca estimadas o inventadas.
+
+## ADR-021 — Endurecimiento de fronteras del núcleo (Fase 0.4-B1: P-04, P-01, P-06, P-16)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** la auditoría de seguridad previa a los adaptadores reales identificó cuatro vulnerabilidades en las fronteras en memoria del núcleo: (P-04) resultados defectuosos del proveedor con getters que lanzan o `Proxy` hostiles podían lanzar durante la normalización y dejar la tarea bloqueada en `running`; (P-01) `cloneImmutable` aceptaba claves peligrosas (`__proto__`, `constructor`, `prototype`), invocaba getters, preservaba referencias circulares y valores no planos sin límite de profundidad; (P-06) varios puntos de entrada no validaban en runtime objetos planos, identificadores, `metadata` ni `usage`; y (P-16) `clock`, `idGenerator`, las fechas inexistentes en calendario (como `2026-02-30`) y la coherencia temporal no se verificaban de forma uniforme. Además, `node --test dist-test/tests` ejecutaba `tests/support/test-engine.js` como archivo de pruebas.
+
+**Decisión:**
+
+- **P-04:** envolver la normalización de `TaskResult` en `TaskEngine` con captura defensiva y lectura exclusiva de propiedades propias de datos sobre objetos planos (`assertSafePlainObject` y `readOwnDataProperty`), convirtiendo cualquier resultado defectuoso en fallo controlado (`invalid_result`) que transiciona la tarea a `failed`, emite `task.failed` y libera el turno.
+- **P-01:** endurecer `cloneImmutable` para rechazar claves peligrosas (`__proto__`, `constructor`, `prototype`), getters/setters, símbolos, valores no planos, funciones, números no finitos, referencias circulares, profundidad superior a `32` niveles y grafos por encima del presupuesto de nodos; añadir `cloneMetadata` para exigir objeto plano en `metadata`.
+- **P-06:** centralizar validaciones en `src/core/runtime.ts` y aplicarlas en `TaskEngine`, `PermissionEngine`, `TaskRegistry`, `AgentRegistry`, `ProviderRegistry`, `task-state-machine` y `MockProvider` (objetos planos sin accessors, identificadores compatibles con políticas de hasta 128 caracteres, prohibición de `parentId === id`, `TokenUsage` con enteros seguros no negativos sin claves extra y rechazo de accessors en `provider.id`/`provider.name`).
+- **P-16:** validar que `clock` e `idGenerator` sean funciones al construir, exigir fechas ISO 8601 UTC existentes en calendario real en `isIsoUtcTimestamp`, validar los IDs generados (incluidos los de eventos) y comprobar monotonicidad temporal no decreciente (`>=`) en transiciones, ejecuciones, eventos y `MockProvider`.
+- **Descubrimiento de tests:** restringir el script `test` de `package.json` a `node --test "dist-test/tests/*.test.js"` para excluir `tests/support/`.
+
+**Consecuencias:**
+
+- Ningún resultado defectuoso del proveedor puede dejar una tarea atascada en `running`.
+- Los datos de entrada y metadatos quedan acotados a estructuras planas acíclicas y serializables; los identificadores no compatibles con el formato de políticas se rechazan de forma temprana con `TypeError`.
+- No se introducen dependencias externas ni cambios en los contratos públicos; siguen pendientes para el resto de la Fase 0.4-B la autorización de lecturas, el timeout configurable y la auditoría en memoria de permisos.

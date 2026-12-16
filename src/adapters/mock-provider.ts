@@ -11,6 +11,15 @@ import type {
   TaskResult,
   TokenUsage,
 } from "../contracts/index.js";
+import {
+  assertClock,
+  assertNonEmptyString,
+  assertSafePlainObject,
+  assertValidIdentifier,
+  normalizeTokenUsage,
+  readClock,
+  systemClock,
+} from "../core/runtime.js";
 
 /** Respuesta simulada de éxito. */
 export interface MockSuccessResponse {
@@ -96,15 +105,6 @@ const DEFAULT_SUCCESS_RESPONSE: MockSuccessResponse = Object.freeze({
   kind: "success",
 });
 
-function assertNonEmptyString(
-  value: unknown,
-  label: string,
-): asserts value is string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError(`${label} must be a non-empty string.`);
-  }
-}
-
 function normalizeDelay(
   value: number | undefined,
   label: string,
@@ -125,28 +125,14 @@ function normalizeUsage(
   if (usage === undefined) {
     return undefined;
   }
-  if (
-    typeof usage.inputTokens !== "number" ||
-    !Number.isFinite(usage.inputTokens) ||
-    usage.inputTokens < 0 ||
-    typeof usage.outputTokens !== "number" ||
-    !Number.isFinite(usage.outputTokens) ||
-    usage.outputTokens < 0
-  ) {
-    throw new TypeError(
-      `${label} must contain non-negative finite token counts.`,
-    );
-  }
-  return Object.freeze({
-    inputTokens: usage.inputTokens,
-    outputTokens: usage.outputTokens,
-  });
+  return normalizeTokenUsage(usage, label);
 }
 
 function normalizeResponse(
   response: MockProviderResponse,
   label: string,
 ): MockProviderResponse {
+  assertSafePlainObject(response, label);
   const delayMs = normalizeDelay(response.delayMs, `${label}.delayMs`);
   const respectAbort = response.respectAbort;
   if (respectAbort !== undefined && typeof respectAbort !== "boolean") {
@@ -228,17 +214,21 @@ export class MockProvider implements Provider {
   private sequence = 0;
 
   constructor(options: MockProviderOptions = {}) {
+    assertSafePlainObject(options as unknown, "MockProvider options");
     const id = options.id ?? "mock";
     const name = options.name ?? "Mock Provider";
-    assertNonEmptyString(id, "MockProvider id");
+    assertValidIdentifier(id, "MockProvider id");
     assertNonEmptyString(name, "MockProvider name");
-    if (options.clock !== undefined && typeof options.clock !== "function") {
-      throw new TypeError("MockProvider clock must be a function.");
+    if (options.clock !== undefined) {
+      assertClock(options.clock, "MockProvider clock");
+    }
+    if (options.responses !== undefined && !Array.isArray(options.responses)) {
+      throw new TypeError("MockProvider responses must be an array.");
     }
 
     this.id = id;
     this.name = name;
-    this.clock = options.clock ?? (() => new Date().toISOString());
+    this.clock = options.clock ?? systemClock;
     this.responses = Object.freeze(
       (options.responses ?? []).map((response, index) =>
         normalizeResponse(response, `MockProvider responses[${index}]`),
@@ -268,7 +258,7 @@ export class MockProvider implements Provider {
     const signal = options?.signal;
     const sequence = ++this.sequence;
     const response = this.responses[sequence - 1] ?? this.defaultResponse;
-    const startedAt = this.clock();
+    const startedAt = readClock(this.clock, "MockProvider clock");
     const invocation: MutableInvocation = {
       sequence,
       taskId: task.id,
@@ -372,7 +362,11 @@ export class MockProvider implements Provider {
     outcome: FinalOutcome,
     signal: AbortSignal | undefined,
   ): IsoTimestamp {
-    const finishedAt = this.clock();
+    const finishedAt = readClock(
+      this.clock,
+      "MockProvider clock",
+      invocation.startedAt,
+    );
     invocation.finishedAt = finishedAt;
     invocation.outcome = outcome;
     invocation.aborted = signal?.aborted ?? false;
