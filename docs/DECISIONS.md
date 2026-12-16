@@ -526,3 +526,24 @@ La revisión posterior a B01–B09 mantuvo el NO-GO. Estas decisiones sustituyen
 
 - El runner interno queda respaldado por **58 pruebas locales** (12 base, 19 de B01–B09 y 27 adicionales) sin modificar `src/` ni `tests/` del núcleo de UAO (129 pruebas en 29 suites intactas).
 - La herramienta sigue siendo interna y queda pendiente de revisión independiente de Codex y de una prueba controlada antes de cualquier ejecución real de Fase 0.5.
+
+## ADR-027 — Arquitectura del dashboard oficial y demo pública autónoma (`dashboard/` y `demo/`)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** se necesita implementar la interfaz oficial reutilizable de UAO y una demostración pública independiente basada en el prototipo HTML aprobado, con presupuesto adicional de 0 €, cero dependencias nuevas, separación estricta respecto al núcleo (`src/`) y a `tools/dev-runner/`, y capacidad de apertura directa en navegador sin Node.js, `npm install` ni servicios externos.
+
+**Decisión:**
+
+- **Fuente única de verdad en `dashboard/`:** construir el frontend con HTML, CSS, SVG nativo y módulos ES sin frameworks ni dependencias (`dashboard/src/`), acompañados de declaraciones de tipos TypeScript (`dashboard/types/index.d.ts`) alineadas con `src/contracts/` sin modificar el núcleo.
+- **Separación entre UI y fuente de datos:** aislar el escenario local en `SimulatedDataSource` (contrato `DashboardDataSource`, ampliado con control de velocidad `0.5x`/`1x`/`2x`/`4x` y acciones de ciclo de vida individual `pauseAgent`, `resumeAgent`, `stopAgent` con resúmenes de continuidad sujetos a política) y centralizar los permisos dirigidos y revisiones en `PolicyStore`, de modo que la futura integración con `TaskEngine`/`PermissionEngine` sustituya únicamente la fuente de datos sin rehacer la interfaz.
+- **Demo pública autónoma en `demo/`:** generar de forma determinista `demo/index.html`, `demo/dashboard.css` y un bundle clásico IIFE `demo/demo-bundle.js` mediante `dashboard/scripts/build-demo.mjs` (sin dependencias), evitando errores CORS de módulos ES al abrir `demo/index.html` vía `file://` y manteniendo compatibilidad directa con GitHub Pages.
+- **Compatibilidad con el núcleo Node.js:** no importar ni polyfillear `node:crypto` en el navegador (`src/core/permission-audit-log.ts`, `src/core/runtime.ts`); la futura conexión real se hará a través de un adaptador local autorizado sobre Node.js (ver `docs/DASHBOARD.md`).
+- **Verificación local sin dependencias:** respaldar la interfaz con una suite funcional determinista en `dashboard/tests/dashboard.test.js` ejecutada con `node --test` (16 pruebas en 6 suites, cubriendo topología, permisos dirigidos, velocidad de reproducción, animaciones concurrentes, ciclo de vida individual y sincronización de `demo/`).
+
+**Consecuencias:**
+
+- La interfaz pública y el futuro dashboard conectado comparten exactamente la misma identidad visual, componentes, mapa SVG, animador concurrente, editor de permisos, matriz e inspector.
+- `src/`, `tests/`, `tools/dev-runner/`, `package.json` y `package-lock.json` permanecen intactos.
+- La Fase 0.7 del roadmap sigue planificada hasta que se autorice e implemente la conexión real con el motor.

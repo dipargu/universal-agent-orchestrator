@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UAO — Agent network</title>
+  <link rel="stylesheet" href="./styles/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+        <rect x="11" y="2" width="6" height="6" rx="1"/>
+        <path d="M14 8v6M5 19v-5h18v5M14 14v5"/>
+        <rect x="2" y="19" width="6" height="6" rx="1"/>
+        <rect x="11" y="19" width="6" height="6" rx="1"/>
+        <rect x="20" y="19" width="6" height="6" rx="1"/>
+      </svg>
+      UAO <span>Universal Agent Orchestrator</span>
+    </div>
+    <div class="topright">
+      <span class="small muted mono workspace-id" id="workspaceLabel">workspace / example</span>
+      <span class="mode-pill" id="modeIndicator" data-mode="local_simulation">
+        <i class="dot" id="modeDot" data-tone="warn" aria-hidden="true"></i>
+        <span id="modeLabel">Local simulation</span>
+      </span>
+    </div>
+  </header>
+
+  <main>
+    <div class="heading">
+      <div>
+        <h1>Agent network</h1>
+        <p class="subtitle">
+          <span id="runObjective">Build a settings panel</span>
+          <span class="muted"> / </span>
+          <span class="mono" id="runLabel">Run 001 · Ready</span>
+        </p>
+      </div>
+      <div class="controls">
+        <div class="speed-group" id="speedControls" role="group" aria-label="Playback speed" title="Simulation playback speed">
+          <button type="button" data-speed="0.5" aria-pressed="false">0.5x</button>
+          <button type="button" data-speed="1" aria-pressed="true">1x</button>
+          <button type="button" data-speed="2" aria-pressed="false">2x</button>
+          <button type="button" data-speed="4" aria-pressed="false">4x</button>
+        </div>
+        <button id="editConnections" class="toggle-btn" type="button" aria-pressed="false" title="Add or edit directed connections">Edit connections</button>
+        <button id="reset" type="button" title="Reset run execution (keeps custom permissions)">Reset</button>
+        <button id="step" type="button" title="Advance one deterministic wave">Step</button>
+        <button id="play" class="primary" type="button">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m5 3 8 5-8 5z"/></svg>
+          <span>Start demo</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <section class="panel network-panel" aria-label="Communication map panel">
+        <div class="panel-head">
+          <h2>Communication map</h2>
+          <div class="graph-tools">
+            <div class="graph-filters" id="graphFiltersWrap">
+              <label class="switch" title="Show only connections with messages currently in transit">
+                <input id="activeOnly" type="checkbox">Active only
+              </label>
+              <label class="switch" title="Show connections with active or recent traffic">
+                <input id="recentOnly" type="checkbox">Recent
+              </label>
+            </div>
+            <div class="zoom-group" id="zoomControlsWrap" role="group" aria-label="Graph zoom controls">
+              <button id="zoomOut" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+              <button id="zoomReset" type="button" aria-label="Fit graph to view" title="Fit to view">100%</button>
+              <button id="zoomIn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+              <button id="resetLayout" class="hidden" type="button" title="Restore default node coordinates">Layout</button>
+            </div>
+            <div class="tabs" role="group" aria-label="Network view mode">
+              <button id="graphTab" type="button" aria-pressed="true">Graph</button>
+              <button id="matrixTab" type="button" aria-pressed="false">Permissions</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="graph" id="graphView">
+          <svg id="network" viewBox="0 0 1000 550" role="group" aria-label="Directed agent communication graph">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M1 1L9 5L1 9" fill="none" stroke="#9ca39e" stroke-width="1.5"/>
+              </marker>
+              <marker id="arrowActive" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M1 1L9 5L1 9" fill="none" stroke="#b4cf91" stroke-width="1.5"/>
+              </marker>
+            </defs>
+            <g id="edges"></g>
+            <g id="messages"></g>
+            <g id="nodes"></g>
+          </svg>
+        </div>
+
+        <div id="matrixView" class="matrix hidden">
+          <p class="muted small">Rows send messages. Columns receive them. Click any non-required cell to stage a directed route change. A permitted route does not grant file, tool, or task authority.</p>
+          <div id="matrixToolbar" class="matrix-toolbar"></div>
+          <div id="matrixTable"></div>
+        </div>
+
+        <div class="legend">
+          <span>
+            <svg viewBox="0 0 28 14" aria-hidden="true"><path d="M2 7h24M21 3l5 4-5 4"/></svg>
+            Send only
+          </span>
+          <span>
+            <svg viewBox="0 0 28 14" aria-hidden="true"><path d="M2 7h24M7 3 2 7l5 4M21 3l5 4-5 4"/></svg>
+            Send &amp; receive
+          </span>
+          <span>
+            <svg viewBox="0 0 28 14" aria-hidden="true"><path stroke-dasharray="3 3" d="M2 7h24"/></svg>
+            Peer connection
+          </span>
+          <span class="active-legend">
+            <svg viewBox="0 0 28 14" aria-hidden="true"><path stroke-width="2" d="M2 7h14"/><circle cx="17" cy="7" r="2.8" fill="currentColor"/><path stroke-width="1.6" d="M20 4l4 3-4 3"/></svg>
+            In-transit message
+          </span>
+          <span class="finding-legend">
+            <i class="dot" style="background:var(--warn)" aria-hidden="true"></i>
+            QA finding
+          </span>
+          <span>
+            <i class="dot" style="background:var(--bad)" aria-hidden="true"></i>
+            Denied in log
+          </span>
+        </div>
+        <p class="graph-note">Select an agent or connection to inspect or edit directed routes. Lines show authorized routes, not continuous activity.</p>
+      </section>
+
+      <aside class="panel inspector" aria-label="Selection inspector">
+        <div class="panel-head">
+          <h2>Inspector</h2>
+          <span class="mono small muted" id="inspectType">agent</span>
+        </div>
+        <div class="inspector-body" id="inspector"></div>
+      </aside>
+    </div>
+
+    <div class="bottom">
+      <section class="panel events" aria-label="Activity log">
+        <div class="panel-head">
+          <h2>Activity</h2>
+          <div class="activity-head-right">
+            <div class="activity-filters" id="activityFilters" role="group" aria-label="Filter activity log">
+              <button type="button" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" data-filter="delivered" aria-pressed="false">Delivered</button>
+              <button type="button" data-filter="denied" aria-pressed="false">Denied</button>
+              <button type="button" data-filter="reuse" aria-pressed="false">Reuse</button>
+              <button type="button" data-filter="finding" aria-pressed="false">Findings</button>
+              <button type="button" data-filter="policy" aria-pressed="false">Policy</button>
+              <button type="button" data-filter="lifecycle" aria-pressed="false">Lifecycle</button>
+            </div>
+            <span id="eventCount" class="small mono muted">0 events</span>
+          </div>
+        </div>
+        <div class="event-list" id="eventList" aria-live="polite">
+          <div class="empty">Start the demo or step through the first wave.</div>
+        </div>
+      </section>
+
+      <section class="panel summary" aria-label="Run summary">
+        <div class="panel-head">
+          <h2>Run summary</h2>
+          <span class="small muted" id="summaryMode">Simulated</span>
+        </div>
+        <div class="summary-body">
+          <dl class="facts">
+            <div class="fact"><dt>Messages delivered</dt><dd class="mono" id="delivered">0</dd></div>
+            <div class="fact"><dt>Messages in transit</dt><dd class="mono" id="inTransit">0</dd></div>
+            <div class="fact"><dt>Messages pending</dt><dd class="mono" id="pendingMessages">0</dd></div>
+            <div class="fact"><dt>Denied by policy</dt><dd class="mono" id="denied">0</dd></div>
+            <div class="fact"><dt>Duplicate work avoided</dt><dd class="mono" id="reused">0</dd></div>
+            <div class="fact"><dt>Tasks completed</dt><dd class="mono" id="tasksCompleted">0 / 5</dd></div>
+            <div class="fact"><dt>Blocked tasks</dt><dd class="mono" id="blockedTasks">0</dd></div>
+            <div class="fact"><dt>Active agents</dt><dd class="mono" id="activeAgents">0</dd></div>
+            <div class="fact"><dt>Paused / stopped</dt><dd class="mono" id="pausedStoppedAgents">0 / 0</dd></div>
+            <div class="fact"><dt>Actual tokens / cost</dt><dd class="mono muted" id="tokensCost">Unknown</dd></div>
+          </dl>
+          <div class="progress"><div id="progress" style="width:0%"></div></div>
+          <p class="small muted mono" id="progressText" style="margin-top:8px">0 / 16 events · Wave 0 / 8</p>
+        </div>
+      </section>
+    </div>
+
+    <footer>
+      <span id="footerStatus">Local simulation · No real providers, credentials or repository access</span>
+      <span class="mono" id="footerPolicy">Policy v1 · 16 directed routes</span>
+    </footer>
+  </main>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
