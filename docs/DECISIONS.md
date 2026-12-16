@@ -370,3 +370,31 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - Ningún resultado defectuoso del proveedor puede dejar una tarea atascada en `running`.
 - Los datos de entrada y metadatos quedan acotados a estructuras planas acíclicas y serializables; los identificadores no compatibles con el formato de políticas se rechazan de forma temprana con `TypeError`.
 - No se introducen dependencias externas ni cambios en los contratos públicos; siguen pendientes para el resto de la Fase 0.4-B la autorización de lecturas, el timeout configurable y la auditoría en memoria de permisos.
+
+## ADR-022 — Autorización de lecturas, aislamiento de eventos y auditoría en memoria (Fase 0.4-B2)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** tras completar la Fase 0.4-A (ADR-018, ADR-019) y la Fase 0.4-B1 (ADR-021), las operaciones de lectura (`getTask`, `getResult`, `taskRegistry`, `agentRegistry`, `providerRegistry`) y la suscripción a eventos (`subscribe`) seguían siendo públicas sin autorización, `providerRegistry` devolvía la instancia viva de `Provider` con `execute()` y no existía un registro de auditoría en memoria de decisiones `allow`/`deny`.
+
+**Decisión:**
+
+- **Contratos de permisos y auditoría (`src/contracts/permission.ts`):** ampliar `ResourceType` de forma aditiva con `"audit"` y `"event"`, y añadir los contratos puros `PermissionAuditEntry` y `PermissionAuditSnapshot`.
+- **Autorización deny-by-default en todas las lecturas, vistas y eventos:**
+  - `getTask(subject, taskId)` exige `task.read` sobre `task:<taskId>`.
+  - `getResult(subject, taskId)` exige `result.read` sobre `result:<taskId>`, separando la lectura de metadatos de tarea de la lectura de resultados.
+  - `taskRegistry.get/has`, `agentRegistry.get/has` y `providerRegistry.get/has` exigen `task.read`, `agent.read` y `provider.read` antes de consultar existencia, evitando oráculos de existencia.
+  - `taskRegistry.list/listByStatus`, `agentRegistry.list` y `providerRegistry.list` exigen `task.list`, `agent.list` y `provider.list` sobre `<tipo>:all` y filtran los resultados elemento a elemento según `<tipo>.read` para evitar fugas de recursos restringidos o denegados.
+  - `ReadonlyProviderRegistry` devuelve resúmenes congelados `ProviderSummary` (`{ id, name }`) en lugar de la instancia viva de `Provider`, impidiendo que un lector autorizado invoque `execute()` saltándose `TaskEngine` y `PermissionEngine`.
+  - `subscribe(subject, listener)` exige `event.subscribe` sobre `event:task`, conserva una copia validada y congelada del `Subject` y filtra cada evento entregado comprobando `task.read` sobre `task:<event.taskId>`.
+- **Frontera de confianza endurecida (`normalizeSubject` y validación estricta):** rechazar propiedades inesperadas en `Subject`, `Resource` y `PermissionRequest`; rechazar inconsistencias o suplantaciones entre `Subject.kind`, prefijos de `Subject.id` y `agentId`; mantener prohibida cualquier derivación de identidad desde descripciones, metadatos o resultados.
+- **Auditoría acotada en memoria (`src/core/permission-audit-log.ts`):** registro interno privado del `TaskEngine` con búfer FIFO acotado (`DEFAULT_MAX_AUDIT_ENTRIES = 1000`, configurable vía `TaskEngineOptions.maxAuditEntries` hasta `MAX_AUDIT_ENTRIES_LIMIT = 100_000`), secuencia monotónica, contadores de descartes y vista pública congelada de solo lectura `TaskEngine.auditLog` (`list(subject)` y `snapshot(subject)`) protegida por `audit.read` sobre `audit:permissions`.
+- **Higiene de secretos en auditoría:** las entradas de auditoría registran únicamente campos estructurales validados (`sequence`, `timestamp`, `subjectId`, `subjectKind`, `action`, `resource`, `allowed`, `effect`, `reasonCode`, `policyId?`), nunca descripciones de tareas/políticas, metadatos, salidas ni errores. El filtrado interno de enumeraciones y eventos no inunda la auditoría ni registra identificadores ocultos bajo el sujeto consultante.
+
+**Consecuencias:**
+
+- Se rompe la firma pública anterior de `getTask`, `getResult`, `subscribe` y de las vistas de registros al exigir `Subject` en toda lectura; `ReadonlyProviderRegistry` deja de devolver objetos `Provider` ejecutables.
+- Un perfil de solo lectura (por ejemplo `operator:demo-viewer` en la futura demo web pública sin claves API ni instalación) puede inspeccionar tareas, resultados, agentes, resúmenes de proveedores, eventos y auditoría sin capacidad de mutar el estado ni ejecutar proveedores.
+- La auditoría sigue viviendo exclusivamente en memoria y el tamaño máximo descartará las entradas más antiguas si se excede; la persistencia duradera queda fuera de alcance hasta Post-MVP.
+- Siguen pendientes para cerrar la Fase 0.4-B el timeout configurable de ejecución y la higiene de entradas para futuras CLIs locales.

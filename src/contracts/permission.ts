@@ -44,6 +44,8 @@ export type ResourceType =
   | "provider"
   | "result"
   | "policy"
+  | "audit"
+  | "event"
   | "system";
 
 /** Recurso sobre el que se solicita una acción. */
@@ -115,4 +117,45 @@ export interface PermissionRequest {
   readonly action: Action;
   /** Recurso protegido. */
   readonly resource: Resource;
+}
+
+/**
+ * Registro inmutable de una decisión de permiso para auditoría en memoria.
+ *
+ * Almacena únicamente metadatos estructurales validados de la decisión, sin
+ * payloads, descripciones de tareas, resultados ni secretos.
+ */
+export interface PermissionAuditEntry {
+  /** Número de secuencia monotónico asignado por el registro de auditoría. */
+  readonly sequence: number;
+  /** Momento de la evaluación en ISO 8601 UTC. */
+  readonly timestamp: IsoTimestamp;
+  /** Identificador del sujeto evaluado. */
+  readonly subjectId: SubjectId;
+  /** Tipo del sujeto evaluado. */
+  readonly subjectKind: SubjectKind;
+  /** Acción evaluada. */
+  readonly action: Action;
+  /** Recurso protegido evaluado. */
+  readonly resource: Resource;
+  /** Indica si la operación quedó autorizada. */
+  readonly allowed: boolean;
+  /** Efecto aplicado (`allow` o `deny`). */
+  readonly effect: Effect;
+  /** Código estable y verificable del motivo. */
+  readonly reasonCode: PermissionDecisionReason;
+  /** Política coincidente, si hubo coincidencia explícita. */
+  readonly policyId?: string;
+}
+
+/** Instantánea acotada e inmutable del registro de auditoría en memoria. */
+export interface PermissionAuditSnapshot {
+  /** Entradas retenidas actualmente en orden cronológico de registro. */
+  readonly entries: readonly PermissionAuditEntry[];
+  /** Capacidad máxima configurada para el registro acotado. */
+  readonly maxEntries: number;
+  /** Total acumulado de decisiones registradas desde la creación del motor. */
+  readonly totalRecorded: number;
+  /** Número de entradas antiguas descartadas al superar la capacidad máxima. */
+  readonly droppedEntries: number;
 }

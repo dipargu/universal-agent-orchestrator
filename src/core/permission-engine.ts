@@ -54,7 +54,24 @@ const RESOURCE_TYPES: ReadonlySet<ResourceType> = new Set<ResourceType>([
   "provider",
   "result",
   "policy",
+  "audit",
+  "event",
   "system",
+]);
+
+const ALLOWED_SUBJECT_KEYS: ReadonlySet<string> = new Set([
+  "id",
+  "kind",
+  "agentId",
+  "taskId",
+]);
+
+const ALLOWED_RESOURCE_KEYS: ReadonlySet<string> = new Set(["type", "id"]);
+
+const ALLOWED_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  "subject",
+  "action",
+  "resource",
 ]);
 
 const SUBJECT_PATTERN = /^[A-Za-z0-9*][A-Za-z0-9*._:-]*$/;
@@ -155,8 +172,14 @@ function compilePolicies(policies: readonly unknown[]): readonly CompiledPolicy[
   return Object.freeze(compiled);
 }
 
-function validateSubject(value: unknown): Subject {
+/** Valida y congela un `Subject` procedente de una frontera de confianza. */
+export function normalizeSubject(value: unknown): Subject {
   assertSafePlainObject(value, "Permission subject");
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (!ALLOWED_SUBJECT_KEYS.has(key)) {
+      throw new TypeError(`Permission subject contains unexpected property: ${key}`);
+    }
+  }
   const id = value["id"];
   if (!isValidIdentifier(id)) {
     throw new TypeError("Permission subject id is invalid.");
@@ -171,9 +194,23 @@ function validateSubject(value: unknown): Subject {
     if (!isValidIdentifier(rawAgentId)) {
       throw new TypeError("Agent subject requires a valid agentId.");
     }
+    if (id.startsWith("system:") || id.startsWith("operator:")) {
+      throw new TypeError("Agent subject id cannot use a non-agent prefix.");
+    }
+    if (id.startsWith("agent:") && id.slice("agent:".length) !== rawAgentId) {
+      throw new TypeError("Agent subject id must match its declared agentId.");
+    }
     agentId = rawAgentId;
-  } else if (rawAgentId !== undefined) {
-    throw new TypeError("Only agent subjects may declare agentId.");
+  } else {
+    if (rawAgentId !== undefined) {
+      throw new TypeError("Only agent subjects may declare agentId.");
+    }
+    if (kind === "system" && (id.startsWith("agent:") || id.startsWith("operator:"))) {
+      throw new TypeError("System subject id cannot use a non-system prefix.");
+    }
+    if (kind === "operator" && (id.startsWith("agent:") || id.startsWith("system:"))) {
+      throw new TypeError("Operator subject id cannot use a non-operator prefix.");
+    }
   }
   const rawTaskId = value["taskId"];
   let taskId: string | undefined;
@@ -201,6 +238,11 @@ function validateAction(value: unknown): Action {
 
 function validateResource(value: unknown): Resource {
   assertSafePlainObject(value, "Permission resource");
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (!ALLOWED_RESOURCE_KEYS.has(key)) {
+      throw new TypeError(`Permission resource contains unexpected property: ${key}`);
+    }
+  }
   const type = value["type"];
   if (
     typeof type !== "string" ||
@@ -300,7 +342,12 @@ export class PermissionEngine {
   /** Evalúa una solicitud sin efectos secundarios ni dependencias externas. */
   authorize(request: PermissionRequest): PermissionDecision {
     assertSafePlainObject(request, "Permission request");
-    const subject = validateSubject(request.subject);
+    for (const key of Object.getOwnPropertyNames(request)) {
+      if (!ALLOWED_REQUEST_KEYS.has(key)) {
+        throw new TypeError(`Permission request contains unexpected property: ${key}`);
+      }
+    }
+    const subject = normalizeSubject(request.subject);
     const action = validateAction(request.action);
     const resource = validateResource(request.resource);
     const canonicalResource = `${resource.type}:${resource.id}`;

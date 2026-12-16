@@ -28,13 +28,20 @@ import {
   UnknownProviderError,
 } from "./errors.js";
 import { cloneImmutable } from "./immutable.js";
-import { PermissionEngine } from "./permission-engine.js";
+import {
+  PermissionAuditLog,
+  assertValidMaxAuditEntries,
+} from "./permission-audit-log.js";
+import { PermissionEngine, normalizeSubject } from "./permission-engine.js";
 import { ProviderRegistry } from "./provider-registry.js";
 import {
   toReadonlyAgentRegistry,
+  toReadonlyPermissionAuditLog,
   toReadonlyProviderRegistry,
   toReadonlyTaskRegistry,
+  type ReadAuthorizer,
   type ReadonlyAgentRegistry,
+  type ReadonlyPermissionAuditLog,
   type ReadonlyProviderRegistry,
   type ReadonlyTaskRegistry,
 } from "./registry-views.js";
@@ -94,11 +101,18 @@ export interface TaskEngineOptions {
   readonly permissions: PermissionEngine;
   readonly clock?: Clock;
   readonly idGenerator?: IdGenerator;
+  /** Capacidad máxima del registro de auditoría en memoria (por defecto 1000). */
+  readonly maxAuditEntries?: number;
 }
 
 interface ActiveExecution {
   readonly taskId: TaskId;
   readonly abortController: AbortController;
+}
+
+interface EventSubscription {
+  readonly subject: Subject;
+  readonly listener: TaskEventListener;
 }
 
 type ProviderOutcome =
@@ -127,18 +141,21 @@ function terminalEventType(status: TaskResultStatus): TaskLifecycleEventType {
 /**
  * Motor de tareas en memoria.
  *
- * Ejecuta como máximo una tarea simultánea por instancia. Las operaciones
- * públicas mutantes exigen un `Subject` procedente de una frontera de
- * confianza y pasan por una única comprobación de permisos antes de tocar el
- * estado. Las transiciones internas consecuentes no se reautorizan y no son
- * accesibles desde fuera.
+ * Ejecuta como máximo una tarea simultánea por instancia. Todas las
+ * operaciones públicas (mutantes, de lectura, de suscripción a eventos y de
+ * auditoría) exigen un `Subject` procedente de una frontera de confianza y
+ * pasan por `PermissionEngine` con registro en auditoría acotada en memoria.
+ * Las transiciones internas consecuentes no se reautorizan y no son accesibles
+ * desde fuera.
  */
 export class TaskEngine {
   readonly taskRegistry: ReadonlyTaskRegistry;
   readonly agentRegistry: ReadonlyAgentRegistry;
   readonly providerRegistry: ReadonlyProviderRegistry;
+  readonly auditLog: ReadonlyPermissionAuditLog;
 
   #permissions: PermissionEngine;
+  #auditLog: PermissionAuditLog;
   #clock: Clock;
   #idGenerator: IdGenerator;
   #tasks: TaskRegistry;
@@ -146,7 +163,7 @@ export class TaskEngine {
   #providers: ProviderRegistry;
   #results = new Map<TaskId, TaskResult>();
   #lastEventTimestamps = new Map<TaskId, IsoTimestamp>();
-  #listeners = new Set<TaskEventListener>();
+  #subscriptions = new Set<EventSubscription>();
   #pendingEvents: TaskLifecycleEvent[] = [];
   #activeExecution: ActiveExecution | undefined;
   #emitting = false;
@@ -164,7 +181,18 @@ export class TaskEngine {
     if (options.idGenerator !== undefined) {
       assertIdGenerator(options.idGenerator, "TaskEngine idGenerator");
     }
+    if (options.maxAuditEntries !== undefined) {
+      assertValidMaxAuditEntries(
+        options.maxAuditEntries,
+        "TaskEngine maxAuditEntries",
+      );
+    }
     this.#permissions = options.permissions;
+    this.#auditLog = new PermissionAuditLog(
+      options.maxAuditEntries !== undefined
+        ? { maxEntries: options.maxAuditEntries }
+        : {},
+    );
     this.#clock = options.clock ?? systemClock;
     this.#idGenerator = options.idGenerator ?? defaultIdGenerator;
     this.#tasks = new TaskRegistry({
@@ -173,9 +201,24 @@ export class TaskEngine {
     });
     this.#agents = new AgentRegistry();
     this.#providers = new ProviderRegistry();
-    this.taskRegistry = toReadonlyTaskRegistry(this.#tasks);
-    this.agentRegistry = toReadonlyAgentRegistry(this.#agents);
-    this.providerRegistry = toReadonlyProviderRegistry(this.#providers);
+
+    const readAuthorizer: ReadAuthorizer = Object.freeze({
+      authorize: (subject: Subject, action: Action, resource: Resource) =>
+        this.#authorize(subject, action, resource),
+      isAllowed: (subject: Subject, action: Action, resource: Resource) =>
+        this.#isAllowed(subject, action, resource),
+    });
+
+    this.taskRegistry = toReadonlyTaskRegistry(this.#tasks, readAuthorizer);
+    this.agentRegistry = toReadonlyAgentRegistry(this.#agents, readAuthorizer);
+    this.providerRegistry = toReadonlyProviderRegistry(
+      this.#providers,
+      readAuthorizer,
+    );
+    this.auditLog = toReadonlyPermissionAuditLog(
+      this.#auditLog,
+      readAuthorizer,
+    );
   }
 
   /** Registra un proveedor tras comprobar `provider.register`. */
@@ -399,42 +442,69 @@ export class TaskEngine {
     return cancelled;
   }
 
-  /** Devuelve la tarea o `undefined` si no existe. */
-  getTask(taskId: TaskId): Task | undefined {
+  /** Devuelve la tarea o `undefined` si no existe, tras comprobar `task.read`. */
+  getTask(subject: Subject, taskId: TaskId): Task | undefined {
     assertValidIdentifier(taskId, "Task id");
+    this.#authorize(subject, "task.read", { type: "task", id: taskId });
     return this.#tasks.get(taskId);
   }
 
-  /** Devuelve el resultado conservado o `undefined` si aún no existe. */
-  getResult(taskId: TaskId): TaskResult | undefined {
+  /** Devuelve el resultado o `undefined` si no existe, tras comprobar `result.read`. */
+  getResult(subject: Subject, taskId: TaskId): TaskResult | undefined {
     assertValidIdentifier(taskId, "Task id");
+    this.#authorize(subject, "result.read", { type: "result", id: taskId });
     return this.#results.get(taskId);
   }
 
   /**
-   * Suscribe un observador a los eventos del motor.
+   * Suscribe un observador autorizado a los eventos del motor.
+   * Solo recibe eventos de tareas sobre las que el sujeto tiene `task.read`.
    * Devuelve una función idempotente para cancelar la suscripción.
    */
-  subscribe(listener: TaskEventListener): () => void {
+  subscribe(subject: Subject, listener: TaskEventListener): () => void {
     if (typeof listener !== "function") {
       throw new TypeError("Event listener must be a function.");
     }
-    this.#listeners.add(listener);
+    const normalizedSubject = this.#authorize(subject, "event.subscribe", {
+      type: "event",
+      id: "task",
+    });
+    const subscription: EventSubscription = Object.freeze({
+      subject: normalizedSubject,
+      listener,
+    });
+    this.#subscriptions.add(subscription);
     let active = true;
     return () => {
       if (!active) {
         return;
       }
       active = false;
-      this.#listeners.delete(listener);
+      this.#subscriptions.delete(subscription);
     };
   }
 
-  #authorize(subject: Subject, action: Action, resource: Resource): void {
-    const decision = this.#permissions.authorize({ subject, action, resource });
+  #authorize(subject: Subject, action: Action, resource: Resource): Subject {
+    const normalizedSubject = normalizeSubject(subject);
+    const decision = this.#permissions.authorize({
+      subject: normalizedSubject,
+      action,
+      resource,
+    });
+    this.#auditLog.record(decision, normalizedSubject.kind);
     if (!decision.allowed) {
       throw new PermissionDeniedError(decision);
     }
+    return normalizedSubject;
+  }
+
+  #isAllowed(subject: Subject, action: Action, resource: Resource): boolean {
+    const decision = this.#permissions.authorize({
+      subject,
+      action,
+      resource,
+    });
+    return decision.allowed;
   }
 
   #applyTransition(
@@ -727,9 +797,18 @@ export class TaskEngine {
   }
 
   #dispatchEvent(event: TaskLifecycleEvent): void {
-    for (const listener of [...this.#listeners]) {
+    for (const subscription of [...this.#subscriptions]) {
+      if (
+        event.taskId === undefined ||
+        !this.#isAllowed(subscription.subject, "task.read", {
+          type: "task",
+          id: event.taskId,
+        })
+      ) {
+        continue;
+      }
       try {
-        const outcome = listener(event);
+        const outcome = subscription.listener(event);
         if (isPromiseLike(outcome)) {
           void Promise.resolve(outcome).catch(() => {
             // Los rechazos asíncronos de observadores también se aíslan.

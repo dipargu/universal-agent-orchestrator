@@ -6,6 +6,8 @@ import type {
   Agent,
   Effect,
   Event,
+  PermissionAuditEntry,
+  PermissionAuditSnapshot,
   PermissionDecision,
   PermissionRequest,
   Policy,
@@ -138,5 +140,30 @@ describe("contratos de permisos", () => {
     assert.equal(decision.allowed, false);
     assert.equal(decision.effect, "deny");
     assert.equal(decision.reasonCode, "default-deny");
+  });
+
+  it("modela entradas e instantáneas de auditoría de permisos", () => {
+    const entry: PermissionAuditEntry = {
+      sequence: 1,
+      timestamp: "2026-12-16T10:00:00.000Z",
+      subjectId: "operator:auditor",
+      subjectKind: "operator",
+      action: "audit.read",
+      resource: { type: "audit", id: "permissions" },
+      allowed: true,
+      effect: "allow",
+      reasonCode: "explicit-allow",
+      policyId: "allow-audit",
+    };
+    const snapshot: PermissionAuditSnapshot = {
+      entries: [entry],
+      maxEntries: 100,
+      totalRecorded: 1,
+      droppedEntries: 0,
+    };
+
+    assert.equal(snapshot.entries.length, 1);
+    assert.equal(snapshot.entries[0]?.resource.type, "audit");
+    assert.equal(snapshot.droppedEntries, 0);
   });
 });

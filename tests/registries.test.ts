@@ -225,9 +225,14 @@ describe("AgentRegistry y ProviderRegistry en memoria", () => {
     const stored = engine.registerProvider(providerFixture);
 
     assert.equal(stored, providerFixture);
-    assert.equal(engine.providerRegistry.get("fake"), providerFixture);
+    const summary = engine.providerRegistry.get("fake");
+    assert.deepEqual(summary, { id: "fake", name: "Proveedor falso" });
+    assert.equal(Object.isFrozen(summary), true);
+    assert.equal(summary !== undefined && "execute" in summary, false);
     assert.equal(engine.providerRegistry.has("fake"), true);
-    assert.deepEqual(engine.providerRegistry.list(), [providerFixture]);
+    assert.deepEqual(engine.providerRegistry.list(), [
+      { id: "fake", name: "Proveedor falso" },
+    ]);
     assert.equal(Object.isFrozen(engine.providerRegistry.list()), true);
     assert.equal(engine.providerRegistry.get("missing"), undefined);
     assert.throws(

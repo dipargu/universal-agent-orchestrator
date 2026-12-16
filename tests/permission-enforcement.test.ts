@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import type { Agent, Policy, Provider, TaskResult } from "../src/contracts/index.js";
+import type {
+  Agent,
+  Policy,
+  Provider,
+  Subject,
+  TaskResult,
+} from "../src/contracts/index.js";
 import {
   DuplicateEntityError,
   InvalidTaskTransitionError,
@@ -84,6 +90,28 @@ const HOST_CREATE_QUEUE_START: Policy = {
   resources: ["task:*"],
 };
 
+const OBSERVER_SUBJECT: Subject = {
+  id: "operator:observer",
+  kind: "operator",
+};
+
+const OBSERVER_READ_EVENTS: Policy = {
+  id: "observer-read-events",
+  effect: "allow",
+  subjects: ["operator:observer"],
+  actions: [
+    "task.read",
+    "task.list",
+    "result.read",
+    "agent.read",
+    "agent.list",
+    "provider.read",
+    "provider.list",
+    "event.subscribe",
+  ],
+  resources: ["*"],
+};
+
 const AGENT_ALL_TASKS: Policy = {
   id: "agent-all-tasks",
   effect: "allow",
@@ -98,14 +126,17 @@ function createEngine(policies: readonly Policy[]): {
 } {
   let sequence = 0;
   const engine = new TaskEngine({
-    permissions: new PermissionEngine({ policies, clock: () => T0 }),
+    permissions: new PermissionEngine({
+      policies: [OBSERVER_READ_EVENTS, ...policies],
+      clock: () => T0,
+    }),
     clock: () => T0,
     idGenerator: () => `id-${++sequence}`,
   });
   engine.registerProvider(HOST_SUBJECT, providerFixture);
   engine.registerAgent(HOST_SUBJECT, agentFixture);
   const events: string[] = [];
-  engine.subscribe((event) => {
+  engine.subscribe(OBSERVER_SUBJECT, (event) => {
     events.push(event.type);
   });
   return { engine, events };
@@ -114,7 +145,10 @@ function createEngine(policies: readonly Policy[]): {
 describe("TaskEngine — frontera central de autorización", () => {
   it("deniega por defecto con políticas vacías y no crea la tarea", () => {
     const engine = new TaskEngine({
-      permissions: new PermissionEngine({ policies: [], clock: () => T0 }),
+      permissions: new PermissionEngine({
+        policies: [OBSERVER_READ_EVENTS],
+        clock: () => T0,
+      }),
       clock: () => T0,
     });
 
@@ -122,7 +156,11 @@ describe("TaskEngine — frontera central de autorización", () => {
       () => engine.createTask(HOST_SUBJECT, { description: "Denegada" }),
       PermissionDeniedError,
     );
-    assert.deepEqual(engine.taskRegistry.list(), []);
+    assert.throws(
+      () => engine.taskRegistry.list(HOST_SUBJECT),
+      PermissionDeniedError,
+    );
+    assert.deepEqual(engine.taskRegistry.list(OBSERVER_SUBJECT), []);
   });
 
   it("permite el ciclo de vida cuando la política lo autoriza", async () => {
@@ -159,7 +197,10 @@ describe("TaskEngine — frontera central de autorización", () => {
       () => queueDenied.engine.queueTask(HOST_SUBJECT, pendingTask.id, "agent-1"),
       PermissionDeniedError,
     );
-    assert.equal(queueDenied.engine.getTask(pendingTask.id)?.status, "pending");
+    assert.equal(
+      queueDenied.engine.getTask(OBSERVER_SUBJECT, pendingTask.id)?.status,
+      "pending",
+    );
     assert.deepEqual(queueDenied.events, ["task.created"]);
 
     const startDenied = createEngine([REGISTER_ONLY, HOST_CREATE_QUEUE]);
@@ -171,7 +212,10 @@ describe("TaskEngine — frontera central de autorización", () => {
       () => startDenied.engine.startTask(HOST_SUBJECT, queuedTask.id),
       PermissionDeniedError,
     );
-    assert.equal(startDenied.engine.getTask(queuedTask.id)?.status, "queued");
+    assert.equal(
+      startDenied.engine.getTask(OBSERVER_SUBJECT, queuedTask.id)?.status,
+      "queued",
+    );
     assert.deepEqual(startDenied.events, ["task.created", "task.queued"]);
 
     const cancelDenied = createEngine([REGISTER_ONLY, HOST_CREATE_QUEUE]);
@@ -183,7 +227,10 @@ describe("TaskEngine — frontera central de autorización", () => {
       () => cancelDenied.engine.cancelTask(HOST_SUBJECT, cancellable.id),
       PermissionDeniedError,
     );
-    assert.equal(cancelDenied.engine.getTask(cancellable.id)?.status, "queued");
+    assert.equal(
+      cancelDenied.engine.getTask(OBSERVER_SUBJECT, cancellable.id)?.status,
+      "queued",
+    );
     assert.deepEqual(cancelDenied.events, ["task.created", "task.queued"]);
   });
 
@@ -200,7 +247,7 @@ describe("TaskEngine — frontera central de autorización", () => {
       () => engine.startTask(OTHER_AGENT_SUBJECT, task.id),
       PermissionDeniedError,
     );
-    assert.equal(engine.getTask(task.id)?.status, "queued");
+    assert.equal(engine.getTask(OBSERVER_SUBJECT, task.id)?.status, "queued");
     assert.equal(events.includes("task.started"), false);
 
     const result = await engine.startTask(AGENT_SUBJECT, task.id);
@@ -219,7 +266,7 @@ describe("TaskEngine — frontera central de autorización", () => {
       () => engine.startTask(OTHER_AGENT_SUBJECT, task.id),
       PermissionDeniedError,
     );
-    assert.equal(engine.getTask(task.id)?.status, "queued");
+    assert.equal(engine.getTask(OBSERVER_SUBJECT, task.id)?.status, "queued");
 
     assert.throws(
       () =>
@@ -255,6 +302,7 @@ describe("TaskEngine — frontera central de autorización", () => {
     assert.equal("TaskRegistry" in core, false);
     assert.equal("AgentRegistry" in core, false);
     assert.equal("ProviderRegistry" in core, false);
+    assert.equal("PermissionAuditLog" in core, false);
 
     await assert.rejects(
       () => engine.startTask(HOST_SUBJECT, pendingTask.id),
@@ -269,7 +317,7 @@ describe("TaskEngine — frontera central de autorización", () => {
   it("registra agentes y proveedores solo con permiso explícito", () => {
     const engine = new TaskEngine({
       permissions: new PermissionEngine({
-        policies: [HOST_CREATE],
+        policies: [OBSERVER_READ_EVENTS, HOST_CREATE],
         clock: () => T0,
       }),
       clock: () => T0,
@@ -283,8 +331,8 @@ describe("TaskEngine — frontera central de autorización", () => {
       () => engine.registerAgent(HOST_SUBJECT, agentFixture),
       PermissionDeniedError,
     );
-    assert.equal(engine.providerRegistry.get("fake"), undefined);
-    assert.equal(engine.agentRegistry.get("agent-1"), undefined);
+    assert.equal(engine.providerRegistry.get(OBSERVER_SUBJECT, "fake"), undefined);
+    assert.equal(engine.agentRegistry.get(OBSERVER_SUBJECT, "agent-1"), undefined);
 
     const allowed = createEngine([REGISTER_ONLY]);
     assert.throws(
@@ -293,23 +341,43 @@ describe("TaskEngine — frontera central de autorización", () => {
     );
   });
 
-  it("mantiene consultas de solo lectura disponibles en esta fase", () => {
+  it("permite consultas de solo lectura únicamente a sujetos autorizados", () => {
     const { engine } = createEngine([REGISTER_ONLY, HOST_CREATE_QUEUE]);
     const task = engine.createTask(HOST_SUBJECT, { description: "Consulta" });
     engine.queueTask(HOST_SUBJECT, task.id, "agent-1");
 
-    assert.equal(engine.getTask(task.id)?.status, "queued");
-    assert.equal(engine.getResult(task.id), undefined);
-    assert.equal(engine.taskRegistry.get(task.id)?.id, task.id);
-    assert.equal(engine.taskRegistry.has(task.id), true);
+    assert.throws(
+      () => engine.getTask(HOST_SUBJECT, task.id),
+      PermissionDeniedError,
+    );
+    assert.throws(
+      () => engine.getResult(HOST_SUBJECT, task.id),
+      PermissionDeniedError,
+    );
+
+    assert.equal(engine.getTask(OBSERVER_SUBJECT, task.id)?.status, "queued");
+    assert.equal(engine.getResult(OBSERVER_SUBJECT, task.id), undefined);
+    assert.equal(
+      engine.taskRegistry.get(OBSERVER_SUBJECT, task.id)?.id,
+      task.id,
+    );
+    assert.equal(engine.taskRegistry.has(OBSERVER_SUBJECT, task.id), true);
     assert.deepEqual(
-      engine.taskRegistry.listByStatus("queued").map((item) => item.id),
+      engine.taskRegistry
+        .listByStatus(OBSERVER_SUBJECT, "queued")
+        .map((item) => item.id),
       [task.id],
     );
-    assert.equal(engine.agentRegistry.get("agent-1")?.id, "agent-1");
-    assert.equal(engine.providerRegistry.get("fake")?.id, "fake");
-    assert.equal(engine.agentRegistry.list().length, 1);
-    assert.equal(engine.providerRegistry.list().length, 1);
+    assert.equal(
+      engine.agentRegistry.get(OBSERVER_SUBJECT, "agent-1")?.id,
+      "agent-1",
+    );
+    assert.equal(
+      engine.providerRegistry.get(OBSERVER_SUBJECT, "fake")?.id,
+      "fake",
+    );
+    assert.equal(engine.agentRegistry.list(OBSERVER_SUBJECT).length, 1);
+    assert.equal(engine.providerRegistry.list(OBSERVER_SUBJECT).length, 1);
   });
 
   it("no reautoriza las transiciones internas consecuentes de una operación permitida", async () => {
@@ -322,7 +390,10 @@ describe("TaskEngine — frontera central de autorización", () => {
 
     const result = await engine.startTask(HOST_SUBJECT, task.id);
     assert.equal(result.status, "succeeded");
-    assert.equal(engine.getTask(task.id)?.status, "succeeded");
+    assert.equal(
+      engine.getTask(OBSERVER_SUBJECT, task.id)?.status,
+      "succeeded",
+    );
     assert.equal(events.at(-1), "task.succeeded");
   });
 

@@ -51,7 +51,7 @@ Publicar un **MVP funcional, de código abierto y con demo web pública antes de
 
 ## Imprescindible para el MVP (objetivo: antes del 31 de diciembre de 2026)
 
-### Fase 0.4-B — Correcciones de seguridad pendientes *(en curso: 0.4-B1 completada)*
+### Fase 0.4-B — Correcciones de seguridad pendientes *(en curso: 0.4-B1 y 0.4-B2 completadas)*
 
 **Objetivo:** cerrar las brechas de seguridad conocidas antes de conectar adaptadores reales o exponer una interfaz web.
 
@@ -63,14 +63,19 @@ Completado en **Fase 0.4-B1 — Endurecimiento de fronteras del núcleo** (ADR-0
 - P-16: validación de `clock`, `idGenerator`, fechas ISO UTC reales y coherencia temporal no decreciente.
 - Corrección del descubrimiento de tests para excluir `tests/support/`.
 
+Completado en **Fase 0.4-B2 — Autorización de lecturas y auditoría de permisos** (ADR-022):
+
+- Protección deny-by-default mediante `PermissionEngine` en `getTask`, `getResult`, vistas de registros (`taskRegistry`, `agentRegistry`, `providerRegistry`) y suscripción a eventos (`subscribe`).
+- Prevención de oráculos de existencia y filtrado por elemento/evento en enumeraciones y suscripciones; `providerRegistry` expone resúmenes congelados (`ProviderSummary`) sin `execute`.
+- Endurecimiento de la frontera de confianza de `Subject` (propiedades permitidas, coherencia `kind`/`id`/`agentId` e inmutabilidad en suscripciones).
+- Registro de auditoría en memoria (`TaskEngine.auditLog`), acotado (FIFO configurable), de solo lectura y protegido por `audit.read`, registrando decisiones `allow`/`deny` sin secretos ni contenido sensible.
+
 Pendiente para el resto de 0.4-B:
 
-- Autorización en operaciones de lectura (`getTask`, `getResult` y vistas) o frontera de lectura controlada por `PermissionEngine`.
 - Timeout configurable en `TaskEngine` para evitar que un proveedor que ignore `AbortSignal` bloquee el turno indefinidamente.
-- Registro de auditoría en memoria de decisiones de permiso (`allow`/`deny`) listo para inspección y visualización.
 - Controles de higiene de secretos y validación de fronteras para futuras invocaciones de CLIs locales.
 
-**Criterio de salida:** `build`, `typecheck` y `test` en verde; lecturas protegidas, timeout probado con proveedor bloqueado y auditoría verificada.
+**Criterio de salida:** `build`, `typecheck` y `test` en verde; lecturas protegidas, auditoría verificada y timeout probado con proveedor bloqueado.
 
 ### Fase 0.5 — Contexto compartido y detección de trabajo redundante
 

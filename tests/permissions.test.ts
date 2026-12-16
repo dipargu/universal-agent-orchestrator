@@ -309,4 +309,48 @@ describe("PermissionEngine — validación e inmutabilidad", () => {
     assert.deepEqual(first, second);
     assert.equal("then" in first, false);
   });
+
+  it("acepta recursos audit y event y rechaza propiedades inesperadas en solicitudes y recursos", () => {
+    const permissions = createEngine([
+      allow("allow-audit-event", ["operator:*"], ["audit.read", "event.subscribe"], ["audit:*", "event:*"]),
+    ]);
+    const operator: Subject = { id: "operator:viewer", kind: "operator" };
+
+    assert.equal(
+      permissions.authorize({
+        subject: operator,
+        action: "audit.read",
+        resource: { type: "audit", id: "permissions" },
+      }).allowed,
+      true,
+    );
+    assert.equal(
+      permissions.authorize({
+        subject: operator,
+        action: "event.subscribe",
+        resource: { type: "event", id: "task" },
+      }).allowed,
+      true,
+    );
+
+    assert.throws(
+      () =>
+        permissions.authorize({
+          subject: operator,
+          action: "audit.read",
+          resource: { type: "audit", id: "permissions", extra: 1 } as never,
+        }),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        permissions.authorize({
+          subject: operator,
+          action: "audit.read",
+          resource: { type: "audit", id: "permissions" },
+          secret: "no-permitido",
+        } as never),
+      TypeError,
+    );
+  });
 });

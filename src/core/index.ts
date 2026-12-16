@@ -9,6 +9,10 @@ export {
   UnknownAgentError,
   UnknownProviderError,
 } from "./errors.js";
+export {
+  DEFAULT_MAX_AUDIT_ENTRIES,
+  MAX_AUDIT_ENTRIES_LIMIT,
+} from "./permission-audit-log.js";
 export { PermissionEngine } from "./permission-engine.js";
 export type { PermissionEngineOptions } from "./permission-engine.js";
 export {
@@ -28,7 +32,9 @@ export type {
   TaskLifecycleEventType,
 } from "./task-engine.js";
 export type {
+  ProviderSummary,
   ReadonlyAgentRegistry,
+  ReadonlyPermissionAuditLog,
   ReadonlyProviderRegistry,
   ReadonlyTaskRegistry,
 } from "./registry-views.js";
