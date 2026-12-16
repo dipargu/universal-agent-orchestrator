@@ -491,24 +491,23 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
       "execution_timeout",
     );
 
-    // Auditoría registró tanto los deny como el allow de system.recover.
+    // Auditoría registró tanto los deny como el allow de system.recover con sujetos opacos distintos.
     const audit = engine.auditLog.list(operator);
-    assert.ok(
-      audit.some(
-        (entry) =>
-          entry.subjectId === OTHER_AGENT_SUBJECT.id &&
-          entry.action === "system.recover" &&
-          entry.effect === "deny",
-      ),
+    const deniedRecover = audit.find(
+      (entry) =>
+        entry.subjectKind === "agent" &&
+        entry.action === "system.recover" &&
+        entry.effect === "deny",
     );
-    assert.ok(
-      audit.some(
-        (entry) =>
-          entry.subjectId === operator.id &&
-          entry.action === "system.recover" &&
-          entry.effect === "allow",
-      ),
+    const allowedRecover = audit.find(
+      (entry) =>
+        entry.subjectKind === "operator" &&
+        entry.action === "system.recover" &&
+        entry.effect === "allow",
     );
+    assert.ok(deniedRecover !== undefined);
+    assert.ok(allowedRecover !== undefined);
+    assert.notEqual(deniedRecover.subjectId, allowedRecover.subjectId);
   });
 
   it("permite recuperar una tarea cancelada cuyo proveedor nunca se detiene", async () => {

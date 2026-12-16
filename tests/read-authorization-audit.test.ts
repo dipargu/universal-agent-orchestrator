@@ -589,11 +589,17 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
       assert.equal(Object.isFrozen(entry.resource), true);
     }
 
+    const createdTaskEntry = snapshot.entries.find(
+      (entry) => entry.action === "task.create" && entry.allowed === true,
+    );
+    assert.ok(createdTaskEntry !== undefined);
+    assert.match(createdTaskEntry.resource.id, /^opaque:entity:[0-9a-f]{16}$/);
+
     const deniedTaskRead = snapshot.entries.find(
       (entry) =>
-        entry.subjectId === OTHER_AGENT_SUBJECT.id &&
+        entry.subjectKind === "agent" &&
         entry.action === "task.read" &&
-        entry.resource.id === "task-1",
+        entry.allowed === false,
     );
     assert.ok(deniedTaskRead !== undefined);
     assert.equal(deniedTaskRead.allowed, false);
@@ -601,10 +607,12 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
     assert.equal(deniedTaskRead.reasonCode, "default-deny");
     assert.equal(deniedTaskRead.subjectKind, "agent");
     assert.equal(deniedTaskRead.policyId, undefined);
+    assert.match(deniedTaskRead.subjectId, /^opaque:subject:[0-9a-f]{16}$/);
+    assert.equal(deniedTaskRead.resource.id, createdTaskEntry.resource.id);
 
     const deniedAuditRead = snapshot.entries.find(
       (entry) =>
-        entry.subjectId === OTHER_AGENT_SUBJECT.id &&
+        entry.subjectId === deniedTaskRead.subjectId &&
         entry.action === "audit.read",
     );
     assert.ok(deniedAuditRead !== undefined);
@@ -612,13 +620,14 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
 
     const allowedAuditRead = snapshot.entries.at(-1);
     assert.ok(allowedAuditRead !== undefined);
-    assert.equal(allowedAuditRead.subjectId, AUDITOR_SUBJECT.id);
+    assert.match(allowedAuditRead.subjectId, /^opaque:subject:[0-9a-f]{16}$/);
+    assert.notEqual(allowedAuditRead.subjectId, deniedTaskRead.subjectId);
     assert.equal(allowedAuditRead.subjectKind, "operator");
     assert.equal(allowedAuditRead.action, "audit.read");
     assert.equal(allowedAuditRead.allowed, true);
     assert.equal(allowedAuditRead.effect, "allow");
     assert.equal(allowedAuditRead.reasonCode, "explicit-allow");
-    assert.equal(allowedAuditRead.policyId, "allow-auditor");
+    assert.match(allowedAuditRead.policyId ?? "", /^opaque:policy:[0-9a-f]{16}$/);
   });
 
   it("acota el registro en memoria descartando las entradas más antiguas (FIFO)", () => {
@@ -814,11 +823,14 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
     );
 
     const audit = engine.auditLog.snapshot(DEMO_VIEWER_SUBJECT);
+    const viewerAuditEntry = audit.entries.at(-1);
+    assert.ok(viewerAuditEntry !== undefined);
     assert.ok(audit.entries.some((entry) => entry.effect === "allow"));
     assert.ok(
       audit.entries.some(
         (entry) =>
-          entry.subjectId === DEMO_VIEWER_SUBJECT.id &&
+          entry.subjectId === viewerAuditEntry.subjectId &&
+          entry.subjectKind === "operator" &&
           entry.action === "task.create" &&
           entry.effect === "deny",
       ),

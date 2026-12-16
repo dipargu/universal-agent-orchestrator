@@ -51,7 +51,7 @@ Publicar un **MVP funcional, de código abierto y con demo web pública antes de
 
 ## Imprescindible para el MVP (objetivo: antes del 31 de diciembre de 2026)
 
-### Fase 0.4-B — Correcciones de seguridad pendientes *(completada: 0.4-B1, 0.4-B2, 0.4-B3 y 0.4-B4)*
+### Fase 0.4-B — Correcciones de seguridad pendientes *(completada: 0.4-B1, 0.4-B2, 0.4-B3, 0.4-B4 y 0.4-B5)*
 
 **Objetivo:** cerrar las brechas de seguridad conocidas antes de conectar adaptadores reales o exponer una interfaz web.
 
@@ -77,14 +77,14 @@ Completado en **Fase 0.4-B3 — Timeouts y estabilidad del núcleo** (ADR-023):
 - Respaldo monotónico de `clock` y de identificadores de eventos durante ejecuciones activas para evitar tareas atascadas en `running`.
 - Módulo centralizado de redacción de secretos conocidos y límites de tamaño para salidas y mensajes de error (`src/core/sanitization.ts`).
 
-Completado en **Fase 0.4-B4 — Remediación de seguridad tras revisión independiente de Codex** (ADR-024):
+Completado en **Fases 0.4-B4 y 0.4-B5 — Remediación de seguridad tras revisión independiente de Codex** (ADR-024):
 
 - Separación de permisos de operación y lectura en las respuestas de `queueTask`, `cancelTask` y `startTask`: si el sujeto carece de `task.read` o `result.read`, las respuestas se devuelven congeladas con los campos confidenciales redactados (preservando invariantes de contrato y conservando los datos completos internamente para lectores autorizados).
 - Confidencialidad en errores y operaciones relacionadas: `EngineBusyError`, `InvalidTaskTransitionError`, `UnknownAgentError`, `AgentDisabledError`, `UnknownProviderError` e `InvalidExecutionRecoveryError` omiten identificadores o estados confidenciales cuando el sujeto no tiene permiso de lectura correspondiente; `getExecutionState`, `recoverExecutionSlot` y `subscribe` aplican la misma política consistente.
 - Identidad de recurso consistente durante autorización y registro: `registerProvider` lee `id` una sola vez sin invocar getters (propios ni heredados en prototipo) y pasa el identificador verificado a `ProviderRegistry`, que congela su `ProviderSummary` frente a mutaciones posteriores; `registerAgent` y `createTask` aplican la misma instantánea de lectura única frente a TOCTOU con `Proxy`.
-- Minimización de auditoría mediante campos y categorías seguras predefinidas (`AuditActionCategory` y `AuditResourceScope`), validación estricta de decisiones y redacción automática de patrones de secretos incrustados en identificadores.
+- Minimización de auditoría mediante campos y categorías seguras predefinidas (`AuditActionCategory` y `AuditResourceScope`), validación estricta de decisiones y sustitución de identificadores potencialmente sensibles (`subjectId`, `resource.id` de entidad y `policyId`) por referencias opacas efímeras por instancia sin depender de patrones de secretos conocidos (0.4-B5).
 
-**Criterio de salida:** cumplido (`build`, `typecheck` y 127 pruebas en verde). Siguiente fase planificada (requiere autorización explícita): **Fase 0.5**.
+**Criterio de salida:** cumplido (`build`, `typecheck` y 128 pruebas en verde). Siguiente fase planificada (requiere autorización explícita): **Fase 0.5**.
 
 ### Fase 0.5 — Contexto compartido y detección de trabajo redundante
 

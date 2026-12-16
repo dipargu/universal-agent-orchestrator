@@ -1,3 +1,5 @@
+import { createHmac, randomBytes } from "node:crypto";
+
 import type {
   Action,
   AuditActionCategory,
@@ -16,7 +18,6 @@ import {
   isIsoUtcTimestamp,
   readOwnDataProperty,
 } from "./runtime.js";
-import { REDACTED_PLACEHOLDER, redactSecrets } from "./sanitization.js";
 
 /** Capacidad por defecto del registro de auditoría en memoria. */
 export const DEFAULT_MAX_AUDIT_ENTRIES = 1_000;
@@ -103,6 +104,10 @@ export function assertValidMaxAuditEntries(
   }
 }
 
+type OpaqueRefNamespace = "subject" | "entity" | "policy";
+
+const OPAQUE_REF_HEX_LENGTH = 16;
+
 function classifyResourceScope(
   type: ResourceType,
   id: string,
@@ -114,12 +119,6 @@ function classifyResourceScope(
     return "singleton";
   }
   return "entity";
-}
-
-function sanitizeAuditIdentifier(value: unknown, label: string): string {
-  assertValidIdentifier(value, label);
-  const redacted = redactSecrets(value);
-  return redacted !== value ? REDACTED_PLACEHOLDER : value;
 }
 
 function requireOwnField(
@@ -142,14 +141,17 @@ function requireOwnField(
  * de solo lectura protegida por `PermissionEngine`.
  *
  * Minimiza los datos almacenados mediante una lista estricta de campos y
- * categorías seguras predefinidas, redactando cualquier identificador que
- * coincida con patrones de secretos conocidos.
+ * categorías seguras predefinidas, sustituyendo todos los identificadores
+ * potencialmente sensibles (`subjectId`, `resource.id` de entidad y `policyId`)
+ * por referencias opacas internas generadas con una clave efímera por instancia,
+ * sin conservar los valores originales ni depender de patrones de secretos.
  */
 export class PermissionAuditLog {
   #entries: PermissionAuditEntry[] = [];
   #maxEntries: number;
   #sequence = 0;
   #droppedEntries = 0;
+  readonly #opaqueKey: Buffer = randomBytes(32);
 
   constructor(options: PermissionAuditLogOptions = {}) {
     assertSafePlainObject(options, "PermissionAuditLog options");
@@ -199,10 +201,8 @@ export class PermissionAuditLog {
       "subjectId",
       "PermissionAuditLog subjectId",
     );
-    const subjectId = sanitizeAuditIdentifier(
-      rawSubjectId,
-      "PermissionAuditLog subjectId",
-    );
+    assertValidIdentifier(rawSubjectId, "PermissionAuditLog subjectId");
+    const subjectId = this.#toOpaqueRef("subject", rawSubjectId);
 
     const rawAction = requireOwnField(
       decision as unknown as Record<string, unknown>,
@@ -243,10 +243,10 @@ export class PermissionAuditLog {
     );
     assertValidIdentifier(rawResourceId, "PermissionAuditLog resource.id");
     const resourceScope = classifyResourceScope(resourceType, rawResourceId);
-    const resourceId = sanitizeAuditIdentifier(
-      rawResourceId,
-      "PermissionAuditLog resource.id",
-    );
+    const resourceId =
+      resourceScope === "entity"
+        ? this.#toOpaqueRef("entity", rawResourceId)
+        : rawResourceId;
 
     const allowed = requireOwnField(
       decision as unknown as Record<string, unknown>,
@@ -298,10 +298,8 @@ export class PermissionAuditLog {
       if (reasonCode === "default-deny") {
         throw new TypeError("PermissionAuditLog default-deny cannot declare policyId.");
       }
-      policyId = sanitizeAuditIdentifier(
-        policyProp.value,
-        "PermissionAuditLog policyId",
-      );
+      assertValidIdentifier(policyProp.value, "PermissionAuditLog policyId");
+      policyId = this.#toOpaqueRef("policy", policyProp.value);
     } else if (reasonCode !== "default-deny") {
       throw new TypeError("PermissionAuditLog explicit decision requires policyId.");
     }
@@ -331,6 +329,18 @@ export class PermissionAuditLog {
     }
     this.#entries.push(entry);
     return entry;
+  }
+
+  /**
+   * Genera una referencia opaca estable dentro de esta instancia de auditoría
+   * sin conservar el identificador original en memoria.
+   */
+  #toOpaqueRef(namespace: OpaqueRefNamespace, value: string): string {
+    const digest = createHmac("sha256", this.#opaqueKey)
+      .update(`${namespace}\0${value}`)
+      .digest("hex")
+      .slice(0, OPAQUE_REF_HEX_LENGTH);
+    return `opaque:${namespace}:${digest}`;
   }
 
   /** Devuelve una instantánea congelada de las entradas retenidas. */

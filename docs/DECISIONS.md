@@ -431,7 +431,7 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - En JavaScript en memoria no es posible matar a la fuerza una promesa huérfana que ignore `AbortSignal`; la recuperación segura desbloquea explícitamente el turno de capacidad mientras rastrea el número de ejecuciones huérfanas y descarta sus resultados tardíos. La terminación a nivel de proceso corresponderá a los adaptadores CLI en la Fase 0.6.
 - La redacción centralizada cubre patrones de secretos conocidos y habituales, pero no sustituye a una gestión adecuada de secretos ni impide que un dato arbitrario sin formato reconocible pase como salida normal.
 
-## ADR-024 — Remediación de confidencialidad de respuestas/errores, identidad consistente en registro y minimización de auditoría (Fase 0.4-B4)
+## ADR-024 — Remediación de confidencialidad de respuestas/errores, identidad consistente en registro y minimización de auditoría (Fases 0.4-B4 y 0.4-B5)
 
 - **Fecha:** 2026-12-16
 - **Estado:** aceptada
@@ -452,10 +452,11 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - **Minimización de datos en auditoría con campos y categorías seguras predefinidas (`src/contracts/permission.ts`, `src/core/permission-audit-log.ts`):**
   - Añadir los tipos puros `AuditActionCategory` (`"mutate" | "read" | "list" | "event" | "audit" | "system"`) y `AuditResourceScope` (`"entity" | "collection" | "singleton"`) y exponerlos en `PermissionAuditEntry`.
   - Validar estrictamente en `PermissionAuditLog.record` cada campo frente a conjuntos predefinidos (acciones conocidas, `subjectKind`, `resource.type`, `effect`, `reasonCode`, coherencia de `allowed`/`policyId` y timestamp ISO UTC), descartando texto libre (`reason`) y cualquier propiedad extra.
-  - Reutilizar `redactSecrets` de `src/core/sanitization.ts` para redactar a `"[REDACTED]"` cualquier `subjectId`, `resource.id` o `policyId` que contenga patrones de secretos conocidos antes de almacenarlo.
+  - Sustituir en `PermissionAuditLog.record` (enmienda 0.4-B5) todos los identificadores potencialmente sensibles (`subjectId`, `resource.id` con alcance `"entity"` y `policyId`) por referencias opacas internas (`opaque:<namespace>:<hmac-sha256-16hex>`) generadas con una clave aleatoria efímera por instancia (`node:crypto`), sin conservar los valores originales en memoria ni depender de patrones de secretos conocidos. Los recursos predefinidos de colección (`"all"`) y singleton (`"new"`, `"task"`, `"permissions"`, `"execution"`) se conservan tal cual al ser constantes seguras del protocolo.
 
 **Consecuencias:**
 
-- Se preservan las 118 pruebas existentes (ampliadas a 127 pruebas en 29 suites) y la compatibilidad completa con la futura demo web offline (un visor de solo lectura con permisos explícitos mantiene visibilidad total y sin capacidad mutante).
+- Se preservan las 118 pruebas previas a 0.4-B4 y las 127 de 0.4-B4 (ampliadas a 128 pruebas en 29 suites) y la compatibilidad completa con la futura demo web offline (un visor de solo lectura con permisos explícitos mantiene visibilidad total y sin capacidad mutante).
 - Un sujeto con permisos estrictamente operativos (por ejemplo `task.queue`, `task.cancel` o `task.start` sin `task.read`/`result.read`) puede operar sin obtener contenido confidencial ni provocar fugas por errores de estado o concurrencia.
-- Limitación conocida: los identificadores arbitrarios que no coincidan con patrones de secretos conocidos (por ejemplo nombres descriptivos elegidos por el host como `task-nomina-2026`) siguen conservándose en auditoría para mantener trazabilidad forense con los contratos y pruebas actuales; tampoco es posible congelar el estado interno de un `Provider` externo (requerido por ADR-009), aunque su identidad registrada (`id` y `name`) sí queda congelada en `ProviderRegistry`.
+- Ningún identificador confidencial arbitrario (coincida o no con patrones de secretos conocidos) se almacena en el registro de auditoría, manteniendo correlación determinista por instancia entre sujeto, entidad (`task`/`result`) y política.
+- Limitación conocida: no es posible congelar el estado interno de un `Provider` externo (requerido por ADR-009), aunque su identidad registrada (`id` y `name`) sí queda congelada en `ProviderRegistry`.

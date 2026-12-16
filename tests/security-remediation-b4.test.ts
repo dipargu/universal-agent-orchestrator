@@ -1067,14 +1067,24 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     assert.equal(byAction("task.create", "new")?.actionCategory, "mutate");
     assert.equal(byAction("task.create", "new")?.resourceScope, "singleton");
 
-    assert.equal(byAction("task.create", "task-normal-1")?.actionCategory, "mutate");
-    assert.equal(byAction("task.create", "task-normal-1")?.resourceScope, "entity");
+    const entityCreate = entries.find(
+      (entry) =>
+        entry.action === "task.create" && entry.resourceScope === "entity",
+    );
+    assert.equal(entityCreate?.actionCategory, "mutate");
+    assert.equal(entityCreate?.resourceScope, "entity");
+    assert.match(entityCreate?.resource.id ?? "", /^opaque:entity:[0-9a-f]{16}$/);
 
     assert.equal(byAction("task.list", "all")?.actionCategory, "list");
     assert.equal(byAction("task.list", "all")?.resourceScope, "collection");
 
-    assert.equal(byAction("task.read", "task-normal-1")?.actionCategory, "read");
-    assert.equal(byAction("task.read", "task-normal-1")?.resourceScope, "entity");
+    const entityRead = entries.find(
+      (entry) =>
+        entry.action === "task.read" && entry.resourceScope === "entity",
+    );
+    assert.equal(entityRead?.actionCategory, "read");
+    assert.equal(entityRead?.resourceScope, "entity");
+    assert.equal(entityRead?.resource.id, entityCreate?.resource.id);
 
     assert.equal(byAction("event.subscribe", "task")?.actionCategory, "event");
     assert.equal(byAction("event.subscribe", "task")?.resourceScope, "singleton");
@@ -1141,20 +1151,135 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     const allowedEntry = entries.find(
       (entry) =>
         entry.action === "task.read" &&
-        entry.resource.id === "safe-task" &&
+        entry.resourceScope === "entity" &&
         entry.allowed === true,
     );
     assert.ok(allowedEntry !== undefined);
-    assert.equal(allowedEntry.subjectId, REDACTED_PLACEHOLDER);
-    assert.equal(allowedEntry.policyId, REDACTED_PLACEHOLDER);
+    assert.match(allowedEntry.subjectId, /^opaque:subject:[0-9a-f]{16}$/);
+    assert.match(allowedEntry.resource.id, /^opaque:entity:[0-9a-f]{16}$/);
+    assert.match(allowedEntry.policyId ?? "", /^opaque:policy:[0-9a-f]{16}$/);
 
-    const redactedDenied = entries.filter(
+    const opaqueDenied = entries.filter(
       (entry) =>
         entry.action === "task.read" &&
         entry.allowed === false &&
-        entry.resource.id === REDACTED_PLACEHOLDER,
+        /^opaque:entity:[0-9a-f]{16}$/.test(entry.resource.id),
     );
-    assert.equal(redactedDenied.length, secretResourceIds.length);
+    assert.equal(opaqueDenied.length, secretResourceIds.length);
+  });
+
+  it("sustituye identificadores confidenciales arbitrarios sin patrón de secreto por referencias opacas trazables (0.4-B5)", async () => {
+    const confidentialSubject: Subject = {
+      id: "operator:ana.perez-nomina-directiva",
+      kind: "operator",
+    };
+    const confidentialPolicyId = "allow-fusion-proyecto-apollo-2026";
+    const confidentialTaskId = "task-nomina-consejo-2026";
+    const confidentialDeniedTaskId = "cliente-confidencial-acme-fusion";
+
+    const engine = createFixture([
+      {
+        id: confidentialPolicyId,
+        effect: "allow",
+        subjects: [confidentialSubject.id],
+        actions: ["task.read", "result.read"],
+        resources: [`task:${confidentialTaskId}`, `result:${confidentialTaskId}`],
+      },
+    ]);
+
+    engine.createTask(HOST_SUBJECT, {
+      id: confidentialTaskId,
+      description: "Tarea confidencial",
+    });
+    engine.queueTask(HOST_SUBJECT, confidentialTaskId, BASE_AGENT.id);
+    await engine.startTask(HOST_SUBJECT, confidentialTaskId);
+
+    assert.equal(
+      engine.getTask(confidentialSubject, confidentialTaskId)?.id,
+      confidentialTaskId,
+    );
+    assert.equal(
+      engine.getResult(confidentialSubject, confidentialTaskId)?.taskId,
+      confidentialTaskId,
+    );
+    assert.throws(
+      () => engine.getTask(confidentialSubject, confidentialDeniedTaskId),
+      PermissionDeniedError,
+    );
+
+    const snapshot = engine.auditLog.snapshot(AUDITOR_SUBJECT);
+    const serialized = JSON.stringify(snapshot);
+
+    // Ningún identificador confidencial arbitrario (ni fragmentos) debe conservarse en auditoría.
+    for (const sensitive of [
+      confidentialSubject.id,
+      "ana.perez",
+      "nomina-directiva",
+      confidentialPolicyId,
+      "proyecto-apollo",
+      confidentialTaskId,
+      "nomina-consejo",
+      confidentialDeniedTaskId,
+      "acme-fusion",
+    ]) {
+      assert.equal(
+        serialized.includes(sensitive),
+        false,
+        `La auditoría no debe conservar el dato confidencial arbitrario: ${sensitive}`,
+      );
+    }
+
+    // Trazabilidad preservada: el mismo sujeto, la misma entidad (task y result) y la misma política
+    // comparten referencias opacas estables dentro de la instancia.
+    const taskReadAllow = snapshot.entries.find(
+      (entry) =>
+        entry.subjectKind === "operator" &&
+        entry.action === "task.read" &&
+        entry.allowed === true,
+    );
+    const resultReadAllow = snapshot.entries.find(
+      (entry) =>
+        entry.subjectKind === "operator" &&
+        entry.action === "result.read" &&
+        entry.allowed === true,
+    );
+    const taskReadDeny = snapshot.entries.find(
+      (entry) =>
+        entry.subjectKind === "operator" &&
+        entry.action === "task.read" &&
+        entry.allowed === false,
+    );
+
+    assert.ok(taskReadAllow !== undefined);
+    assert.ok(resultReadAllow !== undefined);
+    assert.ok(taskReadDeny !== undefined);
+
+    assert.equal(taskReadAllow.subjectId, resultReadAllow.subjectId);
+    assert.equal(taskReadAllow.subjectId, taskReadDeny.subjectId);
+    assert.equal(taskReadAllow.resource.id, resultReadAllow.resource.id);
+    assert.notEqual(taskReadAllow.resource.id, taskReadDeny.resource.id);
+    assert.equal(taskReadAllow.policyId, resultReadAllow.policyId);
+    assert.equal(taskReadDeny.policyId, undefined);
+
+    // Clave efímera por instancia: dos registros distintos no producen el mismo digest para el mismo ID.
+    const logA = new PermissionAuditLog();
+    const logB = new PermissionAuditLog();
+    const sampleDecision: PermissionDecision = {
+      allowed: true,
+      effect: "allow",
+      reasonCode: "explicit-allow",
+      reason: "ok",
+      policyId: confidentialPolicyId,
+      subjectId: confidentialSubject.id,
+      action: "task.read",
+      resource: { type: "task", id: confidentialTaskId },
+      evaluatedAt: T0,
+    };
+    const entryA = logA.record(sampleDecision, "operator");
+    const entryB = logB.record(sampleDecision, "operator");
+    assert.notEqual(entryA.subjectId, entryB.subjectId);
+    assert.notEqual(entryA.resource.id, entryB.resource.id);
+    assert.notEqual(entryA.policyId, entryB.policyId);
   });
 
   it("rechaza decisiones con categorías/acciones no predefinidas o incoherentes y descarta campos extra en PermissionAuditLog", () => {
