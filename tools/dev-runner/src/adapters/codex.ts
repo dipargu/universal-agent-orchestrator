@@ -11,14 +11,23 @@ import type {
   CompactionResult,
 } from "./types.js";
 import { runProcess } from "../process-runner.js";
-import { classifyErrorText, createUnknownQuotaReport } from "../quota.js";
+import { classifyStructuredError, createUnknownQuotaReport } from "../quota.js";
 import { assertNoForbiddenCliArgs, truncateSafe } from "../security.js";
 
 export interface CodexAdapterOptions {
   readonly binary?: string;
   readonly extraPrefixArgs?: readonly string[];
   readonly killGraceMs?: number;
+  readonly maxOutputBytes?: number;
+  readonly verifyTermination?: (pid: number) => Promise<boolean>;
 }
+
+const EMPTY_TOKENS: ObservableTokenMetrics = {
+  inputTokens: null,
+  outputTokens: null,
+  cachedTokens: null,
+  reasoningTokens: null,
+};
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -56,8 +65,11 @@ function readStr(obj: Record<string, unknown> | null, keys: readonly string[]): 
 interface ParsedCodexStream {
   readonly validEvents: number;
   readonly invalidLines: number;
+  readonly turnCompleted: boolean;
   readonly sessionId: string | null;
   readonly lastAgentMessage: string;
+  readonly errorCode: string | null;
+  readonly errorType: string | null;
   readonly errorText: string | null;
   readonly tokens: ObservableTokenMetrics;
 }
@@ -70,8 +82,11 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
 
   let validEvents = 0;
   let invalidLines = 0;
+  let turnCompleted = false;
   let sessionId: string | null = null;
   let lastAgentMessage = "";
+  let errorCode: string | null = null;
+  let errorType: string | null = null;
   let errorText: string | null = null;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
@@ -86,13 +101,17 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
       invalidLines += 1;
       continue;
     }
-    if (!parsed) {
+    if (!parsed || Object.keys(parsed).length === 0) {
+      invalidLines += 1;
+      continue;
+    }
+    const eventType = readStr(parsed, ["type"]);
+    if (eventType === null) {
       invalidLines += 1;
       continue;
     }
     validEvents += 1;
 
-    const eventType = readStr(parsed, ["type"]) ?? "";
     const threadId = readStr(parsed, ["thread_id", "session_id", "conversation_id"]);
     if (threadId !== null) {
       sessionId = threadId;
@@ -100,10 +119,16 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
 
     if (eventType === "error" || eventType === "turn.failed") {
       const errObj = asRecord(parsed["error"]);
+      errorCode = readStr(errObj, ["code"]) ?? readStr(parsed, ["code"]) ?? errorCode;
+      errorType = readStr(errObj, ["type"]) ?? errorType;
       errorText =
         readStr(parsed, ["message"]) ??
         readStr(errObj, ["message", "code"]) ??
         "Codex reported an error event.";
+    }
+
+    if (eventType === "turn.completed" || eventType === "response.completed") {
+      turnCompleted = true;
     }
 
     const item = asRecord(parsed["item"]);
@@ -138,8 +163,11 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
   return {
     validEvents,
     invalidLines,
+    turnCompleted,
     sessionId,
     lastAgentMessage,
+    errorCode,
+    errorType,
     errorText,
     tokens: {
       inputTokens,
@@ -158,11 +186,19 @@ export class CodexCliAdapter implements CliAdapter {
   readonly #binary: string;
   readonly #extraPrefixArgs: readonly string[];
   readonly #killGraceMs: number;
+  readonly #maxOutputBytes?: number;
+  readonly #verifyTermination?: (pid: number) => Promise<boolean>;
 
   constructor(options: CodexAdapterOptions = {}) {
     this.#binary = options.binary ?? "codex";
     this.#extraPrefixArgs = options.extraPrefixArgs ?? [];
     this.#killGraceMs = options.killGraceMs ?? 2000;
+    if (options.maxOutputBytes !== undefined) {
+      this.#maxOutputBytes = options.maxOutputBytes;
+    }
+    if (options.verifyTermination !== undefined) {
+      this.#verifyTermination = options.verifyTermination;
+    }
   }
 
   async execute(request: AdapterExecuteRequest): Promise<AdapterExecuteResult> {
@@ -210,67 +246,72 @@ export class CodexCliAdapter implements CliAdapter {
       stdin: request.prompt,
       timeoutMs: request.timeoutMs,
       killGraceMs: this.#killGraceMs,
+      ...(this.#maxOutputBytes !== undefined ? { maxOutputBytes: this.#maxOutputBytes } : {}),
+      ...(this.#verifyTermination ? { verifyTermination: this.#verifyTermination } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
     });
 
-    const emptyTokens: ObservableTokenMetrics = {
-      inputTokens: null,
-      outputTokens: null,
-      cachedTokens: null,
-      reasoningTokens: null,
+    const baseResult = {
+      provider: this.provider,
+      exitCode: run.exitCode,
+      timedOut: run.timedOut,
+      cancelled: run.cancelled,
+      terminationConfirmed: run.terminationConfirmed,
+      stdoutTruncated: run.stdoutTruncated,
+      durationMs: run.durationMs,
+      rawCommand: [this.#binary, ...args] as readonly string[],
     };
 
     if (run.spawnError !== null) {
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: null,
-        timedOut: false,
-        cancelled: false,
-        durationMs: run.durationMs,
         failureCategory: "execution_error",
         outputText: "",
         errorMessage: truncateSafe(`Failed to spawn Codex CLI: ${run.spawnError}`, 1000),
         sessionId: request.sessionId ?? null,
-        tokens: emptyTokens,
+        tokens: EMPTY_TOKENS,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
       };
     }
 
     if (run.cancelled) {
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: run.exitCode,
-        timedOut: false,
-        cancelled: true,
-        durationMs: run.durationMs,
         failureCategory: "cancelled",
         outputText: "",
         errorMessage: "Codex CLI execution was cancelled.",
         sessionId: request.sessionId ?? null,
-        tokens: emptyTokens,
+        tokens: EMPTY_TOKENS,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
       };
     }
 
     if (run.timedOut) {
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: run.exitCode,
-        timedOut: true,
-        cancelled: false,
-        durationMs: run.durationMs,
         failureCategory: "timeout",
         outputText: "",
         errorMessage: `Codex CLI timed out after ${request.timeoutMs}ms.`,
         sessionId: request.sessionId ?? null,
-        tokens: emptyTokens,
+        tokens: EMPTY_TOKENS,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
+      };
+    }
+
+    if (run.stdoutTruncated) {
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: "malformed_output",
+        outputText: "",
+        errorMessage:
+          "Codex CLI JSONL stdout was truncated; terminal turn.completed event cannot be verified.",
+        sessionId: request.sessionId ?? null,
+        tokens: EMPTY_TOKENS,
+        contextWindowTokens: null,
       };
     }
 
@@ -278,15 +319,16 @@ export class CodexCliAdapter implements CliAdapter {
     const sessionId = parsed.sessionId ?? request.sessionId ?? null;
 
     if (run.exitCode !== 0 || parsed.errorText !== null) {
-      const combined = [parsed.errorText ?? "", run.stderr, run.stdout].filter(Boolean).join("\n");
-      const category = classifyErrorText(combined);
+      // Classify strictly from structured error events and stderr, never from agent prose.
+      const category = classifyStructuredError({
+        errorCode: parsed.errorCode,
+        errorType: parsed.errorType,
+        errorMessage: parsed.errorText,
+        stderr: run.stderr,
+      });
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: run.exitCode,
-        timedOut: false,
-        cancelled: false,
-        durationMs: run.durationMs,
         failureCategory: category,
         outputText: truncateSafe(parsed.lastAgentMessage, 4096),
         errorMessage: truncateSafe(
@@ -297,42 +339,62 @@ export class CodexCliAdapter implements CliAdapter {
         sessionId,
         tokens: parsed.tokens,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
       };
     }
 
-    if (parsed.validEvents === 0) {
+    if (parsed.validEvents === 0 || parsed.invalidLines > 0) {
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: run.exitCode,
-        timedOut: false,
-        cancelled: false,
-        durationMs: run.durationMs,
         failureCategory: "malformed_output",
         outputText: "",
-        errorMessage: "Codex CLI returned no valid JSONL events in --json mode.",
+        errorMessage:
+          parsed.validEvents === 0
+            ? "Codex CLI returned no valid JSONL events in --json mode."
+            : `Codex CLI returned ${parsed.invalidLines} malformed JSONL line(s) in --json mode.`,
         sessionId,
-        tokens: emptyTokens,
+        tokens: EMPTY_TOKENS,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
+      };
+    }
+
+    if (!parsed.turnCompleted) {
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: "malformed_output",
+        outputText: "",
+        errorMessage:
+          "Codex CLI exited 0 without emitting a terminal turn.completed event.",
+        sessionId,
+        tokens: parsed.tokens,
+        contextWindowTokens: null,
+      };
+    }
+
+    if (parsed.lastAgentMessage.trim() === "") {
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: "malformed_output",
+        outputText: "",
+        errorMessage:
+          "Codex CLI completed without an agent message payload.",
+        sessionId,
+        tokens: parsed.tokens,
+        contextWindowTokens: null,
       };
     }
 
     return {
-      provider: this.provider,
+      ...baseResult,
       ok: true,
-      exitCode: run.exitCode,
-      timedOut: false,
-      cancelled: false,
-      durationMs: run.durationMs,
       failureCategory: "none",
       outputText: truncateSafe(parsed.lastAgentMessage, 16_384),
       errorMessage: null,
       sessionId,
       tokens: parsed.tokens,
       contextWindowTokens: null,
-      rawCommand: [this.#binary, ...args],
     };
   }
 
@@ -349,6 +411,7 @@ export class CodexCliAdapter implements CliAdapter {
     _cwd: string,
     _sessionId: string,
     _timeoutMs: number,
+    _signal?: AbortSignal,
   ): Promise<CompactionResult> {
     // Codex CLI 0.178.0 has no non-interactive compaction command; use fresh sessions with checkpoints.
     return {

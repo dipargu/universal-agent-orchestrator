@@ -13,7 +13,7 @@ import type {
 } from "./types.js";
 import { runProcess } from "../process-runner.js";
 import {
-  classifyErrorText,
+  classifyStructuredError,
   createUnknownQuotaReport,
   parseAntigravityUsageJson,
 } from "../quota.js";
@@ -23,7 +23,28 @@ export interface AntigravityAdapterOptions {
   readonly binary?: string;
   readonly extraPrefixArgs?: readonly string[];
   readonly killGraceMs?: number;
+  readonly maxOutputBytes?: number;
+  readonly verifyTermination?: (pid: number) => Promise<boolean>;
 }
+
+const EMPTY_TOKENS: ObservableTokenMetrics = {
+  inputTokens: null,
+  outputTokens: null,
+  cachedTokens: null,
+  reasoningTokens: null,
+};
+
+const INCOMPLETE_STATUSES = new Set([
+  "error",
+  "failed",
+  "incomplete",
+  "cancelled",
+  "canceled",
+  "aborted",
+  "timeout",
+  "running",
+  "pending",
+]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -91,11 +112,19 @@ export class AntigravityCliAdapter implements CliAdapter {
   readonly #binary: string;
   readonly #extraPrefixArgs: readonly string[];
   readonly #killGraceMs: number;
+  readonly #maxOutputBytes?: number;
+  readonly #verifyTermination?: (pid: number) => Promise<boolean>;
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.#binary = options.binary ?? "agy";
     this.#extraPrefixArgs = options.extraPrefixArgs ?? [];
     this.#killGraceMs = options.killGraceMs ?? 2000;
+    if (options.maxOutputBytes !== undefined) {
+      this.#maxOutputBytes = options.maxOutputBytes;
+    }
+    if (options.verifyTermination !== undefined) {
+      this.#verifyTermination = options.verifyTermination;
+    }
   }
 
   async execute(request: AdapterExecuteRequest): Promise<AdapterExecuteResult> {
@@ -132,67 +161,72 @@ export class AntigravityCliAdapter implements CliAdapter {
       cwd: request.cwd,
       timeoutMs: request.timeoutMs,
       killGraceMs: this.#killGraceMs,
+      ...(this.#maxOutputBytes !== undefined ? { maxOutputBytes: this.#maxOutputBytes } : {}),
+      ...(this.#verifyTermination ? { verifyTermination: this.#verifyTermination } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
     });
 
-    const emptyTokens: ObservableTokenMetrics = {
-      inputTokens: null,
-      outputTokens: null,
-      cachedTokens: null,
-      reasoningTokens: null,
+    const baseResult = {
+      provider: this.provider,
+      exitCode: run.exitCode,
+      timedOut: run.timedOut,
+      cancelled: run.cancelled,
+      terminationConfirmed: run.terminationConfirmed,
+      stdoutTruncated: run.stdoutTruncated,
+      durationMs: run.durationMs,
+      rawCommand: [this.#binary, ...args] as readonly string[],
     };
 
     if (run.spawnError !== null) {
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: null,
-        timedOut: false,
-        cancelled: false,
-        durationMs: run.durationMs,
         failureCategory: "execution_error",
         outputText: "",
         errorMessage: truncateSafe(`Failed to spawn Antigravity CLI: ${run.spawnError}`, 1000),
         sessionId: request.sessionId ?? null,
-        tokens: emptyTokens,
+        tokens: EMPTY_TOKENS,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
       };
     }
 
     if (run.cancelled) {
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: run.exitCode,
-        timedOut: false,
-        cancelled: true,
-        durationMs: run.durationMs,
         failureCategory: "cancelled",
         outputText: "",
         errorMessage: "Antigravity CLI execution was cancelled.",
         sessionId: request.sessionId ?? null,
-        tokens: emptyTokens,
+        tokens: EMPTY_TOKENS,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
       };
     }
 
     if (run.timedOut) {
       return {
-        provider: this.provider,
+        ...baseResult,
         ok: false,
-        exitCode: run.exitCode,
-        timedOut: true,
-        cancelled: false,
-        durationMs: run.durationMs,
         failureCategory: "timeout",
         outputText: "",
         errorMessage: `Antigravity CLI timed out after ${request.timeoutMs}ms.`,
         sessionId: request.sessionId ?? null,
-        tokens: emptyTokens,
+        tokens: EMPTY_TOKENS,
         contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
+      };
+    }
+
+    if (run.stdoutTruncated) {
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: "malformed_output",
+        outputText: "",
+        errorMessage:
+          "Antigravity CLI stdout was truncated; terminal response state cannot be verified.",
+        sessionId: request.sessionId ?? null,
+        tokens: EMPTY_TOKENS,
+        contextWindowTokens: null,
       };
     }
 
@@ -206,98 +240,111 @@ export class AntigravityCliAdapter implements CliAdapter {
       }
     }
 
-    if (run.exitCode !== 0) {
-      const parsedErr =
-        readStr(parsed, ["error", "message", "detail"]) ??
-        readStr(asRecord(parsed?.["error"]), ["message", "code"]);
-      const combined = [parsedErr ?? "", run.stderr, trimmedStdout].filter(Boolean).join("\n");
-      const category = classifyErrorText(combined);
-      return {
-        provider: this.provider,
-        ok: false,
-        exitCode: run.exitCode,
-        timedOut: false,
-        cancelled: false,
-        durationMs: run.durationMs,
-        failureCategory: category,
-        outputText: "",
-        errorMessage: truncateSafe(
-          parsedErr ?? (run.stderr.trim() || `Antigravity CLI exited with code ${String(run.exitCode)}`),
-          1000,
-        ),
-        sessionId:
-          readStr(parsed, ["conversationId", "conversation_id", "sessionId", "session_id"]) ??
-          request.sessionId ??
-          null,
-        tokens: parsed ? extractTokens(parsed) : emptyTokens,
-        contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
-        rawCommand: [this.#binary, ...args],
-      };
-    }
-
-    if (!parsed) {
-      return {
-        provider: this.provider,
-        ok: false,
-        exitCode: run.exitCode,
-        timedOut: false,
-        cancelled: false,
-        durationMs: run.durationMs,
-        failureCategory: "malformed_output",
-        outputText: "",
-        errorMessage: "Antigravity CLI returned non-JSON or empty output in --output-format json mode.",
-        sessionId: request.sessionId ?? null,
-        tokens: emptyTokens,
-        contextWindowTokens: null,
-        rawCommand: [this.#binary, ...args],
-      };
-    }
-
-    const errorField =
-      readStr(parsed, ["error"]) ?? readStr(asRecord(parsed["error"]), ["message", "code"]);
-    if (parsed["is_error"] === true || errorField !== null) {
-      const category: FailureCategory = classifyErrorText(errorField ?? run.stderr);
-      return {
-        provider: this.provider,
-        ok: false,
-        exitCode: run.exitCode,
-        timedOut: false,
-        cancelled: false,
-        durationMs: run.durationMs,
-        failureCategory: category,
-        outputText: "",
-        errorMessage: truncateSafe(errorField ?? "Antigravity CLI reported an error payload.", 1000),
-        sessionId:
-          readStr(parsed, ["conversationId", "conversation_id", "sessionId", "session_id"]) ??
-          request.sessionId ??
-          null,
-        tokens: extractTokens(parsed),
-        contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
-        rawCommand: [this.#binary, ...args],
-      };
-    }
-
-    const outputText =
-      readStr(parsed, ["response", "result", "output", "text", "content", "message"]) ?? "";
+    const errorObj = asRecord(parsed?.["error"]);
+    const errorCode =
+      readStr(errorObj, ["code", "type"]) ?? readStr(parsed, ["error_code", "errorCode"]);
+    const errorMessage =
+      readStr(parsed, ["error"]) ??
+      readStr(errorObj, ["message", "detail"]) ??
+      readStr(parsed, ["detail"]);
     const sessionId =
       readStr(parsed, ["conversationId", "conversation_id", "sessionId", "session_id"]) ??
       request.sessionId ??
       null;
 
+    if (run.exitCode !== 0) {
+      const category = classifyStructuredError({
+        errorCode,
+        errorType: readStr(errorObj, ["type"]),
+        errorMessage: errorMessage ?? readStr(parsed, ["message"]),
+        stderr: run.stderr,
+      });
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: category,
+        outputText: "",
+        errorMessage: truncateSafe(
+          errorMessage ?? (run.stderr.trim() || `Antigravity CLI exited with code ${String(run.exitCode)}`),
+          1000,
+        ),
+        sessionId,
+        tokens: parsed ? extractTokens(parsed) : EMPTY_TOKENS,
+        contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
+      };
+    }
+
+    if (!parsed || Object.keys(parsed).length === 0) {
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: "malformed_output",
+        outputText: "",
+        errorMessage:
+          "Antigravity CLI returned empty or non-JSON object output in --output-format json mode.",
+        sessionId: request.sessionId ?? null,
+        tokens: EMPTY_TOKENS,
+        contextWindowTokens: null,
+      };
+    }
+
+    if (parsed["is_error"] === true || errorMessage !== null || errorObj !== null) {
+      const category: FailureCategory = classifyStructuredError({
+        errorCode,
+        errorType: readStr(errorObj, ["type"]),
+        errorMessage: errorMessage ?? "Antigravity CLI reported an error payload.",
+        stderr: run.stderr,
+      });
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: category,
+        outputText: "",
+        errorMessage: truncateSafe(errorMessage ?? "Antigravity CLI reported an error payload.", 1000),
+        sessionId,
+        tokens: extractTokens(parsed),
+        contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
+      };
+    }
+
+    const statusField = readStr(parsed, ["status", "state"])?.toLowerCase();
+    if (statusField !== undefined && INCOMPLETE_STATUSES.has(statusField)) {
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: "malformed_output",
+        outputText: "",
+        errorMessage: `Antigravity CLI returned non-terminal or failed status "${statusField}".`,
+        sessionId,
+        tokens: extractTokens(parsed),
+        contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
+      };
+    }
+
+    const outputText = readStr(parsed, ["response", "result", "output", "text", "content", "message"]);
+    if (outputText === null) {
+      return {
+        ...baseResult,
+        ok: false,
+        failureCategory: "malformed_output",
+        outputText: "",
+        errorMessage:
+          "Antigravity CLI JSON response is missing a recognizable non-empty completion payload.",
+        sessionId,
+        tokens: extractTokens(parsed),
+        contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
+      };
+    }
+
     return {
-      provider: this.provider,
+      ...baseResult,
       ok: true,
-      exitCode: run.exitCode,
-      timedOut: false,
-      cancelled: false,
-      durationMs: run.durationMs,
       failureCategory: "none",
       outputText: truncateSafe(outputText, 16_384),
       errorMessage: null,
       sessionId,
       tokens: extractTokens(parsed),
       contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
-      rawCommand: [this.#binary, ...args],
     };
   }
 
@@ -321,9 +368,19 @@ export class AntigravityCliAdapter implements CliAdapter {
       );
     }
 
+    if (run.stdoutTruncated) {
+      return createUnknownQuotaReport(
+        this.provider,
+        "`agy usage --json` output was truncated.",
+        "malformed_output",
+      );
+    }
+
     if (run.exitCode !== 0) {
-      const combined = `${run.stderr}\n${run.stdout}`;
-      const category = classifyErrorText(combined);
+      const category = classifyStructuredError({
+        stderr: run.stderr,
+        errorMessage: run.stdout.trim(),
+      });
       if (category === "quota_exhausted") {
         return {
           provider: this.provider,
@@ -331,10 +388,13 @@ export class AntigravityCliAdapter implements CliAdapter {
           remainingPercent: 0,
           contextWindowTokens: null,
           usedTokens: null,
-          paidCreditsUsed: false,
+          paidCreditsUsed: "unknown",
           failureCategory: "quota_exhausted",
           source: "runtime_error",
-          detail: truncateSafe(combined.trim() || "Quota exhausted reported by `agy usage --json`.", 500),
+          detail: truncateSafe(
+            run.stderr.trim() || "Quota exhausted reported by `agy usage --json`.",
+            500,
+          ),
           checkedAt: new Date().toISOString(),
         };
       }
@@ -352,6 +412,7 @@ export class AntigravityCliAdapter implements CliAdapter {
     cwd: string,
     sessionId: string,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<CompactionResult> {
     const args = [...this.#extraPrefixArgs, "conversations", "compact", "--yes", sessionId];
     assertNoForbiddenCliArgs(args);
@@ -362,12 +423,24 @@ export class AntigravityCliAdapter implements CliAdapter {
       cwd,
       timeoutMs,
       killGraceMs: this.#killGraceMs,
+      ...(signal ? { signal } : {}),
     });
+
+    if (run.cancelled) {
+      return {
+        supported: true,
+        compacted: false,
+        cancelled: true,
+        terminationConfirmed: run.terminationConfirmed,
+        detail: "Session compaction was cancelled.",
+      };
+    }
 
     if (run.spawnError !== null || run.exitCode !== 0 || run.timedOut) {
       return {
         supported: true,
         compacted: false,
+        terminationConfirmed: run.terminationConfirmed,
         detail: truncateSafe(
           run.spawnError ?? (run.stderr.trim() || `Compact exited with code ${String(run.exitCode)}`),
           400,
@@ -378,6 +451,7 @@ export class AntigravityCliAdapter implements CliAdapter {
     return {
       supported: true,
       compacted: true,
+      terminationConfirmed: run.terminationConfirmed,
       detail: truncateSafe(run.stdout.trim() || `Compacted conversation ${sessionId}`, 400),
     };
   }

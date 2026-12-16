@@ -36,14 +36,15 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 
 ## 2.2 Reglas de ejecución de la cola interna (`tools/dev-runner/`)
 
-- La cola interna es una herramienta de desarrollo en `tools/dev-runner/`, separada del núcleo (`src/`) y sin dependencias de runtime.
-- Solo ejecuta tareas previamente especificadas y marcadas con `authorized: true`; nunca genera ni autoriza tareas de forma autónoma.
-- Mantiene un único escritor activo (bloqueo en memoria + `writer.lock`) y prohíbe invocaciones recursivas (`UAO_DEV_RUNNER_ACTIVE=1`) o delegaciones entre agentes.
-- Rechaza ejecutarse en `main`/`master` o fuera de la rama esperada; mantiene siempre el sandbox de las CLI sin flags YOLO ni `sudo`.
-- El informe de éxito del agente nunca basta por sí solo: cada tarea pasa validación independiente (`git diff --check`, `npm run build`, `npm run typecheck`, `npm test`, alcance, integridad SHA-256 de archivos protegidos, secretos y revisión independiente en modo solo lectura cuando esté configurada).
-- Ante agotamiento de cuota confirmado, guarda checkpoint y permite como máximo **un cambio automático de proveedor por tarea** si el proveedor alternativo está autorizado; si ambos están agotados, pausa la cola. Si la cuota no es verificable, se declara `unknown` sin inventar porcentajes ni activar créditos de pago.
-- Ante fallos de validación, guarda checkpoint y permite un máximo de **dos intentos correctivos** antes de detener la tarea y bloquear sus dependientes.
-- Nunca ejecuta `git commit`, `git push`, `git merge` ni eliminación de ramas automáticamente.
+- La cola interna es una herramienta interna de desarrollo en `tools/dev-runner/`, separada del núcleo (`src/`) y sin dependencias de runtime. No constituye una funcionalidad terminada del producto.
+- Solo ejecuta tareas previamente especificadas y marcadas con `authorized: true` cuando además `budgetPolicy.ownerVerifiedBillingSettings: true` (precondición manual de 0 € adicionales, no garantía técnica) y el árbol de trabajo parte limpio; nunca genera ni autoriza tareas de forma autónoma.
+- Mantiene un único escritor activo por repositorio mediante bloqueo canónico atómico en `.git/uao-dev-runner.writer.lock` (independiente de `--runtime-dir`), restringido a Linux/WSL para gestionar grupos de procesos y confirmar su terminación; prohíbe invocaciones recursivas (`UAO_DEV_RUNNER_ACTIVE=1`) o delegaciones entre agentes.
+- Soporta pausa entre procesos mediante archivo de control separado (`pause-request.json`), distinguiendo pausa solicitada (`requested`) y confirmada (`confirmed`), reservando la escritura de `state.json` al controlador propietario del bloqueo.
+- Rechaza ejecutarse en `main`/`master`, `HEAD` desacoplado o fuera de la rama esperada; mantiene siempre el sandbox de las CLI sin flags YOLO ni `sudo`.
+- El informe de éxito del agente nunca basta por sí solo: valida salidas estructuradas sin truncado, verifica integridad SHA-256 recursiva de archivos y directorios protegidos **antes y después** de ejecutar las comprobaciones obligatorias (`git diff --check` unstaged/staged, `npm run build`, `npm run typecheck`, `npm test` con contador verificable), alcance por contenido/índice, secretos y revisión independiente con veredicto único estricto.
+- Distingue `quota_exhausted`, `rate_limited`, `context_exhausted`, `security_denial`, `auth_failure`, `malformed_output`, `execution_error`, `timeout`, `cancelled` y `validation_failed`. Solo ante agotamiento de cuota confirmado permite como máximo **un cambio automático de proveedor por tarea** si el alternativo está autorizado; ante `context_exhausted` compacta en Antigravity o abre sesión nueva desde checkpoint en Codex sin cambiar de proveedor. Si la cuota o el uso de créditos de pago no son verificables, se declaran `unknown`.
+- Ante un fallo definitivo (o tras agotar el máximo de **dos intentos correctivos**), guarda checkpoint vinculado por SHA-256, bloquea dependientes, **detiene toda la cola** (incluso tareas independientes), conserva los cambios pendientes sin promoverlos a línea base válida y exige decisión manual (`--acknowledge-failure`).
+- Nunca ejecuta `git commit`, `git push`, `git merge`, `git reset` ni eliminación de ramas automáticamente.
 
 ## 3. Stack y convenciones
 

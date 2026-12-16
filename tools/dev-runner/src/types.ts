@@ -14,11 +14,17 @@ export type TaskState =
 
 export type QueueStatus = "idle" | "running" | "paused" | "completed" | "failed";
 
+export type PauseState = "none" | "requested" | "confirmed";
+
 export type QuotaStatus = "ok" | "low" | "exhausted" | "unknown";
+
+export type PaidCreditsStatus = "unknown" | "confirmed_zero" | "confirmed_used";
 
 export type FailureCategory =
   | "none"
   | "quota_exhausted"
+  | "rate_limited"
+  | "context_exhausted"
   | "execution_error"
   | "security_denial"
   | "auth_failure"
@@ -32,6 +38,20 @@ export type AuthorizedCheckId =
   | "npm_build"
   | "npm_typecheck"
   | "npm_test";
+
+export const MANDATORY_UAO_CHECKS: readonly AuthorizedCheckId[] = [
+  "git_diff_check",
+  "npm_build",
+  "npm_typecheck",
+  "npm_test",
+];
+
+export interface BudgetPolicyConfig {
+  readonly additionalBudgetEur: 0;
+  readonly allowPaidCredits: false;
+  readonly ownerVerifiedBillingSettings: boolean;
+  readonly verificationNote?: string;
+}
 
 export interface ModelCatalogEntry {
   readonly id: string;
@@ -79,6 +99,7 @@ export interface QueueConfig {
   readonly expectedBranch: string;
   readonly minTestCount: number;
   readonly lowQuotaThresholdPercent: number;
+  readonly budgetPolicy: BudgetPolicyConfig;
   readonly allowedModels: readonly ModelCatalogEntry[];
   readonly tasks: readonly QueueTaskConfig[];
 }
@@ -96,7 +117,7 @@ export interface QuotaReport {
   readonly remainingPercent: number | null;
   readonly contextWindowTokens: number | null;
   readonly usedTokens: number | null;
-  readonly paidCreditsUsed: false;
+  readonly paidCreditsUsed: PaidCreditsStatus;
   readonly failureCategory: FailureCategory;
   readonly source: "cli_usage" | "runtime_error" | "unavailable";
   readonly detail: string;
@@ -112,8 +133,31 @@ export interface ProviderSwitchRecord {
   readonly reason: string;
 }
 
+export interface WorkspaceFileEntry {
+  readonly path: string;
+  readonly statusXY: string;
+  readonly exists: boolean;
+  readonly kind: "file" | "symlink" | "directory" | "missing" | "other";
+  readonly worktreeHash: string | null;
+  readonly indexOid: string | null;
+  readonly linkTarget: string | null;
+}
+
+export interface WorkspaceBaselineSnapshot {
+  readonly branch: string;
+  readonly headCommit: string;
+  readonly files: Readonly<Record<string, WorkspaceFileEntry>>;
+}
+
+export type CheckpointValidationStatus = "not_run" | "passed" | "failed" | "unknown";
+
 export interface Checkpoint {
+  readonly version: 1;
+  readonly queueName: string;
   readonly taskId: string;
+  readonly promptFile: string;
+  readonly promptSha256: string;
+  readonly taskSpecSha256: string;
   readonly attempt: number;
   readonly savedAt: string;
   readonly provider: ProviderId;
@@ -130,6 +174,8 @@ export interface Checkpoint {
   readonly baseCommit: string;
   readonly branch: string;
   readonly sessionId: string | null;
+  readonly validationStatus: CheckpointValidationStatus;
+  readonly baselineSnapshot: WorkspaceBaselineSnapshot;
 }
 
 export interface CheckExecutionResult {
@@ -146,6 +192,8 @@ export interface ValidationReport {
   readonly checkedAt: string;
   readonly branchOk: boolean;
   readonly actualBranch: string;
+  readonly headCommitOk: boolean;
+  readonly actualHeadCommit: string;
   readonly scopeOk: boolean;
   readonly outOfScopeFiles: readonly string[];
   readonly protectedFilesOk: boolean;
@@ -182,15 +230,19 @@ export interface TaskMetricsRecord {
 export interface TaskRuntimeState {
   readonly id: string;
   readonly state: TaskState;
+  readonly taskSpecSha256: string;
+  readonly promptSha256: string;
   readonly activeProvider: ProviderId;
   readonly activeModel: string;
   readonly activeReasoningEffort: ReasoningEffort;
   readonly attempts: number;
   readonly correctiveAttempts: number;
+  readonly contextRecoveries: number;
   readonly compactions: number;
   readonly providerSwitches: number;
   readonly sessionId: string | null;
   readonly lastCheckpointPath: string | null;
+  readonly baselineSnapshot: WorkspaceBaselineSnapshot | null;
   readonly lastError: string | null;
   readonly lastFailureCategory: FailureCategory;
   readonly lastValidation: ValidationReport | null;
@@ -198,12 +250,22 @@ export interface TaskRuntimeState {
   readonly updatedAt: string;
 }
 
+export interface PauseRequestPayload {
+  readonly requestedAt: string;
+  readonly reason: string;
+  readonly requestedByPid: number;
+}
+
 export interface RunnerState {
   readonly version: 1;
   readonly queueName: string;
+  readonly configSha256: string;
   readonly queueStatus: QueueStatus;
+  readonly pauseState: PauseState;
   readonly pauseReason: string | null;
+  readonly requiresManualDecision: boolean;
   readonly updatedAt: string;
+  readonly validatedBaseline: WorkspaceBaselineSnapshot | null;
   readonly exhaustedProviders: readonly ProviderId[];
   readonly tasks: Readonly<Record<string, TaskRuntimeState>>;
   readonly metrics: readonly TaskMetricsRecord[];

@@ -27,6 +27,8 @@ export interface AdapterExecuteResult {
   readonly exitCode: number | null;
   readonly timedOut: boolean;
   readonly cancelled: boolean;
+  readonly terminationConfirmed: boolean;
+  readonly stdoutTruncated: boolean;
   readonly durationMs: number;
   readonly failureCategory: FailureCategory;
   readonly outputText: string;
@@ -40,6 +42,8 @@ export interface AdapterExecuteResult {
 export interface CompactionResult {
   readonly supported: boolean;
   readonly compacted: boolean;
+  readonly cancelled?: boolean;
+  readonly terminationConfirmed?: boolean;
   readonly detail: string;
 }
 
@@ -49,5 +53,10 @@ export interface CliAdapter {
   readonly supportsQuotaQuery: boolean;
   execute(request: AdapterExecuteRequest): Promise<AdapterExecuteResult>;
   checkQuota(cwd: string, lowQuotaThresholdPercent: number): Promise<QuotaReport>;
-  compactSession(cwd: string, sessionId: string, timeoutMs: number): Promise<CompactionResult>;
+  compactSession(
+    cwd: string,
+    sessionId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<CompactionResult>;
 }

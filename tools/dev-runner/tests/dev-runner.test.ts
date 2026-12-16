@@ -102,6 +102,11 @@ function buildConfig(repoRoot: string, overrides: Partial<Record<string, unknown
       expectedBranch: "feature/shared-context",
       minTestCount: 129,
       lowQuotaThresholdPercent: 15,
+      budgetPolicy: {
+        additionalBudgetEur: 0,
+        allowPaidCredits: false,
+        ownerVerifiedBillingSettings: true,
+      },
       allowedModels: [
         {
           id: "neon-medium",
@@ -441,9 +446,10 @@ describe("UAO Development Queue Runner", () => {
       const quotas = await controller.checkQuotas();
       assert.equal(quotas.antigravity.status, "unknown");
       assert.equal(quotas.antigravity.remainingPercent, null);
-      assert.equal(quotas.antigravity.paidCreditsUsed, false);
+      assert.equal(quotas.antigravity.paidCreditsUsed, "unknown");
       assert.equal(quotas.codex.status, "unknown");
       assert.equal(quotas.codex.remainingPercent, null);
+      assert.equal(quotas.codex.paidCreditsUsed, "unknown");
 
       const state = await controller.run();
       assert.equal(state.queueStatus, "completed");

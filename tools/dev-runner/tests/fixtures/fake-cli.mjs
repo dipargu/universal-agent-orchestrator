@@ -2,6 +2,7 @@
 // Deterministic mock CLI process simulating Antigravity (`agy`) and Codex (`codex`) for tests.
 
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 
 const args = process.argv.slice(2);
@@ -119,8 +120,17 @@ const finish = () => {
   process.exit(step.exitCode ?? 0);
 };
 
-if (step.hangMs && step.hangMs > 0) {
-  setTimeout(finish, step.hangMs);
-} else {
-  finish();
-}
+  if (step.spawnDescendantPidFile) {
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+      stdio: "ignore",
+    });
+    if (child.pid) {
+      writeFileSync(step.spawnDescendantPidFile, String(child.pid), "utf8");
+    }
+  }
+
+  if (step.hangMs && step.hangMs > 0) {
+    setTimeout(finish, step.hangMs);
+  } else {
+    finish();
+  }

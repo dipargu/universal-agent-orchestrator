@@ -11,12 +11,14 @@ function parseArgs(argv: readonly string[]): {
   readonly runtimeDir: string;
   readonly repoRoot: string;
   readonly reason: string;
+  readonly acknowledgeFailure: boolean;
 } {
   let command = "help";
   let configPath = "tools/dev-runner/config/queue.example.json";
   let runtimeDir = "tools/dev-runner/.runtime";
   let repoRoot = process.cwd();
   let reason = "Paused by operator";
+  let acknowledgeFailure = false;
 
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -33,6 +35,8 @@ function parseArgs(argv: readonly string[]): {
     } else if (arg === "--reason" && argv[i + 1]) {
       reason = argv[i + 1]!;
       i += 1;
+    } else if (arg === "--acknowledge-failure") {
+      acknowledgeFailure = true;
     } else if (!arg.startsWith("-")) {
       positional.push(arg);
     }
@@ -42,7 +46,7 @@ function parseArgs(argv: readonly string[]): {
     command = positional[0];
   }
 
-  return { command, configPath, runtimeDir, repoRoot, reason };
+  return { command, configPath, runtimeDir, repoRoot, reason, acknowledgeFailure };
 }
 
 function printUsage(): void {
@@ -55,17 +59,18 @@ function printUsage(): void {
       "",
       "Commands:",
       "  status        Show queue and task state",
-      "  simulate      Validate config, branch, prompts, and print dry-run plan",
+      "  simulate      Validate config, branch, budget gate, prompts, and print dry-run plan",
       "  check-quota   Query official CLI quota interfaces (never invents percentages)",
       "  run           Execute authorized pending tasks in queue order",
-      "  pause         Mark queue as paused",
+      "  pause         Request pause (confirmed immediately if idle, or by active writer)",
       "  resume        Resume paused queue without repeating completed tasks",
       "",
       "Options:",
-      "  --config <path>       Queue JSON config (default: tools/dev-runner/config/queue.example.json)",
-      "  --runtime-dir <path>  Runtime state/checkpoints dir (default: tools/dev-runner/.runtime)",
-      "  --repo-root <path>    Repository root (default: cwd)",
-      "  --reason <text>       Reason recorded when running pause",
+      "  --config <path>        Queue JSON config (default: tools/dev-runner/config/queue.example.json)",
+      "  --runtime-dir <path>   Runtime state/checkpoints dir (default: tools/dev-runner/.runtime)",
+      "  --repo-root <path>     Repository root (default: cwd)",
+      "  --reason <text>        Reason recorded when running pause",
+      "  --acknowledge-failure  Explicit manual acknowledgement required to resume after a definitive failure",
     ].join("\n"),
   );
 }
@@ -129,7 +134,10 @@ async function main(): Promise<void> {
         break;
       }
       case "resume": {
-        const state = await controller.resume({ signal: abortController.signal });
+        const state = await controller.resume({
+          signal: abortController.signal,
+          acknowledgeFailure: args.acknowledgeFailure,
+        });
         console.log(JSON.stringify(state, null, 2));
         if (state.queueStatus === "failed") {
           process.exitCode = 1;

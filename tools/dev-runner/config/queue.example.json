@@ -4,53 +4,67 @@
   "expectedBranch": "feature/shared-context",
   "minTestCount": 129,
   "lowQuotaThresholdPercent": 15,
+  "budgetPolicy": {
+    "additionalBudgetEur": 0,
+    "allowPaidCredits": false,
+    "ownerVerifiedBillingSettings": false,
+    "verificationNote": "Must remain false until owner externally verifies zero paid credits and disabled auto-billing on both CLIs."
+  },
   "allowedModels": [
     {
       "id": "neon-medium",
       "provider": "antigravity",
-      "cliModel": "REPLACE_WITH_VERIFIED_AGY_NEON_MODEL_ID",
-      "allowedEfforts": ["medium", "high"],
+      "cliModel": "gemini-4-neon-medium",
+      "allowedEfforts": ["medium"],
       "defaultEffort": "medium",
-      "description": "Default implementation profile; verify exact model ID with `agy models` before real runs."
+      "description": "Default implementation profile for standard development tasks."
     },
     {
       "id": "neon-high",
       "provider": "antigravity",
-      "cliModel": "REPLACE_WITH_VERIFIED_AGY_NEON_MODEL_ID",
+      "cliModel": "gemini-4-neon-high",
       "allowedEfforts": ["high"],
       "defaultEffort": "high",
-      "description": "Complex implementation tasks; verify exact model ID with `agy models`."
+      "description": "Complex implementation tasks requiring higher reasoning effort."
     },
     {
-      "id": "carbon",
+      "id": "carbon-medium",
       "provider": "antigravity",
-      "cliModel": "REPLACE_WITH_VERIFIED_AGY_CARBON_MODEL_ID",
-      "allowedEfforts": ["medium", "high"],
-      "defaultEffort": "high",
-      "description": "Deep architectural review or difficult problems; verify exact model ID with `agy models`."
-    },
-    {
-      "id": "codex-medium",
-      "provider": "codex",
-      "cliModel": "REPLACE_WITH_VERIFIED_CODEX_MODEL_ID",
-      "allowedEfforts": ["medium", "high"],
+      "cliModel": "gemini-4-carbon-medium",
+      "allowedEfforts": ["medium"],
       "defaultEffort": "medium",
-      "description": "Independent review and fallback execution; verify exact model ID in local Codex config."
+      "description": "Difficult tasks whose complexity justifies switching from Neon."
     },
     {
-      "id": "codex-high",
-      "provider": "codex",
-      "cliModel": "REPLACE_WITH_VERIFIED_CODEX_MODEL_ID",
+      "id": "carbon-high",
+      "provider": "antigravity",
+      "cliModel": "gemini-4-carbon-high",
       "allowedEfforts": ["high"],
       "defaultEffort": "high",
-      "description": "High-importance independent reviews; verify exact model ID in local Codex config."
+      "description": "High-difficulty tasks justifying elevated reasoning on Carbon."
+    },
+    {
+      "id": "astra-medium",
+      "provider": "codex",
+      "cliModel": "gpt-6.3-astra",
+      "allowedEfforts": ["medium"],
+      "defaultEffort": "medium",
+      "description": "Independent read-only review and authorized quota fallback."
+    },
+    {
+      "id": "astra-high",
+      "provider": "codex",
+      "cliModel": "gpt-6.3-astra",
+      "allowedEfforts": ["high"],
+      "defaultEffort": "high",
+      "description": "Architecture work and particularly complex independent reviews."
     }
   ],
   "tasks": [
     {
       "id": "example-01",
       "name": "Example dry-run task (not authorized for real execution)",
-      "objective": "Template task demonstrating queue schema, scope, checks, and review policy.",
+      "objective": "Template task demonstrating queue schema, scope, checks, budget gate, and review policy.",
       "authorized": false,
       "phase": "example",
       "dependencies": [],
@@ -59,7 +73,7 @@
       "fallbackProvider": "codex",
       "model": "neon-medium",
       "reasoningEffort": "medium",
-      "fallbackModel": "codex-medium",
+      "fallbackModel": "astra-medium",
       "fallbackReasoningEffort": "medium",
       "allowedScope": ["src/**", "tests/**", "docs/**"],
       "requiredDocs": ["docs/DECISIONS.md"],
@@ -67,7 +81,7 @@
       "independentReview": {
         "enabled": true,
         "provider": "codex",
-        "model": "codex-medium",
+        "model": "astra-medium",
         "reasoningEffort": "medium"
       },
       "timeoutMs": 600000,
