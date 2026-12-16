@@ -1,0 +1,30 @@
+# Dependencias
+node_modules/
+
+# Artefactos de compilación
+dist/
+dist-test/
+*.tsbuildinfo
+
+# Cobertura y temporales
+coverage/
+.cache/
+tmp/
+
+# Entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editores y sistema operativo
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Archivos locales
+*.local
