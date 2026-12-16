@@ -27,10 +27,12 @@ const requiredFiles = [
   "src/core/permission-engine.ts",
   "src/core/permission-audit-log.ts",
   "src/core/registry-views.ts",
+  "src/core/sanitization.ts",
   "tests/contracts.test.ts",
   "tests/permissions.test.ts",
   "tests/permission-enforcement.test.ts",
   "tests/read-authorization-audit.test.ts",
+  "tests/timeouts-stability.test.ts",
   "tests/support/permissions.ts",
   "tests/support/test-engine.ts",
 ];

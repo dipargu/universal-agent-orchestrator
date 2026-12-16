@@ -13,8 +13,11 @@ import type {
 import {
   TaskEngine,
   type CreateTaskRequest,
+  type EngineExecutionState,
+  type ExecutionRecoveryResult,
   type PermissionEngine,
   type ProviderSummary,
+  type StartTaskOptions,
   type TaskEngineOptions,
   type TaskEventListener,
 } from "../../src/core/index.js";
@@ -25,6 +28,9 @@ export interface TestEngineOptions {
   readonly clock?: TaskEngineOptions["clock"];
   readonly idGenerator?: TaskEngineOptions["idGenerator"];
   readonly maxAuditEntries?: number;
+  readonly executionTimeoutMs?: number;
+  readonly maxOutputLength?: number;
+  readonly maxErrorMessageLength?: number;
 }
 
 export interface HostTaskRegistryView {
@@ -72,6 +78,15 @@ export class HostTaskEngine {
       ...(options.maxAuditEntries !== undefined
         ? { maxAuditEntries: options.maxAuditEntries }
         : {}),
+      ...(options.executionTimeoutMs !== undefined
+        ? { executionTimeoutMs: options.executionTimeoutMs }
+        : {}),
+      ...(options.maxOutputLength !== undefined
+        ? { maxOutputLength: options.maxOutputLength }
+        : {}),
+      ...(options.maxErrorMessageLength !== undefined
+        ? { maxErrorMessageLength: options.maxErrorMessageLength }
+        : {}),
     });
 
     this.taskRegistry = Object.freeze({
@@ -118,12 +133,20 @@ export class HostTaskEngine {
     return this.#engine.queueTask(HOST_SUBJECT, taskId, agentId);
   }
 
-  startTask(taskId: TaskId): Promise<TaskResult> {
-    return this.#engine.startTask(HOST_SUBJECT, taskId);
+  startTask(taskId: TaskId, options?: StartTaskOptions): Promise<TaskResult> {
+    return this.#engine.startTask(HOST_SUBJECT, taskId, options);
   }
 
   cancelTask(taskId: TaskId): Task {
     return this.#engine.cancelTask(HOST_SUBJECT, taskId);
+  }
+
+  getExecutionState(): EngineExecutionState {
+    return this.#engine.getExecutionState(HOST_SUBJECT);
+  }
+
+  recoverExecutionSlot(): ExecutionRecoveryResult {
+    return this.#engine.recoverExecutionSlot(HOST_SUBJECT);
   }
 
   getTask(taskId: TaskId): Task | undefined {

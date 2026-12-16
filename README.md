@@ -4,7 +4,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual:** Fase 0.4-B2 completada (autorización de lecturas, aislamiento de eventos y auditoría acotada en memoria; `build`, `typecheck` y 107 pruebas en verde).  
+> **Estado actual:** Fase 0.4-B completada (endurecimiento de fronteras 0.4-B1, lecturas y auditoría 0.4-B2, y timeouts con recuperación segura y redacción centralizada 0.4-B3; `build`, `typecheck` y 118 pruebas en verde).  
 > **Meta actual:** MVP open source con demo web pública para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €).
 
 ---
@@ -24,20 +24,20 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta Fase 0.4-B2)
+### Implementado y probado hoy (hasta Fase 0.4-B)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision` y auditoría `PermissionAuditEntry`, `PermissionAuditSnapshot`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
-- **Núcleo en memoria endurecido (`TaskEngine`):** máquina de estados explícita (`pending → queued → running → succeeded | failed | cancelled`), ejecución de una tarea a la vez, cancelación cooperativa con `AbortSignal`, eventos ordenados con observadores aislados y filtrados por permiso, normalización defensiva de resultados y frontera central de autorización para mutaciones, lecturas y suscripciones.
+- **Núcleo en memoria endurecido (`TaskEngine`):** máquina de estados explícita (`pending → queued → running → succeeded | failed | cancelled`), ejecución de una tarea a la vez, timeouts configurables y cancelación cooperativa con `AbortSignal`, distinción entre finalización lógica y detención efectiva (`draining` + `recoverExecutionSlot`), eventos ordenados con observadores aislados y filtrados por permiso, estabilidad ante fallos de reloj/IDs durante la ejecución, redacción centralizada de secretos y límites de tamaño para salidas y errores.
 - **Registros encapsulados y auditoría en memoria:** los registros mutables y el registro acotado de auditoría (`allow`/`deny` sin secretos) son privados del motor; el exterior solo consume vistas congeladas de solo lectura autorizadas por `Subject` (incluyendo resúmenes `ProviderSummary` sin `execute`).
 - **`MockProvider` determinista y offline:** simula éxito, fallo controlado, excepciones, latencia, cancelación cooperativa y respuestas tardías, con reloj inyectable y registro congelado de invocaciones.
-- **Cero dependencias de runtime** y **107 pruebas automatizadas** con `node:test`.
+- **Cero dependencias de runtime** y **118 pruebas automatizadas** con `node:test`.
 
 ### En camino para el MVP (antes del 31 de diciembre de 2026)
 
 | Fase | Entregable clave | Estado |
 |---|---|---|
-| **0.4-B** | Endurecimiento de fronteras (0.4-B1), lecturas protegidas y auditoría en memoria (0.4-B2); pendientes: timeout e higiene CLI | En curso |
+| **0.4-B** | Endurecimiento de fronteras (0.4-B1), lecturas y auditoría (0.4-B2), timeouts y estabilidad (0.4-B3) | Completada |
 | **0.5** | Contexto compartido entre agentes, detección de trabajo redundante y métricas reales de tokens | Planificada |
 | **0.6** | Adaptadores intercambiables para **Codex CLI** y **Antigravity CLI** | Planificada |
 | **0.7** | **Dashboard visual interactivo**, identidad visual ligera y **demo web pública** (coste 0 €) | Planificada |
@@ -126,10 +126,10 @@ npm run dev
 universal-agent-orchestrator/
 ├── src/
 │   ├── contracts/   # Tipos puros (Task, Agent, Provider, Event, Permission)
-│   ├── core/        # TaskEngine, PermissionEngine, auditoría acotada, máquina de estados y vistas
+│   ├── core/        # TaskEngine, PermissionEngine, auditoría acotada, redacción, máquina de estados y vistas
 │   ├── adapters/    # MockProvider offline (Codex y Antigravity CLI en Fase 0.6)
 │   └── index.ts     # Punto de entrada público
-├── tests/           # Suite de 107 pruebas con node:test
+├── tests/           # Suite de 118 pruebas con node:test
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── ROADMAP.md
@@ -144,7 +144,7 @@ universal-agent-orchestrator/
 
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-022).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-023).
 - [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 
 ## Licencia

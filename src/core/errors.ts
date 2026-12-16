@@ -92,6 +92,19 @@ export class EngineBusyError extends Error {
   }
 }
 
+/** No es seguro liberar el turno mientras una tarea sigue ejecutándose activamente. */
+export class InvalidExecutionRecoveryError extends Error {
+  readonly activeTaskId: string;
+
+  constructor(activeTaskId: string) {
+    super(
+      `Cannot recover execution slot while task "${activeTaskId}" is still actively running; cancel it or wait for timeout first.`,
+    );
+    this.name = "InvalidExecutionRecoveryError";
+    this.activeTaskId = activeTaskId;
+  }
+}
+
 /** La frontera de autorización denegó una operación protegida. */
 export class PermissionDeniedError extends Error {
   readonly decision: PermissionDecision;

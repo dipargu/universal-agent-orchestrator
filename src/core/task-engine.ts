@@ -8,7 +8,6 @@ import type {
   Resource,
   Subject,
   Task,
-  TaskError,
   TaskId,
   TaskPriority,
   TaskResult,
@@ -21,6 +20,7 @@ import {
   AgentDisabledError,
   AgentNotAssignedError,
   EngineBusyError,
+  InvalidExecutionRecoveryError,
   InvalidTaskTransitionError,
   PermissionDeniedError,
   TaskNotFoundError,
@@ -60,7 +60,21 @@ import {
   type Clock,
   type IdGenerator,
 } from "./runtime.js";
+import {
+  DEFAULT_MAX_ERROR_MESSAGE_LENGTH,
+  DEFAULT_MAX_OUTPUT_LENGTH,
+  assertValidMaxErrorMessageLength,
+  assertValidMaxOutputLength,
+  createSanitizedTaskError,
+  sanitizeOutput,
+} from "./sanitization.js";
 import { TaskRegistry, type TaskTransitionUpdate } from "./task-registry.js";
+
+/** Timeout por defecto de ejecución en milisegundos (60 segundos). */
+export const DEFAULT_EXECUTION_TIMEOUT_MS = 60_000;
+
+/** Límite superior configurable para el timeout de ejecución (24 horas). */
+export const MAX_EXECUTION_TIMEOUT_MS = 86_400_000;
 
 /** Datos para crear una tarea desde el motor. */
 export interface CreateTaskRequest {
@@ -72,6 +86,12 @@ export interface CreateTaskRequest {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
+/** Opciones opcionales al iniciar una tarea concreta. */
+export interface StartTaskOptions {
+  /** Sobrescribe el timeout por defecto del motor para esta ejecución (en ms). */
+  readonly timeoutMs?: number;
+}
+
 /** Eventos de ciclo de vida emitidos por el motor en esta fase. */
 export type TaskLifecycleEventType =
   | "task.created"
@@ -81,10 +101,24 @@ export type TaskLifecycleEventType =
   | "task.failed"
   | "task.cancelled";
 
+/** Motivo verificable de terminación de una tarea. */
+export type TaskTerminationReason =
+  | "completed"
+  | "cancelled"
+  | "timeout"
+  | "provider_failure"
+  | "provider_error"
+  | "invalid_result"
+  | "internal_error";
+
 /** Payload mínimo de un evento de ciclo de vida. */
 export interface TaskLifecycleEventPayload {
   readonly status: TaskStatus;
   readonly previousStatus?: TaskStatus;
+  /** Motivo estructurado en eventos terminales para diferenciar timeout, cancelación y fallo. */
+  readonly reason?: TaskTerminationReason;
+  /** Código de error estructurado cuando `status === "failed"`. */
+  readonly errorCode?: string;
 }
 
 /** Evento de ciclo de vida de una tarea. */
@@ -95,7 +129,45 @@ export type TaskEventListener = (
   event: TaskLifecycleEvent,
 ) => void | Promise<void>;
 
-/** Opciones del motor; el reloj y el generador de IDs son inyectables. */
+/** Fase de ocupación y detención efectiva del turno de ejecución. */
+export type EngineExecutionPhase = "idle" | "running" | "draining";
+
+/** Motivo por el que una ejecución sigue drenando tras su finalización lógica. */
+export type LogicalTerminationReason = "cancelled" | "timeout";
+
+/** Instantánea inmutable del estado de capacidad y detención efectiva del motor. */
+export interface EngineExecutionState {
+  /**
+   * - `idle`: sin ejecución en curso ni proveedor pendiente de detenerse.
+   * - `running`: tarea ejecutándose activamente.
+   * - `draining`: la tarea ya alcanzó estado terminal lógico (timeout o
+   *   cancelación), pero el proveedor aún no ha confirmado su detención efectiva.
+   */
+  readonly phase: EngineExecutionPhase;
+  /** Indica si la capacidad de ejecución está ocupada. */
+  readonly busy: boolean;
+  /** Tarea asociada al turno ocupado, si aplica. */
+  readonly taskId?: TaskId;
+  /** Indica si la tarea asociada ya finalizó lógicamente. */
+  readonly logicallyFinished: boolean;
+  /** Motivo de la finalización lógica cuando `phase === "draining"`. */
+  readonly logicalTermination?: LogicalTerminationReason;
+  /** Indica si la promesa del proveedor ya finalizó efectivamente. */
+  readonly providerSettled: boolean;
+  /** Número de ejecuciones abandonadas mediante recuperación explícita aún pendientes. */
+  readonly orphanedExecutions: number;
+}
+
+/** Resultado inmutable de solicitar una recuperación explícita del turno. */
+export interface ExecutionRecoveryResult {
+  readonly recovered: boolean;
+  readonly previousPhase: "idle" | "draining";
+  readonly abandonedTaskId?: TaskId;
+  readonly logicalTermination?: LogicalTerminationReason;
+  readonly orphanedExecutions: number;
+}
+
+/** Opciones del motor; reloj, IDs, auditoría, timeout y límites son configurables. */
 export interface TaskEngineOptions {
   /** Motor de permisos obligatorio; sin políticas todo queda denegado. */
   readonly permissions: PermissionEngine;
@@ -103,11 +175,26 @@ export interface TaskEngineOptions {
   readonly idGenerator?: IdGenerator;
   /** Capacidad máxima del registro de auditoría en memoria (por defecto 1000). */
   readonly maxAuditEntries?: number;
+  /** Timeout por defecto de ejecución en milisegundos (por defecto 60000). */
+  readonly executionTimeoutMs?: number;
+  /** Límite máximo de caracteres para `TaskResult.output` (por defecto 65536). */
+  readonly maxOutputLength?: number;
+  /** Límite máximo de caracteres para `TaskError.message` (por defecto 1024). */
+  readonly maxErrorMessageLength?: number;
 }
 
 interface ActiveExecution {
   readonly taskId: TaskId;
+  readonly agentId: AgentId;
+  readonly startedAt: IsoTimestamp;
   readonly abortController: AbortController;
+  timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  settleDelayTimer: ReturnType<typeof setTimeout> | undefined;
+  logicallyFinished: boolean;
+  logicalTermination: LogicalTerminationReason | undefined;
+  providerSettled: boolean;
+  logicalResult: TaskResult | undefined;
+  resolveLogical: ((result: TaskResult) => void) | undefined;
 }
 
 interface EventSubscription {
@@ -118,6 +205,30 @@ interface EventSubscription {
 type ProviderOutcome =
   | { readonly thrown: true }
   | { readonly thrown: false; readonly value: unknown };
+
+interface NormalizedProviderOutcome {
+  readonly result: TaskResult;
+  readonly reason: TaskTerminationReason;
+}
+
+const ALLOWED_START_OPTIONS_KEYS: ReadonlySet<string> = new Set(["timeoutMs"]);
+
+/** Valida un timeout de ejecución en milisegundos. */
+export function assertValidExecutionTimeoutMs(
+  value: unknown,
+  label = "executionTimeoutMs",
+): asserts value is number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_EXECUTION_TIMEOUT_MS
+  ) {
+    throw new TypeError(
+      `${label} must be a safe integer between 1 and ${MAX_EXECUTION_TIMEOUT_MS}.`,
+    );
+  }
+}
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
@@ -138,15 +249,33 @@ function terminalEventType(status: TaskResultStatus): TaskLifecycleEventType {
   }
 }
 
+function maxTimestamp(
+  ...candidates: readonly (IsoTimestamp | undefined)[]
+): IsoTimestamp {
+  let latest: IsoTimestamp | undefined;
+  let latestMs = Number.NEGATIVE_INFINITY;
+  for (const candidate of candidates) {
+    if (candidate === undefined) {
+      continue;
+    }
+    const ms = Date.parse(candidate);
+    if (ms >= latestMs) {
+      latestMs = ms;
+      latest = candidate;
+    }
+  }
+  return latest ?? systemClock();
+}
+
 /**
  * Motor de tareas en memoria.
  *
  * Ejecuta como máximo una tarea simultánea por instancia. Todas las
- * operaciones públicas (mutantes, de lectura, de suscripción a eventos y de
- * auditoría) exigen un `Subject` procedente de una frontera de confianza y
- * pasan por `PermissionEngine` con registro en auditoría acotada en memoria.
- * Las transiciones internas consecuentes no se reautorizan y no son accesibles
- * desde fuera.
+ * operaciones públicas (mutantes, de lectura, de suscripción a eventos, de
+ * estado de ejecución, de recuperación y de auditoría) exigen un `Subject`
+ * procedente de una frontera de confianza y pasan por `PermissionEngine` con
+ * registro en auditoría acotada en memoria. Las transiciones internas
+ * consecuentes no se reautorizan y no son accesibles desde fuera.
  */
 export class TaskEngine {
   readonly taskRegistry: ReadonlyTaskRegistry;
@@ -158,6 +287,9 @@ export class TaskEngine {
   #auditLog: PermissionAuditLog;
   #clock: Clock;
   #idGenerator: IdGenerator;
+  #executionTimeoutMs: number;
+  #maxOutputLength: number;
+  #maxErrorMessageLength: number;
   #tasks: TaskRegistry;
   #agents: AgentRegistry;
   #providers: ProviderRegistry;
@@ -166,6 +298,8 @@ export class TaskEngine {
   #subscriptions = new Set<EventSubscription>();
   #pendingEvents: TaskLifecycleEvent[] = [];
   #activeExecution: ActiveExecution | undefined;
+  #orphanedExecutions = new Set<ActiveExecution>();
+  #fallbackEventSequence = 0;
   #emitting = false;
 
   constructor(options: TaskEngineOptions) {
@@ -187,6 +321,24 @@ export class TaskEngine {
         "TaskEngine maxAuditEntries",
       );
     }
+    if (options.executionTimeoutMs !== undefined) {
+      assertValidExecutionTimeoutMs(
+        options.executionTimeoutMs,
+        "TaskEngine executionTimeoutMs",
+      );
+    }
+    if (options.maxOutputLength !== undefined) {
+      assertValidMaxOutputLength(
+        options.maxOutputLength,
+        "TaskEngine maxOutputLength",
+      );
+    }
+    if (options.maxErrorMessageLength !== undefined) {
+      assertValidMaxErrorMessageLength(
+        options.maxErrorMessageLength,
+        "TaskEngine maxErrorMessageLength",
+      );
+    }
     this.#permissions = options.permissions;
     this.#auditLog = new PermissionAuditLog(
       options.maxAuditEntries !== undefined
@@ -195,6 +347,12 @@ export class TaskEngine {
     );
     this.#clock = options.clock ?? systemClock;
     this.#idGenerator = options.idGenerator ?? defaultIdGenerator;
+    this.#executionTimeoutMs =
+      options.executionTimeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS;
+    this.#maxOutputLength =
+      options.maxOutputLength ?? DEFAULT_MAX_OUTPUT_LENGTH;
+    this.#maxErrorMessageLength =
+      options.maxErrorMessageLength ?? DEFAULT_MAX_ERROR_MESSAGE_LENGTH;
     this.#tasks = new TaskRegistry({
       clock: this.#clock,
       idGenerator: this.#idGenerator,
@@ -311,14 +469,40 @@ export class TaskEngine {
   }
 
   /**
-   * Ejecuta una tarea en cola con el proveedor de su agente asignado.
+   * Ejecuta una tarea en cola con el proveedor de su agente asignado y
+   * aplicando el timeout configurado.
    *
-   * Resuelve con el `TaskResult` final normalizado (incluidos fallos del
-   * proveedor). Rechaza errores de uso: permiso denegado, tarea inexistente,
-   * estado inválido, agente/proveedor inválido o motor ocupado.
+   * Resuelve con el `TaskResult` final normalizado (incluidos timeout,
+   * cancelación y fallos del proveedor). Si el proveedor ignora `AbortSignal`,
+   * el turno de capacidad se mantiene en fase `draining` hasta que el
+   * proveedor finalice efectivamente o un operador autorizado ejecute
+   * `recoverExecutionSlot`.
    */
-  async startTask(subject: Subject, taskId: TaskId): Promise<TaskResult> {
+  async startTask(
+    subject: Subject,
+    taskId: TaskId,
+    options?: StartTaskOptions,
+  ): Promise<TaskResult> {
     assertValidIdentifier(taskId, "Task id");
+    let timeoutMs = this.#executionTimeoutMs;
+    if (options !== undefined) {
+      assertSafePlainObject(options, "StartTaskOptions");
+      for (const key of Object.getOwnPropertyNames(options)) {
+        if (!ALLOWED_START_OPTIONS_KEYS.has(key)) {
+          throw new TypeError(
+            `StartTaskOptions contains unexpected property: ${key}`,
+          );
+        }
+      }
+      if (options.timeoutMs !== undefined) {
+        assertValidExecutionTimeoutMs(
+          options.timeoutMs,
+          "StartTaskOptions timeoutMs",
+        );
+        timeoutMs = options.timeoutMs;
+      }
+    }
+
     this.#authorize(subject, "task.start", { type: "task", id: taskId });
     const task = this.#requireTask(taskId);
     if (task.status !== "queued") {
@@ -349,97 +533,217 @@ export class TaskEngine {
       "TaskEngine clock",
       task.createdAt,
     );
+    const runningTask = this.#applyTransition(taskId, "running");
+
     const abortController = new AbortController();
-    const execution: ActiveExecution = { taskId, abortController };
+    const execution: ActiveExecution = {
+      taskId,
+      agentId,
+      startedAt,
+      abortController,
+      timeoutTimer: undefined,
+      settleDelayTimer: undefined,
+      logicallyFinished: false,
+      logicalTermination: undefined,
+      providerSettled: false,
+      logicalResult: undefined,
+      resolveLogical: undefined,
+    };
     this.#activeExecution = execution;
 
     try {
-      const runningTask = this.#applyTransition(taskId, "running");
-      this.#emitTaskEvent("task.started", runningTask, {
+      this.#emitTaskEventSafe("task.started", runningTask, {
         status: "running",
         previousStatus: "queued",
       });
 
-      const afterStart = this.#requireTask(taskId);
-      if (afterStart.status === "cancelled") {
-        return this.#completeCancelledExecution(taskId, agentId, startedAt);
+      const afterStart = this.#tasks.get(taskId);
+      if (afterStart === undefined || afterStart.status === "cancelled") {
+        execution.logicallyFinished = true;
+        execution.logicalTermination = "cancelled";
+        execution.providerSettled = true;
+        const cancelledResult = this.#ensureCancelledResult(
+          taskId,
+          agentId,
+          startedAt,
+        );
+        this.#releaseSlotIfActive(execution);
+        return cancelledResult;
       }
       if (afterStart.status !== "running") {
-        throw new InvalidTaskTransitionError(afterStart.status, "running");
+        execution.logicallyFinished = true;
+        execution.providerSettled = true;
+        this.#releaseSlotIfActive(execution);
+        const existing = this.#results.get(taskId);
+        if (existing !== undefined) {
+          return existing;
+        }
+        return this.#finalizeInternalError(taskId, agentId, startedAt);
       }
 
-      const outcome = await this.#invokeProvider(
+      const logicalPromise = new Promise<TaskResult>((resolve) => {
+        execution.resolveLogical = resolve;
+      });
+
+      const providerPromise = this.#invokeProvider(
         provider,
         runningTask,
         agent,
         abortController.signal,
       );
 
-      const afterProvider = this.#requireTask(taskId);
-      if (afterProvider.status === "cancelled") {
-        return this.#completeCancelledExecution(taskId, agentId, startedAt);
-      }
-      if (afterProvider.status !== "running") {
-        const existing = this.#results.get(taskId);
-        if (existing !== undefined) {
-          return existing;
-        }
-        throw new InvalidTaskTransitionError(afterProvider.status, "running");
-      }
+      execution.timeoutTimer = setTimeout(() => {
+        this.#handleExecutionTimeout(execution, timeoutMs);
+      }, timeoutMs);
 
-      const result = outcome.thrown
-        ? this.#createFailureResult(
-            taskId,
-            agentId,
-            startedAt,
-            "provider_error",
-            "Provider execution failed.",
-          )
-        : this.#normalizeProviderResult(
-            outcome.value,
-            taskId,
-            agentId,
-            startedAt,
-          );
+      void providerPromise.then((outcome) => {
+        this.#handleProviderSettled(execution, outcome);
+      });
 
-      return this.#finalizeResult(taskId, result);
-    } finally {
-      if (this.#activeExecution === execution) {
-        this.#activeExecution = undefined;
-      }
+      return await logicalPromise;
+    } catch {
+      this.#clearExecutionTimers(execution);
+      execution.logicallyFinished = true;
+      execution.providerSettled = true;
+      this.#releaseSlotIfActive(execution);
+      return this.#finalizeInternalError(taskId, agentId, startedAt);
     }
   }
 
   /**
    * Cancela lógicamente una tarea en `pending`, `queued` o `running`.
    *
-   * Si está en ejecución, solicita la interrupción cooperativa mediante
-   * `AbortSignal` y mantiene ocupado el turno hasta que el proveedor termine.
-   * Los estados terminales rechazan cualquier cancelación posterior.
+   * Si está en ejecución, limpia el temporizador de timeout, solicita la
+   * interrupción cooperativa mediante `AbortSignal` y mantiene el turno en
+   * fase `draining` hasta que el proveedor confirme su detención efectiva o
+   * un operador autorizado ejecute `recoverExecutionSlot`.
    */
   cancelTask(subject: Subject, taskId: TaskId): Task {
     assertValidIdentifier(taskId, "Task id");
     this.#authorize(subject, "task.cancel", { type: "task", id: taskId });
     const task = this.#requireTask(taskId);
     const previousStatus = task.status;
-    const cancelled = this.#applyTransition(taskId, "cancelled");
 
-    if (
+    const isRunningActive =
       previousStatus === "running" &&
-      this.#activeExecution?.taskId === taskId
-    ) {
-      try {
-        this.#activeExecution.abortController.abort();
-      } catch {
-        // Un oyente de abort defectuoso no debe romper la cancelación lógica.
-      }
+      this.#activeExecution?.taskId === taskId;
+
+    const cancelled = isRunningActive
+      ? this.#applyTransitionSafe(taskId, "cancelled")
+      : this.#applyTransition(taskId, "cancelled");
+
+    if (isRunningActive && this.#activeExecution !== undefined) {
+      const execution = this.#activeExecution;
+      this.#clearExecutionTimers(execution);
+      execution.logicallyFinished = true;
+      execution.logicalTermination = "cancelled";
+      this.#abortSafely(execution.abortController);
     }
 
-    this.#emitTaskEvent("task.cancelled", cancelled, {
+    const payload: TaskLifecycleEventPayload = {
       status: "cancelled",
       previousStatus,
-    });
+      reason: "cancelled",
+    };
+    if (isRunningActive) {
+      this.#emitTaskEventSafe("task.cancelled", cancelled, payload);
+    } else {
+      this.#emitTaskEvent("task.cancelled", cancelled, payload);
+    }
     return cancelled;
+  }
+
+  /**
+   * Devuelve el estado de capacidad y detención efectiva del motor tras
+   * comprobar `system.read` sobre `system:execution`.
+   */
+  getExecutionState(subject: Subject): EngineExecutionState {
+    this.#authorize(subject, "system.read", {
+      type: "system",
+      id: "execution",
+    });
+
+    const execution = this.#activeExecution;
+    if (execution === undefined) {
+      return Object.freeze({
+        phase: "idle",
+        busy: false,
+        logicallyFinished: false,
+        providerSettled: true,
+        orphanedExecutions: this.#orphanedExecutions.size,
+      });
+    }
+
+    const phase: EngineExecutionPhase = execution.logicallyFinished
+      ? "draining"
+      : "running";
+
+    return Object.freeze({
+      phase,
+      busy: true,
+      taskId: execution.taskId,
+      logicallyFinished: execution.logicallyFinished,
+      ...(execution.logicalTermination !== undefined
+        ? { logicalTermination: execution.logicalTermination }
+        : {}),
+      providerSettled: execution.providerSettled,
+      orphanedExecutions: this.#orphanedExecutions.size,
+    });
+  }
+
+  /**
+   * Recuperación explícita y autorizada (`system.recover` sobre
+   * `system:execution`) de un turno atascado en fase `draining` cuando un
+   * proveedor ignoró `AbortSignal` tras un timeout o cancelación.
+   *
+   * Rechaza liberar un turno cuya tarea siga ejecutándose activamente.
+   */
+  recoverExecutionSlot(subject: Subject): ExecutionRecoveryResult {
+    this.#authorize(subject, "system.recover", {
+      type: "system",
+      id: "execution",
+    });
+
+    const execution = this.#activeExecution;
+    if (execution === undefined) {
+      return Object.freeze({
+        recovered: false,
+        previousPhase: "idle",
+        orphanedExecutions: this.#orphanedExecutions.size,
+      });
+    }
+
+    if (!execution.logicallyFinished) {
+      throw new InvalidExecutionRecoveryError(execution.taskId);
+    }
+
+    this.#clearExecutionTimers(execution);
+    this.#abortSafely(execution.abortController);
+    this.#activeExecution = undefined;
+    if (!execution.providerSettled) {
+      this.#orphanedExecutions.add(execution);
+    }
+
+    if (execution.logicalTermination === "cancelled") {
+      const cancelledResult = this.#ensureCancelledResult(
+        execution.taskId,
+        execution.agentId,
+        execution.startedAt,
+      );
+      this.#resolveLogicalOnce(execution, cancelledResult);
+    } else if (execution.logicalResult !== undefined) {
+      this.#resolveLogicalOnce(execution, execution.logicalResult);
+    }
+
+    return Object.freeze({
+      recovered: true,
+      previousPhase: "draining",
+      abandonedTaskId: execution.taskId,
+      ...(execution.logicalTermination !== undefined
+        ? { logicalTermination: execution.logicalTermination }
+        : {}),
+      orphanedExecutions: this.#orphanedExecutions.size,
+    });
   }
 
   /** Devuelve la tarea o `undefined` si no existe, tras comprobar `task.read`. */
@@ -507,12 +811,209 @@ export class TaskEngine {
     return decision.allowed;
   }
 
+  #handleExecutionTimeout(execution: ActiveExecution, timeoutMs: number): void {
+    this.#clearTimeoutTimer(execution);
+    if (execution.logicallyFinished || execution.providerSettled) {
+      return;
+    }
+
+    execution.logicallyFinished = true;
+    execution.logicalTermination = "timeout";
+
+    this.#abortSafely(execution.abortController);
+
+    const timeoutResult = this.#createFailureResultSafe(
+      execution.taskId,
+      execution.agentId,
+      execution.startedAt,
+      "execution_timeout",
+      `Task execution timed out after ${timeoutMs}ms.`,
+      true,
+    );
+
+    const finalized = this.#finalizeResultSafe(
+      execution.taskId,
+      timeoutResult,
+      "timeout",
+    );
+    execution.logicalResult = finalized;
+
+    // Permite que un proveedor cooperativo que responde en el mismo turno
+    // libere el slot antes de resolver `startTask`, sin bloquear si ignora abort.
+    if (execution.providerSettled) {
+      this.#resolveLogicalOnce(execution, finalized);
+      return;
+    }
+
+    execution.settleDelayTimer = setTimeout(() => {
+      execution.settleDelayTimer = undefined;
+      this.#resolveLogicalOnce(execution, finalized);
+    }, 0);
+  }
+
+  #handleProviderSettled(
+    execution: ActiveExecution,
+    outcome: ProviderOutcome,
+  ): void {
+    this.#clearExecutionTimers(execution);
+    execution.providerSettled = true;
+    this.#orphanedExecutions.delete(execution);
+    this.#releaseSlotIfActive(execution);
+
+    if (execution.logicallyFinished) {
+      if (execution.logicalTermination === "cancelled") {
+        const cancelledResult = this.#ensureCancelledResult(
+          execution.taskId,
+          execution.agentId,
+          execution.startedAt,
+        );
+        this.#resolveLogicalOnce(execution, cancelledResult);
+      } else if (execution.logicalResult !== undefined) {
+        this.#resolveLogicalOnce(execution, execution.logicalResult);
+      }
+      return;
+    }
+
+    execution.logicallyFinished = true;
+    try {
+      const current = this.#tasks.get(execution.taskId);
+      if (current === undefined || current.status !== "running") {
+        const existing = this.#results.get(execution.taskId);
+        if (existing !== undefined) {
+          this.#resolveLogicalOnce(execution, existing);
+          return;
+        }
+        const fallback = this.#finalizeInternalError(
+          execution.taskId,
+          execution.agentId,
+          execution.startedAt,
+        );
+        this.#resolveLogicalOnce(execution, fallback);
+        return;
+      }
+
+      const normalized: NormalizedProviderOutcome = outcome.thrown
+        ? {
+            result: this.#createFailureResultSafe(
+              execution.taskId,
+              execution.agentId,
+              execution.startedAt,
+              "provider_error",
+              "Provider execution failed.",
+              false,
+            ),
+            reason: "provider_error",
+          }
+        : this.#normalizeProviderResult(
+            outcome.value,
+            execution.taskId,
+            execution.agentId,
+            execution.startedAt,
+          );
+
+      const finalized = this.#finalizeResultSafe(
+        execution.taskId,
+        normalized.result,
+        normalized.reason,
+      );
+      execution.logicalResult = finalized;
+      this.#resolveLogicalOnce(execution, finalized);
+    } catch {
+      const fallback = this.#finalizeInternalError(
+        execution.taskId,
+        execution.agentId,
+        execution.startedAt,
+      );
+      execution.logicalResult = fallback;
+      this.#resolveLogicalOnce(execution, fallback);
+    }
+  }
+
+  #resolveLogicalOnce(execution: ActiveExecution, result: TaskResult): void {
+    const resolve = execution.resolveLogical;
+    if (resolve === undefined) {
+      return;
+    }
+    execution.resolveLogical = undefined;
+    resolve(result);
+  }
+
+  #releaseSlotIfActive(execution: ActiveExecution): void {
+    if (this.#activeExecution === execution) {
+      this.#activeExecution = undefined;
+    }
+  }
+
+  #clearTimeoutTimer(execution: ActiveExecution): void {
+    if (execution.timeoutTimer !== undefined) {
+      clearTimeout(execution.timeoutTimer);
+      execution.timeoutTimer = undefined;
+    }
+  }
+
+  #clearExecutionTimers(execution: ActiveExecution): void {
+    this.#clearTimeoutTimer(execution);
+    if (execution.settleDelayTimer !== undefined) {
+      clearTimeout(execution.settleDelayTimer);
+      execution.settleDelayTimer = undefined;
+    }
+  }
+
+  #abortSafely(abortController: AbortController): void {
+    if (abortController.signal.aborted) {
+      return;
+    }
+    try {
+      abortController.abort();
+    } catch {
+      // Un oyente de abort defectuoso no debe romper la cancelación ni el timeout.
+    }
+  }
+
+  #safeReadClock(minTimestamp: IsoTimestamp): IsoTimestamp {
+    try {
+      return readClock(this.#clock, "TaskEngine clock", minTimestamp);
+    } catch {
+      return minTimestamp;
+    }
+  }
+
+  #safeGenerateEventId(): string {
+    try {
+      return generateIdentifier(this.#idGenerator, "Event id");
+    } catch {
+      this.#fallbackEventSequence += 1;
+      return `evt-fallback-${this.#fallbackEventSequence}`;
+    }
+  }
+
+  #minTaskTimestamp(taskId: TaskId, floor?: IsoTimestamp): IsoTimestamp {
+    const task = this.#tasks.get(taskId);
+    return maxTimestamp(
+      task?.createdAt,
+      this.#tasks.getLastTimestamp(taskId),
+      this.#lastEventTimestamps.get(taskId),
+      floor,
+    );
+  }
+
   #applyTransition(
     taskId: TaskId,
     toStatus: TaskStatus,
     update?: TaskTransitionUpdate,
   ): Task {
     return this.#tasks.transition(taskId, toStatus, update);
+  }
+
+  #applyTransitionSafe(
+    taskId: TaskId,
+    toStatus: TaskStatus,
+    update?: TaskTransitionUpdate,
+    floor?: IsoTimestamp,
+  ): Task {
+    const minTimestamp = this.#minTaskTimestamp(taskId, floor);
+    const timestamp = this.#safeReadClock(minTimestamp);
+    return this.#tasks.transition(taskId, toStatus, update, timestamp);
   }
 
   #requireTask(taskId: TaskId): Task {
@@ -537,17 +1038,38 @@ export class TaskEngine {
     }
   }
 
-  #finalizeResult(taskId: TaskId, result: TaskResult): TaskResult {
-    const updated = this.#applyTransition(taskId, result.status);
+  #finalizeResultSafe(
+    taskId: TaskId,
+    result: TaskResult,
+    reason: TaskTerminationReason,
+  ): TaskResult {
+    const existing = this.#results.get(taskId);
+    const current = this.#tasks.get(taskId);
+    if (existing !== undefined || current === undefined || current.status !== "running") {
+      return existing ?? result;
+    }
+
+    const updated = this.#applyTransitionSafe(
+      taskId,
+      result.status,
+      undefined,
+      result.startedAt,
+    );
     this.#results.set(taskId, result);
-    this.#emitTaskEvent(terminalEventType(result.status), updated, {
+
+    const payload: TaskLifecycleEventPayload = {
       status: result.status,
       previousStatus: "running",
-    });
+      reason,
+      ...(result.status === "failed" && result.error !== null
+        ? { errorCode: result.error.code }
+        : {}),
+    };
+    this.#emitTaskEventSafe(terminalEventType(result.status), updated, payload);
     return result;
   }
 
-  #completeCancelledExecution(
+  #finalizeInternalError(
     taskId: TaskId,
     agentId: AgentId,
     startedAt: IsoTimestamp,
@@ -556,7 +1078,29 @@ export class TaskEngine {
     if (existing !== undefined) {
       return existing;
     }
-    const finishedAt = readClock(this.#clock, "TaskEngine clock", startedAt);
+    const failure = this.#createFailureResultSafe(
+      taskId,
+      agentId,
+      startedAt,
+      "internal_error",
+      "Internal runtime error during task execution.",
+      false,
+    );
+    return this.#finalizeResultSafe(taskId, failure, "internal_error");
+  }
+
+  #ensureCancelledResult(
+    taskId: TaskId,
+    agentId: AgentId,
+    startedAt: IsoTimestamp,
+  ): TaskResult {
+    const existing = this.#results.get(taskId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const finishedAt = this.#safeReadClock(
+      this.#minTaskTimestamp(taskId, startedAt),
+    );
     const result: TaskResult = Object.freeze({
       taskId,
       agentId,
@@ -570,19 +1114,23 @@ export class TaskEngine {
     return result;
   }
 
-  #createFailureResult(
+  #createFailureResultSafe(
     taskId: TaskId,
     agentId: AgentId,
     startedAt: IsoTimestamp,
     code: string,
     message: string,
+    retryable: boolean,
   ): TaskResult {
-    const finishedAt = readClock(this.#clock, "TaskEngine clock", startedAt);
-    const error: TaskError = Object.freeze({
+    const finishedAt = this.#safeReadClock(
+      this.#minTaskTimestamp(taskId, startedAt),
+    );
+    const error = createSanitizedTaskError(
       code,
       message,
-      retryable: false,
-    });
+      retryable,
+      this.#maxErrorMessageLength,
+    );
     return Object.freeze({
       taskId,
       agentId,
@@ -599,15 +1147,18 @@ export class TaskEngine {
     taskId: TaskId,
     agentId: AgentId,
     startedAt: IsoTimestamp,
-  ): TaskResult {
-    const invalid = (): TaskResult =>
-      this.#createFailureResult(
+  ): NormalizedProviderOutcome {
+    const invalid = (): NormalizedProviderOutcome => ({
+      result: this.#createFailureResultSafe(
         taskId,
         agentId,
         startedAt,
         "invalid_result",
         "Provider returned an invalid TaskResult.",
-      );
+        false,
+      ),
+      reason: "invalid_result",
+    });
 
     try {
       assertSafePlainObject(raw, "Provider result");
@@ -696,12 +1247,15 @@ export class TaskEngine {
         if (typeof output !== "string" || rawError !== null) {
           return invalid();
         }
-        return Object.freeze({
-          ...common,
-          status,
-          output,
-          error: null,
-        });
+        return {
+          result: Object.freeze({
+            ...common,
+            status,
+            output: sanitizeOutput(output, this.#maxOutputLength),
+            error: null,
+          }),
+          reason: "completed",
+        };
       }
 
       if (status === "failed") {
@@ -733,24 +1287,35 @@ export class TaskEngine {
         ) {
           return invalid();
         }
-        const error: TaskError = Object.freeze({ code, message, retryable });
-        return Object.freeze({
-          ...common,
-          status,
-          output: null,
-          error,
-        });
+        const error = createSanitizedTaskError(
+          code,
+          message,
+          retryable,
+          this.#maxErrorMessageLength,
+        );
+        return {
+          result: Object.freeze({
+            ...common,
+            status,
+            output: null,
+            error,
+          }),
+          reason: "provider_failure",
+        };
       }
 
       if (output !== null || rawError !== null) {
         return invalid();
       }
-      return Object.freeze({
-        ...common,
-        status,
-        output: null,
-        error: null,
-      });
+      return {
+        result: Object.freeze({
+          ...common,
+          status,
+          output: null,
+          error: null,
+        }),
+        reason: "cancelled",
+      };
     } catch {
       return invalid();
     }
@@ -765,6 +1330,27 @@ export class TaskEngine {
       this.#lastEventTimestamps.get(task.id) ?? task.createdAt;
     const timestamp = readClock(this.#clock, "TaskEngine clock", minTimestamp);
     const id = generateIdentifier(this.#idGenerator, "Event id");
+    this.#enqueueTaskEvent(type, task, payload, id, timestamp);
+  }
+
+  #emitTaskEventSafe(
+    type: TaskLifecycleEventType,
+    task: Task,
+    payload: TaskLifecycleEventPayload,
+  ): void {
+    const minTimestamp = this.#minTaskTimestamp(task.id);
+    const timestamp = this.#safeReadClock(minTimestamp);
+    const id = this.#safeGenerateEventId();
+    this.#enqueueTaskEvent(type, task, payload, id, timestamp);
+  }
+
+  #enqueueTaskEvent(
+    type: TaskLifecycleEventType,
+    task: Task,
+    payload: TaskLifecycleEventPayload,
+    id: string,
+    timestamp: IsoTimestamp,
+  ): void {
     this.#lastEventTimestamps.set(task.id, timestamp);
 
     const event: TaskLifecycleEvent = Object.freeze({

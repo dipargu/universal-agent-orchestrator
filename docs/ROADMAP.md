@@ -51,7 +51,7 @@ Publicar un **MVP funcional, de código abierto y con demo web pública antes de
 
 ## Imprescindible para el MVP (objetivo: antes del 31 de diciembre de 2026)
 
-### Fase 0.4-B — Correcciones de seguridad pendientes *(en curso: 0.4-B1 y 0.4-B2 completadas)*
+### Fase 0.4-B — Correcciones de seguridad pendientes *(completada: 0.4-B1, 0.4-B2 y 0.4-B3)*
 
 **Objetivo:** cerrar las brechas de seguridad conocidas antes de conectar adaptadores reales o exponer una interfaz web.
 
@@ -70,12 +70,14 @@ Completado en **Fase 0.4-B2 — Autorización de lecturas y auditoría de permis
 - Endurecimiento de la frontera de confianza de `Subject` (propiedades permitidas, coherencia `kind`/`id`/`agentId` e inmutabilidad en suscripciones).
 - Registro de auditoría en memoria (`TaskEngine.auditLog`), acotado (FIFO configurable), de solo lectura y protegido por `audit.read`, registrando decisiones `allow`/`deny` sin secretos ni contenido sensible.
 
-Pendiente para el resto de 0.4-B:
+Completado en **Fase 0.4-B3 — Timeouts y estabilidad del núcleo** (ADR-023):
 
-- Timeout configurable en `TaskEngine` para evitar que un proveedor que ignore `AbortSignal` bloquee el turno indefinidamente.
-- Controles de higiene de secretos y validación de fronteras para futuras invocaciones de CLIs locales.
+- Timeout configurable y validado en `TaskEngine` (`executionTimeoutMs` y `StartTaskOptions.timeoutMs`), con limpieza determinista de temporizadores y diferenciación explícita entre timeout (`execution_timeout`), cancelación y fallos del proveedor.
+- Separación entre finalización lógica y detención efectiva (`phase: "idle" | "running" | "draining"` vía `getExecutionState`), retención segura de capacidad si el proveedor ignora `AbortSignal`, descarte de resultados tardíos y recuperación explícita autorizada (`recoverExecutionSlot` con seguimiento de ejecuciones huérfanas).
+- Respaldo monotónico de `clock` y de identificadores de eventos durante ejecuciones activas para evitar tareas atascadas en `running`.
+- Módulo centralizado de redacción de secretos conocidos y límites de tamaño para salidas y mensajes de error (`src/core/sanitization.ts`).
 
-**Criterio de salida:** `build`, `typecheck` y `test` en verde; lecturas protegidas, auditoría verificada y timeout probado con proveedor bloqueado.
+**Criterio de salida:** cumplido (`build`, `typecheck` y 118 pruebas en verde). Siguiente fase planificada (requiere autorización explícita): **Fase 0.5**.
 
 ### Fase 0.5 — Contexto compartido y detección de trabajo redundante
 

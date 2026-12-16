@@ -22,9 +22,9 @@ Objetivos de diseño:
 5. **Seguridad explícita.** Permisos, secretos y acciones externas se autorizan de forma deliberada.
 6. **Portabilidad.** Node.js y npm, sin scripts dependientes de shell.
 
-## 3. Estado actual (Fase 0.4-B2 — lecturas protegidas y auditoría en memoria)
+## 3. Estado actual (Fase 0.4-B completada — seguridad, lecturas, auditoría y timeouts)
 
-La fundación de contratos, el núcleo en memoria, el `MockProvider`, el motor determinista de permisos, el endurecimiento de fronteras (Fase 0.4-B1) y la autorización de lecturas con auditoría acotada en memoria (Fase 0.4-B2) están implementados y probados. No hay persistencia, timeouts automáticos, proveedores reales ni dependencias nuevas:
+La fundación de contratos, el núcleo en memoria, el `MockProvider`, el motor determinista de permisos, el endurecimiento de fronteras (0.4-B1), la autorización de lecturas con auditoría acotada (0.4-B2) y los timeouts con recuperación segura y redacción centralizada (0.4-B3) están implementados y probados. No hay persistencia, proveedores reales ni dependencias nuevas:
 
 ```text
 src/
@@ -38,18 +38,19 @@ src/
 │   ├── permission.ts      Subject, Action, Resource, Policy, PermissionDecision y auditoría
 │   └── index.ts           Re-exportación type-only
 ├── core/
-│   ├── task-registry.ts       Registro interno de tareas (no exportado públicamente)
-│   ├── task-state-machine.ts  Transiciones validadas
-│   ├── agent-registry.ts      Registro interno de agentes (no exportado públicamente)
-│   ├── provider-registry.ts   Registro interno de proveedores (no exportado públicamente)
+│   ├── task-registry.ts        Registro interno de tareas (no exportado públicamente)
+│   ├── task-state-machine.ts   Transiciones validadas
+│   ├── agent-registry.ts       Registro interno de agentes (no exportado públicamente)
+│   ├── provider-registry.ts    Registro interno de proveedores (no exportado públicamente)
 │   ├── permission-audit-log.ts Registro acotado interno de auditoría (no exportado públicamente)
-│   ├── registry-views.ts      Vistas de solo lectura autorizadas (incluye ProviderSummary y auditLog)
-│   ├── permission-engine.ts   Motor determinista de permisos
-│   ├── task-engine.ts         Ejecución, cancelación, autorización, auditoría y eventos filtrados
-│   ├── errors.ts              Errores de dominio del núcleo
-│   ├── immutable.ts           Clonado/congelado endurecido de datos planos
-│   ├── runtime.ts             Reloj, IDs y validaciones de frontera en runtime
-│   └── index.ts               Exportación pública del núcleo
+│   ├── registry-views.ts       Vistas de solo lectura autorizadas (incluye ProviderSummary y auditLog)
+│   ├── permission-engine.ts    Motor determinista de permisos
+│   ├── sanitization.ts         Redacción centralizada de secretos y límites de tamaño
+│   ├── task-engine.ts          Ejecución, timeouts, cancelación, recuperación, autorización y eventos
+│   ├── errors.ts               Errores de dominio del núcleo
+│   ├── immutable.ts            Clonado/congelado endurecido de datos planos
+│   ├── runtime.ts              Reloj, IDs y validaciones de frontera en runtime
+│   └── index.ts                Exportación pública del núcleo
 ├── adapters/
 │   ├── mock-provider.ts   MockProvider offline y configurable
 │   └── index.ts           Exportación pública de adaptadores
@@ -80,8 +81,8 @@ Componentes previstos:
 
 | Componente | Responsabilidad | Alcance |
 |---|---|---|
-| Motor de tareas | Crear, asignar, ejecutar, cancelar y aplicar timeouts a tareas. | Implementado (timeout en 0.4-B) |
-| Permisos y auditoría | Autorizar mutaciones, lecturas y eventos; registrar decisiones en memoria acotada. | Implementado (0.4-A y 0.4-B2) |
+| Motor de tareas | Crear, asignar, ejecutar, cancelar, aplicar timeouts y recuperar turnos atascados. | Implementado (0.4-B3) |
+| Permisos y auditoría | Autorizar mutaciones, lecturas, eventos y recuperación; registrar decisiones en memoria acotada. | Implementado (0.4-A, 0.4-B2 y 0.4-B3) |
 | Contexto compartido | Compartir artefactos, resúmenes y caché de sesión entre tareas/agentes. | MVP (Fase 0.5) |
 | Detector de redundancia | Identificar lecturas o tareas equivalentes para reutilizar resultados y ahorrar tokens. | MVP (Fase 0.5) |
 | Métricas | Registrar duración, tokens reales reportados, aciertos de caché y trabajo evitado. | MVP (Fase 0.5) |
@@ -115,15 +116,15 @@ Convenciones:
 - Propiedades `readonly`: los contratos describen datos inmutables en tránsito.
 - Sin clases ni lógica en los contratos; la validación en runtime llegará con las fronteras de ejecución.
 
-## 6. Flujo actual (Fase 0.4-B2)
+## 6. Flujo actual (Fase 0.4-B completada)
 
 1. `registerProvider` y `registerAgent` autorizan `provider.register` y `agent.register` con un `Subject` explícito; solo después escriben en los registros internos.
 2. `TaskEngine.createTask(subject, request)` autoriza `task.create` sobre `task:<id>` (o el recurso virtual `task:new` si no se indica `id`), crea la tarea en `pending` y emite `task.created`.
 3. `queueTask(subject, taskId, agentId)` autoriza `task.queue` sobre `task:<id>`, valida que el agente exista, esté habilitado y que su proveedor exista; asigna el agente y pasa a `queued` con `task.queued`.
-4. `startTask(subject, taskId)` autoriza `task.start` sobre `task:<id>`, adquiere el turno síncronamente, pasa a `running`, emite `task.started` y llama a `Provider.execute(task, agent, { signal })`. En pruebas puede usarse `MockProvider`.
-5. El resultado se valida y normaliza con captura defensiva (P-04); el motor aplica la transición interna a `succeeded`, `failed` o `cancelled`, conserva el resultado y emite el evento terminal correspondiente.
-6. `cancelTask(subject, taskId)` autoriza `task.cancel` sobre `task:<id>` y aplica la cancelación lógica.
-7. `getTask(subject, taskId)`, `getResult(subject, taskId)`, las vistas de registros (`taskRegistry`, `agentRegistry`, `providerRegistry`), `subscribe(subject, listener)` y `auditLog` (`list`/`snapshot`) autorizan cada acceso con `PermissionEngine` antes de consultar o entregar datos.
+4. `startTask(subject, taskId, options?)` autoriza `task.start` sobre `task:<id>`, adquiere el turno síncronamente, pasa a `running`, emite `task.started`, arma el temporizador de timeout configurable y llama a `Provider.execute(task, agent, { signal })`. En pruebas puede usarse `MockProvider`.
+5. El resultado se valida, redacta contra secretos conocidos y acota en tamaño (`sanitization.ts`); el motor aplica una única transición terminal a `succeeded`, `failed` o `cancelled`, conserva el resultado y emite un único evento terminal con motivo verificable (`completed`, `cancelled`, `timeout`, `provider_failure`, `provider_error`, `invalid_result` o `internal_error`).
+6. `cancelTask(subject, taskId)` autoriza `task.cancel` sobre `task:<id>`, limpia el temporizador de timeout si estaba activo y aplica la cancelación lógica.
+7. `getTask(subject, taskId)`, `getResult(subject, taskId)`, las vistas de registros (`taskRegistry`, `agentRegistry`, `providerRegistry`), `subscribe(subject, listener)`, `getExecutionState(subject)`, `recoverExecutionSlot(subject)` y `auditLog` (`list`/`snapshot`) autorizan cada acceso con `PermissionEngine` antes de consultar o actuar.
 8. Toda decisión `allow`/`deny` de la frontera central se registra en el búfer acotado en memoria (`auditLog`) sin almacenar secretos ni payloads. Si la autorización deniega, se lanza `PermissionDeniedError` antes de mutar estado, consultar existencia o emitir eventos.
 
 Resolución de conflictos del motor de permisos:
@@ -145,8 +146,9 @@ Frontera de confianza y enforcement:
 
 Detalles de funcionamiento actual:
 
-- **Concurrencia:** máximo una ejecución activa por instancia de `TaskEngine`. Si se intenta iniciar otra tarea mientras hay una activa, se rechaza con `EngineBusyError` y la segunda permanece `queued`. No hay scheduler ni cola persistente.
-- **Cancelación:** `cancelTask` permite `pending/queued/running -> cancelled`. En ejecución aborta la señal cooperativa y marca la tarea como `cancelled` de inmediato, pero mantiene el turno ocupado hasta que la promesa del proveedor termina. Las respuestas tardías se ignoran. Si el proveedor ignora el `AbortSignal`, el turno sigue ocupado.
+- **Concurrencia, timeouts y drenaje:** máximo una ejecución activa por instancia de `TaskEngine`. `executionTimeoutMs` (por defecto 60s) y `StartTaskOptions.timeoutMs` limitan cada ejecución. Si el proveedor ignora `AbortSignal` tras un timeout o cancelación, la tarea finaliza lógicamente pero el turno permanece en fase `"draining"` (`busy: true`) hasta la detención efectiva o hasta que un sujeto autorizado con `system.recover` ejecute `recoverExecutionSlot`, rastreando las ejecuciones huérfanas y descartando resultados tardíos.
+- **Estabilidad ante fallos de reloj o IDs:** fuera de una ejecución activa, `clock` e `idGenerator` inválidos siguen lanzando `TypeError`; durante una ejecución ya en `running`, el motor aplica respaldos monotónicos e identificadores de eventos de respaldo para impedir tareas atascadas en `running`.
+- **Redacción y límites de tamaño:** `sanitization.ts` centraliza la redacción de secretos conocidos y limita `TaskResult.output` (por defecto 64 KiB) y `TaskError.message` (por defecto 1 KiB).
 - **Eventos:** suscripción autorizada mediante `TaskEngine.subscribe(subject, listener)` (`event.subscribe` sobre `event:task`); emisión síncrona ordenada con cola interna para preservar el orden por tarea ante reentrada y entrega filtrada por `task.read` usando una copia congelada del `Subject`. Los errores de observadores se aíslan. No es todavía un EventBus general. Una operación denegada no emite eventos.
 - **Lecturas y enumeraciones:** `getTask`, `getResult` y las vistas aplican deny-by-default antes de consultar existencia; `list`/`listByStatus` filtran elemento a elemento por `<tipo>.read` para evitar fugas de recursos restringidos.
 - **Auditoría en memoria:** `TaskEngine.auditLog` registra decisiones `allow`/`deny` en un búfer FIFO acotado (por defecto `1000` entradas, configurable vía `maxAuditEntries`), congelado, sin secretos ni payloads y accesible únicamente con `audit.read` sobre `audit:permissions`.
@@ -154,7 +156,7 @@ Detalles de funcionamiento actual:
 - **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
 - **Datos:** sin persistencia; resultados, tareas, auditoría e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-022).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-023).
 
 ## 7. Evolución
 
@@ -165,6 +167,6 @@ Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008
 - **Dashboard y demo:** consumidor de eventos y frontera controlada sobre el núcleo, nunca fuente de verdad; la demo pública funcionará a coste 0 € sin secretos en cliente.
 - **Post-MVP:** persistencia SQLite, servidor MCP, concurrencia avanzada y proveedores adicionales (OpenCode, FreeLLMAPI y otros) quedan para fases posteriores al 31 de diciembre de 2026.
 
-## 8. Fuera de alcance actual (estado tras Fase 0.4-B2)
+## 8. Fuera de alcance actual (estado tras Fase 0.4-B)
 
-A día de hoy siguen sin implementarse: timeout de ejecución, higiene de entradas para futuras CLIs locales, contexto compartido, detección de trabajo redundante, métricas agregadas, adaptadores reales (Codex CLI, Antigravity CLI u otros), dashboard, demo web, persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).
+A día de hoy siguen sin implementarse: contexto compartido, detección de trabajo redundante, métricas agregadas, adaptadores reales (Codex CLI, Antigravity CLI u otros), dashboard, demo web, persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).

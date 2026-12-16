@@ -3,6 +3,7 @@ export {
   AgentNotAssignedError,
   DuplicateEntityError,
   EngineBusyError,
+  InvalidExecutionRecoveryError,
   InvalidTaskTransitionError,
   PermissionDeniedError,
   TaskNotFoundError,
@@ -22,14 +23,38 @@ export {
   type Clock,
   type IdGenerator,
 } from "./runtime.js";
-export { TaskEngine } from "./task-engine.js";
+export {
+  DEFAULT_MAX_ERROR_MESSAGE_LENGTH,
+  DEFAULT_MAX_OUTPUT_LENGTH,
+  MAX_ERROR_MESSAGE_LENGTH_LIMIT,
+  MAX_OUTPUT_LENGTH_LIMIT,
+  REDACTED_PLACEHOLDER,
+  TRUNCATED_SUFFIX,
+  createSanitizedTaskError,
+  limitTextLength,
+  redactSecrets,
+  sanitizeErrorCode,
+  sanitizeErrorMessage,
+  sanitizeOutput,
+} from "./sanitization.js";
+export {
+  DEFAULT_EXECUTION_TIMEOUT_MS,
+  MAX_EXECUTION_TIMEOUT_MS,
+  TaskEngine,
+} from "./task-engine.js";
 export type {
   CreateTaskRequest,
+  EngineExecutionPhase,
+  EngineExecutionState,
+  ExecutionRecoveryResult,
+  LogicalTerminationReason,
+  StartTaskOptions,
   TaskEngineOptions,
   TaskEventListener,
   TaskLifecycleEvent,
   TaskLifecycleEventPayload,
   TaskLifecycleEventType,
+  TaskTerminationReason,
 } from "./task-engine.js";
 export type {
   ProviderSummary,

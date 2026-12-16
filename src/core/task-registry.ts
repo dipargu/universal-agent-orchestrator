@@ -16,6 +16,7 @@ import {
   assertValidIdentifier,
   defaultIdGenerator,
   generateIdentifier,
+  isIsoUtcTimestamp,
   readClock,
   systemClock,
   type Clock,
@@ -162,11 +163,18 @@ export class TaskRegistry {
     );
   }
 
+  /** Devuelve la última marca temporal registrada para una tarea, si existe. */
+  getLastTimestamp(id: TaskId): IsoTimestamp | undefined {
+    assertValidIdentifier(id, "Task id");
+    return this.lastTimestamps.get(id) ?? this.tasks.get(id)?.createdAt;
+  }
+
   /** Aplica una transición validada a una tarea existente. */
   transition(
     id: TaskId,
     toStatus: TaskStatus,
     update?: TaskTransitionUpdate,
+    explicitTimestamp?: IsoTimestamp,
   ): Task {
     assertValidIdentifier(id, "Task id");
     const current = this.tasks.get(id);
@@ -184,11 +192,26 @@ export class TaskRegistry {
     }
 
     const lastTimestamp = this.lastTimestamps.get(id) ?? current.createdAt;
-    const timestamp = readClock(
-      this.clock,
-      "TaskRegistry clock",
-      lastTimestamp,
-    );
+    let timestamp: IsoTimestamp;
+    if (explicitTimestamp !== undefined) {
+      if (!isIsoUtcTimestamp(explicitTimestamp)) {
+        throw new TypeError(
+          "TaskRegistry transition timestamp must be a valid ISO UTC timestamp.",
+        );
+      }
+      if (Date.parse(explicitTimestamp) < Date.parse(lastTimestamp)) {
+        throw new TypeError(
+          "TaskRegistry transition timestamp cannot precede the previous reference.",
+        );
+      }
+      timestamp = explicitTimestamp;
+    } else {
+      timestamp = readClock(
+        this.clock,
+        "TaskRegistry clock",
+        lastTimestamp,
+      );
+    }
 
     const transition = transitionTask(current, toStatus, timestamp, update);
     this.tasks.set(id, transition.task);

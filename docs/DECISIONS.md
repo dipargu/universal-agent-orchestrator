@@ -398,3 +398,35 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - Un perfil de solo lectura (por ejemplo `operator:demo-viewer` en la futura demo web pública sin claves API ni instalación) puede inspeccionar tareas, resultados, agentes, resúmenes de proveedores, eventos y auditoría sin capacidad de mutar el estado ni ejecutar proveedores.
 - La auditoría sigue viviendo exclusivamente en memoria y el tamaño máximo descartará las entradas más antiguas si se excede; la persistencia duradera queda fuera de alcance hasta Post-MVP.
 - Siguen pendientes para cerrar la Fase 0.4-B el timeout configurable de ejecución y la higiene de entradas para futuras CLIs locales.
+
+## ADR-023 — Timeouts configurables, drenaje/recuperación segura, estabilidad ante fallos de reloj/IDs y redacción centralizada (Fase 0.4-B3)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** tras completar las Fases 0.4-B1 y 0.4-B2 quedaban tres riesgos críticos antes de avanzar al contexto compartido y a los adaptadores CLI: (1) un proveedor que tardara indefinidamente o ignorara `AbortSignal` podía bloquear el turno sin límite ni recuperación segura; (2) un fallo de `clock` o `idGenerator` una vez que la tarea había entrado en `running` podía interrumpir la finalización y dejar la tarea bloqueada en `running`; y (3) las salidas y mensajes de error devueltos por proveedores carecían de redacción centralizada de secretos y de límites de tamaño.
+
+**Decisión:**
+
+- **Timeout configurable y validado:** añadir `executionTimeoutMs` a `TaskEngineOptions` (por defecto `DEFAULT_EXECUTION_TIMEOUT_MS = 60_000`, máximo `MAX_EXECUTION_TIMEOUT_MS = 86_400_000`) y `StartTaskOptions.timeoutMs` en `startTask`, validados como enteros seguros positivos. Todos los temporizadores (`timeoutTimer` y `settleDelayTimer`) se limpian de forma determinista al finalizar, cancelar, expirar o recuperar.
+- **Diferenciación explícita de timeout, cancelación y fallo:**
+  - Timeout → `status: "failed"`, `TaskError` con `code: "execution_timeout"` y `retryable: true`, y evento único `task.failed` con `payload.reason: "timeout"` y `payload.errorCode: "execution_timeout"`.
+  - Cancelación → `status: "cancelled"`, `error: null`, evento único `task.cancelled` con `payload.reason: "cancelled"`.
+  - Fallos del proveedor → `status: "failed"` con `payload.reason` diferenciado (`"provider_failure"`, `"provider_error"`, `"invalid_result"` o `"internal_error"`).
+  - Se garantiza como máximo una transición terminal y un evento terminal por tarea; cualquier respuesta o rechazo tardío del proveedor se ignora.
+- **Separación entre finalización lógica y detención efectiva + recuperación segura:**
+  - Si un proveedor ignora `AbortSignal` tras un timeout o cancelación, la tarea finaliza lógicamente de inmediato pero el turno **no se libera prematuramente**: pasa a fase `"draining"` (`busy: true`, `logicallyFinished: true`, `providerSettled: false`) y bloquea nuevas ejecuciones con `EngineBusyError` hasta que el proveedor se detenga efectivamente.
+  - Exponer `getExecutionState(subject)` (protegido por `system.read` sobre `system:execution`) para inspeccionar `phase` (`"idle" | "running" | "draining"`), `busy`, `logicallyFinished`, `logicalTermination`, `providerSettled` y `orphanedExecutions`.
+  - Exponer `recoverExecutionSlot(subject)` (protegido por `system.recover` sobre `system:execution`) para liberar explícitamente un turno atascado en `"draining"`, moviendo la ejecución no detenida al conjunto `#orphanedExecutions` (que sigue ignorando resultados tardíos y se limpia automáticamente si la promesa llega a resolverse). Si la tarea sigue activamente en `"running"`, la recuperación se rechaza con `InvalidExecutionRecoveryError`.
+- **Estabilidad ante fallos de `clock` o `idGenerator` durante la ejecución:**
+  - Mantener la validación estricta de `clock` e `idGenerator` fuera de la ejecución activa (`createTask`, `queueTask` y arranque previo a `running`, preservando ADR-021).
+  - Una vez que la tarea entra en `running` (y al cancelar una tarea en `running`), usar `#safeReadClock` (respaldo monotónico con la última marca temporal válida de la tarea), `#safeGenerateEventId` (respaldo determinista `evt-fallback-<n>`) y una red de seguridad en finalización para impedir que un fallo de `clock` o `idGenerator` deje la tarea atascada en `running` o filtre excepciones internas.
+- **Redacción centralizada y límites de tamaño (`src/core/sanitization.ts`):**
+  - Centralizar la redacción lineal (sin cuantificadores anidados) de secretos conocidos (claves `sk-...`, `AIza...`, tokens GitHub `ghp_`/`github_pat_`, AWS `AKIA`/`ASIA`, cabeceras `Bearer`/`Basic`, JWT, credenciales en URLs, bloques PEM de claves privadas y asignaciones `api_key`/`token`/`secret`/`password`).
+  - Limitar `TaskResult.output` (`DEFAULT_MAX_OUTPUT_LENGTH = 65_536`, configurable vía `maxOutputLength`) y `TaskError.message` (`DEFAULT_MAX_ERROR_MESSAGE_LENGTH = 1_024`, configurable vía `maxErrorMessageLength`), aplicando redacción antes del truncado determinista (`...[truncated]`) y normalizando `TaskError.code` si contiene secretos.
+
+**Consecuencias:**
+
+- La Fase 0.4-B queda completada en sus tres subfases (0.4-B1, 0.4-B2 y 0.4-B3) sin añadir dependencias de runtime ni romper la compatibilidad con una futura demo web pública offline (`setTimeout`/`clearTimeout` estándar y módulos puros).
+- En JavaScript en memoria no es posible matar a la fuerza una promesa huérfana que ignore `AbortSignal`; la recuperación segura desbloquea explícitamente el turno de capacidad mientras rastrea el número de ejecuciones huérfanas y descarta sus resultados tardíos. La terminación a nivel de proceso corresponderá a los adaptadores CLI en la Fase 0.6.
+- La redacción centralizada cubre patrones de secretos conocidos y habituales, pero no sustituye a una gestión adecuada de secretos ni impide que un dato arbitrario sin formato reconocible pase como salida normal.
