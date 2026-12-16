@@ -24,7 +24,11 @@
     "dev": "tsc -p tsconfig.json --watch --preserveWatchOutput",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test \"dist-test/tests/*.test.js\""
+    "test": "tsc -p tsconfig.test.json && node --test \"dist-test/tests/*.test.js\"",
+    "dev-runner:build": "tsc -p tools/dev-runner/tsconfig.json",
+    "dev-runner:typecheck": "tsc -p tools/dev-runner/tsconfig.json --noEmit",
+    "dev-runner:test": "tsc -p tools/dev-runner/tsconfig.json && node --test \"dist-dev-runner/tests/*.test.js\"",
+    "dev-runner": "node dist-dev-runner/src/cli.js"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

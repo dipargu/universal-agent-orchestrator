@@ -1,6 +1,5 @@
 import type { PermissionDecision, TaskStatus } from "../contracts/index.js";
 
-/** Error de identificador duplicado en un registro en memoria. */
 export class DuplicateEntityError extends Error {
   readonly entity: "task" | "agent" | "provider";
   readonly entityId: string;
@@ -13,7 +12,6 @@ export class DuplicateEntityError extends Error {
   }
 }
 
-/** La tarea solicitada no existe en el registro. */
 export class TaskNotFoundError extends Error {
   readonly taskId: string;
 
@@ -24,7 +22,6 @@ export class TaskNotFoundError extends Error {
   }
 }
 
-/** El agente referenciado no está registrado. */
 export class UnknownAgentError extends Error {
   readonly agentId: string | undefined;
 
@@ -37,7 +34,6 @@ export class UnknownAgentError extends Error {
   }
 }
 
-/** El agente está deshabilitado y no puede recibir tareas. */
 export class AgentDisabledError extends Error {
   readonly agentId: string | undefined;
 
@@ -52,7 +48,6 @@ export class AgentDisabledError extends Error {
   }
 }
 
-/** El proveedor referenciado no está registrado. */
 export class UnknownProviderError extends Error {
   readonly providerId: string | undefined;
 
@@ -67,7 +62,6 @@ export class UnknownProviderError extends Error {
   }
 }
 
-/** La tarea no tiene agente asignado. */
 export class AgentNotAssignedError extends Error {
   readonly taskId: string;
 
@@ -78,7 +72,6 @@ export class AgentNotAssignedError extends Error {
   }
 }
 
-/** Transición de estado no permitida por la máquina de estados. */
 export class InvalidTaskTransitionError extends Error {
   readonly from: TaskStatus | undefined;
   readonly to: TaskStatus;
@@ -95,7 +88,6 @@ export class InvalidTaskTransitionError extends Error {
   }
 }
 
-/** Ya hay una tarea ejecutándose en la instancia del motor. */
 export class EngineBusyError extends Error {
   readonly activeTaskId: string | undefined;
 
@@ -110,7 +102,7 @@ export class EngineBusyError extends Error {
   }
 }
 
-/** No es seguro liberar el turno mientras una tarea sigue ejecutándose activamente. */
+/** Thrown when trying to recover a slot while a task is still actively running. */
 export class InvalidExecutionRecoveryError extends Error {
   readonly activeTaskId: string | undefined;
 
@@ -125,7 +117,6 @@ export class InvalidExecutionRecoveryError extends Error {
   }
 }
 
-/** La frontera de autorización denegó una operación protegida. */
 export class PermissionDeniedError extends Error {
   readonly decision: PermissionDecision;
 

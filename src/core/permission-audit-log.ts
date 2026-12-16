@@ -19,13 +19,11 @@ import {
   readOwnDataProperty,
 } from "./runtime.js";
 
-/** Capacidad por defecto del registro de auditoría en memoria. */
 export const DEFAULT_MAX_AUDIT_ENTRIES = 1_000;
 
-/** Límite superior configurable para evitar reservas desproporcionadas en memoria. */
+/** Upper bound to prevent excessive in-memory buffer allocation. */
 export const MAX_AUDIT_ENTRIES_LIMIT = 100_000;
 
-/** Opciones internas del registro acotado de auditoría de permisos. */
 export interface PermissionAuditLogOptions {
   readonly maxEntries?: number;
 }
@@ -182,7 +180,6 @@ const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
   ],
 ]);
 
-/** Mapa predefinido de acciones permitidas en auditoría a sus categorías seguras. */
 export const AUDIT_ACTION_CATEGORIES: ReadonlyMap<Action, AuditActionCategory> =
   new Map<Action, AuditActionCategory>(
     Array.from(AUDIT_ACTION_SPECS.entries(), ([action, spec]) => [
@@ -191,7 +188,6 @@ export const AUDIT_ACTION_CATEGORIES: ReadonlyMap<Action, AuditActionCategory> =
     ]),
   );
 
-/** Valida el límite de entradas configurado para auditoría en memoria. */
 export function assertValidMaxAuditEntries(
   value: unknown,
   label = "maxAuditEntries",
@@ -299,17 +295,9 @@ function requireOwnField(
 }
 
 /**
- * Registro acotado en memoria de decisiones de autorización (`allow`/`deny`).
- *
- * Es interno del núcleo y no se exporta públicamente de forma mutable; los
- * consumidores autorizados acceden únicamente a través de una vista congelada
- * de solo lectura protegida por `PermissionEngine`.
- *
- * Minimiza los datos almacenados mediante una lista estricta de campos y
- * categorías seguras predefinidas, sustituyendo todos los identificadores
- * potencialmente sensibles (`subjectId`, `resource.id` de entidad y `policyId`)
- * por referencias opacas internas generadas con una clave efímera por instancia,
- * sin conservar los valores originales ni depender de patrones de secretos.
+ * Bounded in-memory permission audit log (internal to the core).
+ * Replaces sensitive IDs (`subjectId`, entity `resource.id`, `policyId`) with
+ * per-instance opaque HMAC refs and never stores payloads, free text, or raw IDs.
  */
 export class PermissionAuditLog {
   #entries: PermissionAuditEntry[] = [];
@@ -335,11 +323,7 @@ export class PermissionAuditLog {
     }
   }
 
-  /**
-   * Registra una decisión validada minimizando sus campos a categorías seguras
-   * predefinidas y sin almacenar payloads, descripciones, texto libre de
-   * motivos ni secretos. Si el búfer está lleno, descarta la entrada más antigua.
-   */
+  /** Records a minimized decision, dropping the oldest entry when full. */
   record(
     decision: PermissionDecision,
     subjectKind: SubjectKind,
@@ -503,10 +487,7 @@ export class PermissionAuditLog {
     return entry;
   }
 
-  /**
-   * Genera una referencia opaca estable dentro de esta instancia de auditoría
-   * sin conservar el identificador original en memoria.
-   */
+  // Derive a stable per-instance opaque ref without keeping the raw identifier.
   #toOpaqueRef(namespace: OpaqueRefNamespace, value: string): string {
     const digest = createHmac("sha256", this.#opaqueKey)
       .update(`${namespace}\0${value}`)
@@ -515,12 +496,10 @@ export class PermissionAuditLog {
     return `opaque:${namespace}:${digest}`;
   }
 
-  /** Devuelve una instantánea congelada de las entradas retenidas. */
   list(): readonly PermissionAuditEntry[] {
     return Object.freeze([...this.#entries]);
   }
 
-  /** Devuelve las entradas retenidas junto con los contadores del búfer acotado. */
   snapshot(): PermissionAuditSnapshot {
     return Object.freeze({
       entries: Object.freeze([...this.#entries]),

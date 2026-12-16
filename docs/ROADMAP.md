@@ -86,6 +86,8 @@ Completado en **Fases 0.4-B4 a 0.4-B6 — Remediación de seguridad tras revisi�
 
 **Criterio de salida:** cumplido (`build`, `typecheck` y 129 pruebas en verde). Siguiente fase planificada (requiere autorización explícita): **Fase 0.5**.
 
+> `tools/dev-runner/` sigue siendo una herramienta interna separada del producto, sin dependencias de runtime. ADR-026 recoge B01–B09 y H01–H09. Hay 58 pruebas locales del runner y 129 del núcleo. El piloto supervisado sigue pendiente de revisión independiente, autorización y evidencia de cuota y gasto. El cambio automático de proveedor permanece deshabilitado. Las fases 0.5 y 0.6 siguen sin iniciar.
+
 ### Fase 0.5 — Contexto compartido y detección de trabajo redundante
 
 **Objetivo:** materializar la propuesta de valor de UAO (calidad por token consumido) dentro del núcleo.

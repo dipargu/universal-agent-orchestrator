@@ -460,3 +460,69 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - Un sujeto con permisos estrictamente operativos (por ejemplo `task.queue`, `task.cancel` o `task.start` sin `task.read`/`result.read`) puede operar sin obtener contenido confidencial ni provocar fugas por errores de estado o concurrencia.
 - Ningún identificador confidencial arbitrario (coincida o no con patrones de secretos conocidos) se almacena en el registro de auditoría, manteniendo correlación determinista por instancia entre sujeto, entidad (`task`/`result`) y política.
 - Limitación conocida: no es posible congelar el estado interno de un `Provider` externo (requerido por ADR-009), aunque su identidad registrada (`id` y `name`) sí queda congelada en `ProviderRegistry`.
+
+## ADR-025 — Herramienta interna de cola de desarrollo (`tools/dev-runner/`)
+
+> Registro histórico. ADR-026 sustituye las decisiones de ejecución, bloqueo, recuperación y cuota. Las respuestas de proveedores reales siguen sin verificarse en esta intervención.
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** antes de iniciar la Fase 0.5 se necesita automatizar de forma segura y repetible la ejecución de tareas de desarrollo previamente especificadas y autorizadas alternando Antigravity CLI (`agy` 1.5.32) y Codex CLI (`codex` 0.178.0), sin acoplar el núcleo de UAO ni introducir dependencias externas ni construir un segundo orquestador completo.
+
+**Decisión:**
+
+- **Aislamiento total del producto:** ubicar el runner en `tools/dev-runner/` con su propio `tsconfig.json` (`outDir: dist-dev-runner/`) y cero dependencias de runtime. El artefacto `dist/`, el núcleo `src/` y las 129 pruebas de `tests/` permanecen intactos. El estado temporal, locks, checkpoints y resultados se almacenan en `tools/dev-runner/.runtime/` (excluido de Git).
+- **Adaptadores mínimos sobre capacidades CLI reales verificadas:**
+  - `AntigravityCliAdapter`: usa `agy -p <prompt> --output-format json --sandbox --disable-slash-commands --mode <accept-edits|plan> --model <id> --effort <level> [--conversation <id>]`, consulta cuota mediante `agy usage --json` y compacta sesiones inactivas mediante `agy conversations compact --yes <id>` solo al superar un umbral de tokens configurable.
+  - `CodexCliAdapter`: usa `codex exec --json -C <cwd> -s <workspace-write|read-only> -m <id> -c model_reasoning_effort="<level>" -` (prompt por stdin) y `codex exec resume --json ... <session_id> -`. Dado que `codex` 0.178.0 no ofrece consulta previa de cuota ni compactación headless, la cuota se declara `unknown` hasta detectar un error de cuota confirmado y la gestión de contexto largo usa sesiones nuevas a partir de checkpoints.
+- **Seguridad y control determinista:**
+  - Escritor único garantizado por bloqueo en memoria más lockfile atómico (`writer.lock` con comprobación de PID vivo) y bloqueo de invocaciones recursivas (`UAO_DEV_RUNNER_ACTIVE=1`).
+  - Rechazo estricto de rama `main`/`master`, flags YOLO (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `danger-full-access`), rutas externas/Runehalo y comandos arbitrarios procedentes de salida de agentes.
+  - Validación independiente tras cada turno mediante comandos fijos autorizados (`git diff --check`, `npm run build`, `npm run typecheck`, `npm test`), comprobación de alcance, verificación de integridad SHA-256 de archivos protegidos del runner/checks, escaneo lineal de secretos, preservación de la línea base de 129 pruebas y revisión independiente en modo de solo lectura cuando esté habilitada.
+- **Cuotas, checkpoints y métricas observables:**
+  - Diferenciación explícita entre `quota_exhausted`, `auth_failure`, `security_denial`, `timeout`, `cancelled`, `malformed_output`, `execution_error` y `validation_failed`.
+  - Máximo un cambio automático de proveedor por tarea únicamente ante cuota agotada confirmada, siempre desde un checkpoint estructurado sin secretos ni transcripciones completas; pausa automática de la cola si ambos proveedores están agotados.
+  - Máximo dos intentos correctivos ante fallo de validación antes de marcar la tarea como `failed` y bloquear sus dependientes.
+  - Métricas estrictamente observables distinguiendo `null` (desconocido) de `0`, sin estimaciones de coste ni ahorro.
+
+**Consecuencias:**
+
+- Se dispone de un prototipo interno comprobado mediante procesos simulados (`tools/dev-runner/tests/`) que valida en la práctica patrones reutilizables para futuras fases (0.5 y 0.6) sin adelantarlas ni contaminar `src/`.
+- Antes de ejecutar una cola real, el propietario debe verificar los identificadores exactos de modelos instalados (`agy models` y configuración local de Codex) y marcar explícitamente `authorized: true` en cada tarea.
+- Las limitaciones de consulta de cuota de `codex` 0.178.0 y de `agy usage --json` en entornos sin red/escritura quedan explícitamente declaradas como `unknown` en lugar de inventar porcentajes.
+
+## ADR-026 — Endurecimiento del Development Queue Runner (B01–B09 y H01–H09)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** una revisión independiente posterior a ADR-025 emitió veredicto NO-GO para el uso del runner interno (`tools/dev-runner/`) con agentes reales al detectar nueve bloqueantes (B01–B09) en protección del árbol de trabajo, integridad previa/posterior de validaciones, escritor único y ciclo de vida de procesos, pausa entre procesos, parada ante fallos definitivos, clasificación de cuotas y contexto, validación estricta de respuestas/veredictos, integridad de estado/checkpoints y control del presupuesto adicional de 0 €.
+
+**Decisión:**
+
+- **B01 — Instantáneas verificables por contenido e índice:** exigir árbol limpio al iniciar una nueva ejecución, capturar existencia, tipo (`lstat`/symlinks), hash SHA-256 en disco e `indexOid` (`git status --porcelain=v1 -z --untracked-files=all` + `git ls-files --stage -z`), propagar `validatedBaseline` únicamente tras tareas validadas (nunca tras fallos), detectar cambios durante revisiones de solo lectura y tratar cualquier error de Git como fallo inmediato.
+- **B02 — Integridad pre y post validación:** calcular huellas SHA-256 recursivas sobre `package.json`, `package-lock.json`, `tsconfig*.json` y los directorios protegidos del runner (`src/`, `config/`, `tests/`), detener la validación antes de ejecutar `npm` si cambia algún archivo protegido, rama o `HEAD`, impedir listas de comprobaciones vacías o incompletas (incluyendo `git diff --cached --check`), bloquear contadores de pruebas desconocidos y volver a verificar integridad tras las comprobaciones. Se documenta explícitamente que los scripts y pruebas también ejecutan código y que estas comprobaciones no sustituyen al aislamiento del entorno.
+- **B03 — Escritor único canónico y grupos de procesos (Linux/WSL):** vincular el lockfile atómico a `.git/uao-dev-runner.writer.lock` sobre la raíz canónica (`realpath`) independientemente de `--runtime-dir`, restringir la ejecución real a Linux/WSL, terminar grupos de procesos completos (`detached: true`, `-pgid` con `SIGTERM` -> `SIGKILL`), confirmar la terminación (contemplando estados zombie en `/proc`) y exigir intervención manual ante terminación no confirmada o bloqueos corruptos.
+- **B04 — Pausa cooperativa entre procesos:** usar un archivo de control separado (`pause-request.json`), reservar `state.json` exclusivamente al controlador que posee el bloqueo, distinguir `pauseState: "requested"` vs `"confirmed"`, propagar `AbortSignal` a ejecución, compactación, revisión y comprobaciones, y adquirir el bloqueo canónico antes de modificar estado en `resume`.
+- **B05 — Fallo terminal.** Se detiene toda la cola, se bloquean las dependientes y se conserva el trabajo pendiente junto con el historial. Queda retirada la opción de reconocimiento de fallo. El propietario revisará los cambios y decidirá si autoriza una nueva ejecución separada.
+- **B06 — Clasificación estructurada conservadora y gestión de contexto:** clasificar exclusivamente desde campos estructurados de error y `stderr`, separar `quota_exhausted` de `rate_limited`, `context_exhausted`, `security_denial` y `auth_failure`, tratar señales contradictorias de forma conservadora y gestionar `context_exhausted` sin cambiar de proveedor (compactación oficial en Antigravity o sesión nueva desde checkpoint en Codex).
+- **B07 — Validación estricta de salidas y veredictos:** rastrear truncado (`stdoutTruncated`), rechazar JSON vacío, respuestas incompletas o flujos JSONL de Codex sin evento terminal `turn.completed`, y exigir un único encabezado exacto `VERDICT: APPROVE` o `VERDICT: REJECT` en la primera línea de las revisiones independientes.
+- **B08 — Integridad de estado y checkpoints:** vincular `state.json` y cada checkpoint mediante huellas SHA-256 de configuración y prompts, validar identificadores restrictivamente, validar todos los datos persistidos en runtime (sin aserciones ciegas ni descarte silencioso de checkpoints corruptos) y preservar la línea base original al reanudar.
+- **B09 — Puerta de presupuesto adicional 0 €:** sustituir `paidCreditsUsed: false` por el tri-estado `"unknown" | "confirmed_zero" | "confirmed_used"`, bloquear ejecuciones reales mientras `budgetPolicy.ownerVerifiedBillingSettings !== true` (aclarando que es una precondición manual y no una garantía técnica de gasto cero) y pausar si una CLI reporta créditos de pago confirmados.
+- **Perfiles de modelos y simplificación:** actualizar `tools/dev-runner/config/queue.example.json` con perfiles separados de los modelos verificados (`gemini-4-neon-medium/high`, `gemini-4-carbon-medium/high`, `gpt-6.3-astra` medium/high) manteniendo `authorized: false` y `ownerVerifiedBillingSettings: false`, y reducir duplicación en `controller.ts` mediante helpers comunes de métricas, checkpoints, pausa y revisión.
+
+### Revisión localizada del 16 de diciembre de 2026
+
+La revisión posterior a B01–B09 mantuvo el NO-GO. Estas decisiones sustituyen los comportamientos anteriores que resultaban ambiguos.
+
+- **H01 y H04.** Se elimina la recuperación automática de locks. Un PID ausente permite que queden descendientes. Se exige comprobación manual y se verifica la identidad al liberar. Git, npm, cuota, compactación y ambos tipos de ejecución requieren terminación confirmada. La incertidumbre conserva el bloqueo y deja la pausa sin confirmar. Linux/WSL permite gestionar grupos, con la limitación de procesos que crean otra sesión.
+- **H02 y H03.** Se conserva la base original de tarea, se vincula una captura del trabajo pendiente al checkpoint y solo se promueve la instantánea comparada por el validador antes y después de las comprobaciones. Se incluyen rutas, existencia, contenido, modos e índice. Se excluyen artefactos ignorados por Git, con control recursivo adicional de rutas protegidas. La reanudación bajo bloqueo y la siguiente tarea comprueban continuidad.
+- **H05 y H08.** Cada solicitud de pausa tiene identidad propia. El escritor guarda la generación atendida sin borrar solicitudes concurrentes. Se propaga la señal también a cuota e inspecciones. Los perfiles se verifican en conjunto y los contadores se contrastan con métricas y límites. Las escrituras siguen siendo atómicas. Se verifica el contenido exacto del prompt antes de usarlo. Los estados antiguos sin la evidencia requerida se conservan para inspección y no se migran automáticamente.
+- **H06 y H09.** Se retira el cambio automático de proveedor del piloto. Las restricciones y la autenticación prevalecen. El agotamiento requiere señales coherentes. Se detiene la cola ante incertidumbre, errores de consulta o límites de frecuencia. Implementador y revisor necesitan cuota verificable y gasto adicional cero confirmado. Cualquier señal positiva de gasto prevalece y una medida inválida no demuestra gasto cero. La verificación externa de facturación sigue siendo obligatoria y limitada. Codex queda bloqueado al carecer de preflight verificable. Seleccionar otro proveedor en el futuro requiere autorización y cumplimiento de sus condiciones.
+- **H07.** Se exige evidencia terminal positiva del último turno y se comprueba el veredicto completo antes de resumirlo. Se limita la captura a 1 MiB por flujo de forma predeterminada. Se usan fixtures locales. La compatibilidad real queda pendiente.
+
+### Consecuencias
+
+- El runner interno queda respaldado por **58 pruebas locales** (12 base, 19 de B01–B09 y 27 adicionales) sin modificar `src/` ni `tests/` del núcleo de UAO (129 pruebas en 29 suites intactas).
+- La herramienta sigue siendo interna y queda pendiente de revisión independiente de Codex y de una prueba controlada antes de cualquier ejecución real de Fase 0.5.

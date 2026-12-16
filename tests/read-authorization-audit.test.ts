@@ -341,7 +341,7 @@ describe("Fase 0.4-B2 — autorización deny-by-default en lecturas, vistas y ev
       description: "Secreta 1",
     });
 
-    // Solo devuelve public-1; ni public-secret ni secret-1 se filtran en list/listByStatus.
+    // Only public-1 is returned; private tasks are filtered out.
     assert.deepEqual(
       engine.taskRegistry.list(AGENT_SUBJECT).map((task) => task.id),
       ["public-1"],
@@ -361,10 +361,10 @@ describe("Fase 0.4-B2 — autorización deny-by-default en lecturas, vistas y ev
       PermissionDeniedError,
     );
 
-    // Un sujeto con task.list pero sin task.read no ve ninguna tarea.
+    // A subject with task.list but no task.read sees no tasks.
     assert.deepEqual(engine.taskRegistry.list(OTHER_AGENT_SUBJECT), []);
 
-    // Filtrado de agentes y proveedores.
+    // Filter agents and providers by read permission.
     assert.deepEqual(
       engine.agentRegistry.list(AGENT_SUBJECT).map((agent) => agent.id),
       ["agent-1"],
@@ -375,7 +375,7 @@ describe("Fase 0.4-B2 — autorización deny-by-default en lecturas, vistas y ev
     assert.equal(Object.isFrozen(providers[0]), true);
     assert.equal("execute" in (providers[0] as object), false);
 
-    // Ninguna vista de proveedor expone execute para evitar saltar TaskEngine.
+    // Provider views must not expose execute so callers cannot bypass TaskEngine.
     const summary = engine.providerRegistry.get(AGENT_SUBJECT, "fake");
     assert.deepEqual(summary, { id: "fake", name: "Proveedor seguro" });
     assert.equal(summary !== undefined && "execute" in summary, false);
@@ -424,7 +424,7 @@ describe("Fase 0.4-B2 — autorización deny-by-default en lecturas, vistas y ev
       hostEvents.push(event);
     });
 
-    // Intento de escalada mutando el objeto Subject después de suscribirse.
+    // Mutating the Subject after subscribing must not escalate permissions.
     mutableSubject.id = HOST_SUBJECT.id;
     mutableSubject.kind = "system";
     delete mutableSubject.agentId;
@@ -572,7 +572,7 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
     assert.equal(snapshot.droppedEntries, 0);
     assert.equal(snapshot.totalRecorded, snapshot.entries.length);
 
-    // Verifica orden secuencial, timestamps válidos e inmutabilidad profunda.
+    // Check sequential order, valid timestamps, and deep immutability.
     assert.equal(Object.isFrozen(engine.auditLog), true);
     assert.equal(Object.isFrozen(snapshot), true);
     assert.equal(Object.isFrozen(snapshot.entries), true);
@@ -632,7 +632,7 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
 
   it("acota el registro en memoria descartando las entradas más antiguas (FIFO)", () => {
     const { engine } = createFixtureEngine([], { maxAuditEntries: 3 });
-    // Constructor + createFixtureEngine ya registró 3 entradas (1 provider + 2 agents).
+    // Fixture setup already recorded 3 entries (1 provider + 2 agents).
     engine.createTask(HOST_SUBJECT, { id: "t-1", description: "1" }); // seq 4
     assert.throws(
       () => engine.getTask(OTHER_AGENT_SUBJECT, "t-1"),
@@ -714,7 +714,7 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
     engine.queueTask(HOST_SUBJECT, "public-1", "agent-1");
     await engine.startTask(HOST_SUBJECT, "public-1");
 
-    // El listado filtrado solo debe registrar 1 decisión (task.list), no filtrar hidden-secret-task en auditoría.
+    // Filtered list should log only task.list and not leak hidden task IDs.
     const listed = engine.taskRegistry.list(AGENT_SUBJECT);
     assert.deepEqual(
       listed.map((task) => task.id),
@@ -799,7 +799,7 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
     engine.queueTask(HOST_SUBJECT, task.id, "demo-worker");
     await engine.startTask(HOST_SUBJECT, task.id);
 
-    // El visor de la demo puede inspeccionar todo en modo solo lectura.
+    // Demo viewer can inspect state in read-only mode.
     assert.equal(engine.getTask(DEMO_VIEWER_SUBJECT, task.id)?.status, "succeeded");
     assert.equal(engine.getResult(DEMO_VIEWER_SUBJECT, task.id)?.output, "demo-ok");
     assert.deepEqual(engine.providerRegistry.list(DEMO_VIEWER_SUBJECT), [
@@ -813,7 +813,7 @@ describe("Fase 0.4-B2 — auditoría de permisos acotada, de solo lectura y libr
       "task.succeeded",
     ]);
 
-    // El visor de la demo NO puede ejecutar mutaciones.
+    // Demo viewer cannot perform mutations.
     assert.throws(
       () =>
         engine.createTask(DEMO_VIEWER_SUBJECT, {

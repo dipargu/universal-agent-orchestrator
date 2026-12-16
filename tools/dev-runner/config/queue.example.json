@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "name": "uao-example-dry-run-queue",
+  "expectedBranch": "feature/shared-context",
+  "minTestCount": 129,
+  "lowQuotaThresholdPercent": 15,
+  "budgetPolicy": {
+    "additionalBudgetEur": 0,
+    "allowPaidCredits": false,
+    "ownerVerifiedBillingSettings": false,
+    "verificationNote": "Must remain false until owner externally verifies zero paid credits and disabled auto-billing on both CLIs."
+  },
+  "allowedModels": [
+    {
+      "id": "neon-medium",
+      "provider": "antigravity",
+      "cliModel": "gemini-4-neon-medium",
+      "allowedEfforts": ["medium"],
+      "defaultEffort": "medium",
+      "description": "Default implementation profile for standard development tasks."
+    },
+    {
+      "id": "neon-high",
+      "provider": "antigravity",
+      "cliModel": "gemini-4-neon-high",
+      "allowedEfforts": ["high"],
+      "defaultEffort": "high",
+      "description": "Complex implementation tasks requiring higher reasoning effort."
+    },
+    {
+      "id": "carbon-medium",
+      "provider": "antigravity",
+      "cliModel": "gemini-4-carbon-medium",
+      "allowedEfforts": ["medium"],
+      "defaultEffort": "medium",
+      "description": "Difficult tasks whose complexity justifies switching from Neon."
+    },
+    {
+      "id": "carbon-high",
+      "provider": "antigravity",
+      "cliModel": "gemini-4-carbon-high",
+      "allowedEfforts": ["high"],
+      "defaultEffort": "high",
+      "description": "High-difficulty tasks justifying elevated reasoning on Carbon."
+    },
+    {
+      "id": "astra-medium",
+      "provider": "codex",
+      "cliModel": "gpt-6.3-astra",
+      "allowedEfforts": ["medium"],
+      "defaultEffort": "medium",
+      "description": "Independent read-only review and authorized quota fallback."
+    },
+    {
+      "id": "astra-high",
+      "provider": "codex",
+      "cliModel": "gpt-6.3-astra",
+      "allowedEfforts": ["high"],
+      "defaultEffort": "high",
+      "description": "Architecture work and particularly complex independent reviews."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "example-01",
+      "name": "Example dry-run task (not authorized for real execution)",
+      "objective": "Template task demonstrating queue schema, scope, checks, budget gate, and review policy.",
+      "authorized": false,
+      "phase": "example",
+      "dependencies": [],
+      "promptFile": "tools/dev-runner/prompts/example-task.md",
+      "primaryProvider": "antigravity",
+      "fallbackProvider": "codex",
+      "model": "neon-medium",
+      "reasoningEffort": "medium",
+      "fallbackModel": "astra-medium",
+      "fallbackReasoningEffort": "medium",
+      "allowedScope": ["src/**", "tests/**", "docs/**"],
+      "requiredDocs": ["docs/DECISIONS.md"],
+      "requiredChecks": ["git_diff_check", "npm_build", "npm_typecheck", "npm_test"],
+      "independentReview": {
+        "enabled": true,
+        "provider": "codex",
+        "model": "astra-medium",
+        "reasoningEffort": "medium"
+      },
+      "timeoutMs": 600000,
+      "maxCorrectiveAttempts": 2,
+      "reuseSession": true,
+      "compactContextThresholdTokens": 120000
+    }
+  ]
+}

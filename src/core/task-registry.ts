@@ -24,29 +24,21 @@ import {
 } from "./runtime.js";
 import { isTaskStatus, transitionTask } from "./task-state-machine.js";
 
-/** Datos de entrada para crear una tarea en estado `pending`. */
 export interface CreateTaskInput {
-  /** Identificador explícito opcional; si falta, se genera uno. */
   readonly id?: TaskId;
-  /** Descripción no vacía del trabajo. */
   readonly description: string;
-  /** Prioridad; por defecto `normal`. */
+  /** Defaults to `normal`. */
   readonly priority?: TaskPriority;
-  /** Tarea padre opcional. */
   readonly parentId?: TaskId;
-  /** Agente asignado inicial opcional. */
   readonly assignedAgentId?: AgentId;
-  /** Metadatos libres; se clonan y congelan. */
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-/** Opciones de inyección para pruebas deterministas. */
 export interface TaskRegistryOptions {
   readonly clock?: Clock;
   readonly idGenerator?: IdGenerator;
 }
 
-/** Campos que pueden actualizarse junto a una transición. */
 export interface TaskTransitionUpdate {
   readonly assignedAgentId?: AgentId;
 }
@@ -55,12 +47,7 @@ function isTaskPriority(value: unknown): value is TaskPriority {
   return value === "low" || value === "normal" || value === "high";
 }
 
-/**
- * Registro en memoria de tareas.
- *
- * Las tareas se almacenan congeladas y se devuelven como referencias
- * inmutables; las mutaciones solo ocurren mediante transiciones validadas.
- */
+/** Stores frozen tasks in memory; updates happen only through validated transitions. */
 export class TaskRegistry {
   private readonly tasks = new Map<TaskId, Task>();
   private readonly lastTimestamps = new Map<TaskId, IsoTimestamp>();
@@ -79,7 +66,6 @@ export class TaskRegistry {
     this.idGenerator = options.idGenerator ?? defaultIdGenerator;
   }
 
-  /** Crea una tarea en estado `pending` y rechaza IDs duplicados. */
   create(input: CreateTaskInput): Task {
     assertSafePlainObject(input, "Task input");
     assertNonEmptyString(input.description, "Task description");
@@ -136,24 +122,20 @@ export class TaskRegistry {
     return task;
   }
 
-  /** Devuelve la tarea o `undefined` si no existe. */
   get(id: TaskId): Task | undefined {
     assertValidIdentifier(id, "Task id");
     return this.tasks.get(id);
   }
 
-  /** Indica si existe una tarea con ese identificador. */
   has(id: TaskId): boolean {
     assertValidIdentifier(id, "Task id");
     return this.tasks.has(id);
   }
 
-  /** Devuelve una lista congelada de todas las tareas en orden de inserción. */
   list(): readonly Task[] {
     return Object.freeze([...this.tasks.values()]);
   }
 
-  /** Devuelve una lista congelada de tareas filtradas por estado. */
   listByStatus(status: TaskStatus): readonly Task[] {
     if (!isTaskStatus(status)) {
       throw new TypeError(`Unknown task status: ${String(status)}`);
@@ -163,13 +145,11 @@ export class TaskRegistry {
     );
   }
 
-  /** Devuelve la última marca temporal registrada para una tarea, si existe. */
   getLastTimestamp(id: TaskId): IsoTimestamp | undefined {
     assertValidIdentifier(id, "Task id");
     return this.lastTimestamps.get(id) ?? this.tasks.get(id)?.createdAt;
   }
 
-  /** Aplica una transición validada a una tarea existente. */
   transition(
     id: TaskId,
     toStatus: TaskStatus,

@@ -3,34 +3,18 @@ import type { ProviderId } from "./common.js";
 import type { Task } from "./task.js";
 import type { TaskResult } from "./task-result.js";
 
-/** Opciones cooperativas que el motor pasa al proveedor al ejecutar. */
 export interface ProviderExecuteOptions {
-  /**
-   * Señal de interrupción cooperativa. El proveedor puede ignorarla; en ese
-   * caso el motor seguirá esperando a que la ejecución externa termine.
-   */
+  /** Cooperative abort signal; if ignored, the engine keeps the slot draining until execution settles. */
   readonly signal: AbortSignal;
 }
 
-/**
- * Contrato que debe implementar todo adaptador de proveedor.
- *
- * Un proveedor traduce una tarea y un agente a su API o CLI concreta y
- * devuelve un resultado normalizado. El núcleo nunca debe conocer detalles
- * específicos de un proveedor.
- */
+/** Adapter contract that hides provider-specific APIs or CLIs from the core. */
 export interface Provider {
-  /** Identificador único del proveedor, por ejemplo `opencode`. */
   readonly id: ProviderId;
-  /** Nombre legible para humanos. */
   readonly name: string;
   /**
-   * Ejecuta una tarea con un agente de este proveedor.
-   *
-   * Debe devolver un `TaskResult` normalizado, incluidos los fallos
-   * controlados. Los errores de programación o de red irrecuperables pueden
-   * propagarse como excepciones. Las implementaciones pueden omitir el tercer
-   * parámetro si no soportan cancelación cooperativa.
+   * Returns a normalized `TaskResult`, including controlled failures.
+   * Unrecoverable errors may throw; `options` may be ignored if cancellation is unsupported.
    */
   execute(
     task: Task,

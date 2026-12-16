@@ -4,7 +4,11 @@ node_modules/
 # Artefactos de compilación
 dist/
 dist-test/
+dist-dev-runner/
 *.tsbuildinfo
+
+# Estado temporal y logs del dev-runner interno
+tools/dev-runner/.runtime/
 
 # Cobertura y temporales
 coverage/

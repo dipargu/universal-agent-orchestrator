@@ -8,13 +8,13 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 - Objetivo de producto: plataforma universal de orquestación multiagente, agnóstica de proveedor, diferenciada por **maximizar la calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
 - Meta de entrega: **Hack Club Clanker** — MVP funcional, open source y con demo web pública antes del **31 de diciembre de 2026**, con presupuesto adicional de **0 €**.
 - Entornos de trabajo: Windows y Linux (Node.js >= 22, bajo consumo de recursos).
-- Fase actual: **0.4-A completada y validada** (commit `e030ee9`: `build`, `typecheck` y 80 comprobaciones satisfactorias). Siguiente fase planificada: **0.4-B — Correcciones de seguridad pendientes** (pendiente de autorización explícita antes de modificar código).
+- Fase actual: **0.4-B completada y validada** (`build`, `typecheck` y 129 pruebas en 29 suites). Siguiente fase planificada: **0.5 — Contexto compartido y detección de trabajo redundante** (pendiente de autorización explícita antes de modificar código del producto).
 
 ## 2. Reglas de alcance
 
 Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 
-- No iniciar fases ni funcionalidades no autorizadas (0.4-B a 1.0-MVP ni elementos Post-MVP como SQLite, MCP, scheduler avanzado o FreeLLMAPI).
+- No iniciar fases ni funcionalidades no autorizadas (0.5 a 1.0-MVP ni elementos Post-MVP como SQLite, MCP, scheduler avanzado o FreeLLMAPI).
 - No integrar proveedores reales ni instalar dependencias sin autorización expresa.
 - No solicitar claves API ni usar modelos o servicios de pago (presupuesto adicional de 0 €).
 - No inventar funcionalidades implementadas ni métricas.
@@ -34,13 +34,26 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 - **Eficiencia con calidad:** maximizar la calidad por token consumido sin sacrificar rigor técnico.
 - **Presupuesto adicional:** 0 €.
 
+## 2.2 Reglas de ejecución de la cola interna (`tools/dev-runner/`)
+
+- La cola interna es una herramienta interna de desarrollo en `tools/dev-runner/`, separada del núcleo (`src/`) y sin dependencias de runtime. No constituye una funcionalidad terminada del producto.
+- Solo ejecuta tareas previamente especificadas y marcadas con `authorized: true` cuando además `budgetPolicy.ownerVerifiedBillingSettings: true` (precondición manual de 0 € adicionales, no garantía técnica) y el árbol de trabajo parte limpio; nunca genera ni autoriza tareas de forma autónoma.
+- En Linux/WSL adquiere en exclusiva `.git/uao-dev-runner.writer.lock` sobre la raíz canónica antes de ejecutar o reanudar. Nunca recupera automáticamente un bloqueo existente. El propietario comprueba controlador, grupos y descendientes antes de retirarlo manualmente según `tools/dev-runner/README.md`. Se prohíben invocaciones recursivas y delegaciones.
+- Solo el escritor actualiza `state.json`. Cada solicitud de `pause-request.json` se identifica por separado. Tras cancelar y confirmar la terminación de los procesos activos se permite confirmar la pausa. Si la terminación es incierta, se conserva el bloqueo y se exige intervención manual. Los grupos de procesos tienen límites de aislamiento.
+- Rechaza `main`, `master`, HEAD desacoplado o rama inesperada. Mantiene el sandbox de las CLI sin flags YOLO ni `sudo`.
+- Verifica perfil conjunto, historial, contadores y huellas de configuración, tarea, prompt y checkpoint. Al reanudar exige que el trabajo pendiente coincida con su instantánea. Mantiene aparte la base original de la tarea y la última validada de la cola.
+- Exige salidas terminales completas y veredicto único en revisiones. Comprueba alcance, secretos, documentación, archivos protegidos, rama, HEAD, contenido e índice. Solo promueve la instantánea verificada antes y después de `git diff --check` unstaged/staged, build, typecheck y pruebas con contador.
+- Para el piloto supervisado se exige revisión independiente previa, autorización explícita, cuota disponible y gasto adicional cero verificables para implementación y revisión. Cualquier consumo confirmado prevalece. Una consulta fallida, contradictoria o desconocida detiene la ejecución. No hay cambio automático de proveedor. La recuperación de contexto se limita al mismo proveedor.
+- Un fallo definitivo detiene toda la cola y bloquea dependientes. Se conservan cambios, historial y contadores sin promoción. Como máximo se permiten dos correcciones. Solo se reanudan pausas recuperables. Tras un fallo terminal el propietario debe revisar el trabajo y autorizar expresamente una nueva ejecución si procede.
+- Nunca ejecuta `git commit`, `git push`, `git merge`, `git reset` ni eliminación de ramas automáticamente.
+
 ## 3. Stack y convenciones
 
 - Node.js >= 22, TypeScript estricto, ESM (`"type": "module"`, `module: NodeNext`).
 - Gestor de paquetes: npm. Mantener `package-lock.json` versionado.
 - Cero dependencias de runtime salvo autorización expresa.
 - Pruebas con `node:test` y `node:assert/strict`; evitar frameworks añadidos.
-- Código e identificadores en inglés; documentación en español.
+- Código, identificadores, comentarios y mensajes de commit en inglés; documentación en español.
 - Contratos en `src/contracts/`, sin lógica de negocio ni dependencias externas (incluidos los contratos de permisos en `src/contracts/permission.ts`). Núcleo en memoria en `src/core/`.
 - Los permisos se evalúan con `PermissionEngine` de forma determinista, síncrona y sin LLM. La identidad (`Subject`) procede siempre de una frontera de confianza y nunca del contenido de una tarea.
 - Los registros mutables son internos del núcleo; los consumidores usan vistas de solo lectura y métodos autorizados de `TaskEngine`. No crear actores administradores implícitos ni vías alternativas que omitan la autorización.
@@ -48,6 +61,21 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 - Prohibido `any` implícito o explícito sin justificación; usar `unknown` en fronteras y validar.
 - Respetar `readonly` en los contratos: los datos que cruzan fronteras no se mutan.
 - No añadir abstracciones, carpetas ni archivos vacíos sin necesidad demostrable.
+
+## 3.1 Comentarios y mensajes de commit
+
+### Comentarios de código
+
+- Escribir todos los comentarios en inglés sencillo, directo y profesional.
+- Preferir comentarios breves de una línea; evitar emojis, adornos visuales, referencias a fases o prompts y explicaciones que repitan lo que ya dice el código.
+- Documentar decisiones no evidentes y la finalidad de bloques importantes.
+- Conservar advertencias críticas sobre invariantes, concurrencia, fronteras de confianza, permisos, confidencialidad, comportamiento de proveedores, casos límite y directivas de herramientas.
+
+### Mensajes de commit
+
+- Escribirlos en inglés, concretos y fáciles de entender.
+- Describir los cambios importantes realizados evitando mensajes genéricos o vocabulario innecesariamente complejo.
+- Usar prefijos como `fix(core)`, `feat(ui)` o `docs` cuando aporten contexto útil.
 
 ## 4. Comandos obligatorios
 

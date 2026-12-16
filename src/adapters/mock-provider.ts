@@ -21,20 +21,16 @@ import {
   systemClock,
 } from "../core/runtime.js";
 
-/** Respuesta simulada de éxito. */
 export interface MockSuccessResponse {
   readonly kind: "success";
-  /** Salida textual; por defecto `mock:<taskId>:<agentId>`. */
+  /** Defaults to `mock:<taskId>:<agentId>`. */
   readonly output?: string;
-  /** Consumo opcional de tokens simulado. */
   readonly usage?: TokenUsage;
-  /** Retraso artificial antes de responder, en milisegundos. */
   readonly delayMs?: number;
-  /** Si es `false`, ignora el `AbortSignal` y responde tarde. */
+  /** When `false`, ignores `AbortSignal` to simulate a late response. */
   readonly respectAbort?: boolean;
 }
 
-/** Respuesta simulada de fallo controlado. */
 export interface MockFailureResponse {
   readonly kind: "failure";
   readonly code?: string;
@@ -45,7 +41,6 @@ export interface MockFailureResponse {
   readonly respectAbort?: boolean;
 }
 
-/** Respuesta simulada que lanza una excepción. */
 export interface MockExceptionResponse {
   readonly kind: "exception";
   readonly message?: string;
@@ -53,13 +48,11 @@ export interface MockExceptionResponse {
   readonly respectAbort?: boolean;
 }
 
-/** Respuesta configurable de `MockProvider`. */
 export type MockProviderResponse =
   | MockSuccessResponse
   | MockFailureResponse
   | MockExceptionResponse;
 
-/** Estado observable de una invocación registrada. */
 export type MockProviderInvocationOutcome =
   | "pending"
   | "succeeded"
@@ -67,7 +60,6 @@ export type MockProviderInvocationOutcome =
   | "exception"
   | "cancelled";
 
-/** Instantánea inmutable de una invocación al proveedor. */
 export interface MockProviderInvocation {
   readonly sequence: number;
   readonly taskId: TaskId;
@@ -78,14 +70,12 @@ export interface MockProviderInvocation {
   readonly aborted: boolean;
 }
 
-/** Opciones de construcción de `MockProvider`. */
 export interface MockProviderOptions {
   readonly id?: ProviderId;
   readonly name?: string;
-  /** Respuestas consumidas en orden; al agotarse se usa `defaultResponse`. */
+  /** Consumed in call order; falls back to `defaultResponse` once exhausted. */
   readonly responses?: readonly MockProviderResponse[];
   readonly defaultResponse?: MockProviderResponse;
-  /** Reloj inyectable para resultados deterministas. */
   readonly clock?: () => IsoTimestamp;
 }
 
@@ -197,11 +187,8 @@ function normalizeResponse(
 }
 
 /**
- * Proveedor mock determinista, configurable y completamente offline.
- *
- * No usa red, créditos ni dependencias externas. Respeta `AbortSignal` por
- * defecto, permite ignorarlo de forma explícita para simular respuestas
- * tardías y registra cada invocación para pruebas.
+ * Deterministic offline mock provider for tests.
+ * Respects `AbortSignal` by default; set `respectAbort: false` to simulate late responses.
  */
 export class MockProvider implements Provider {
   readonly id: ProviderId;
@@ -243,7 +230,7 @@ export class MockProvider implements Provider {
           );
   }
 
-  /** Instantánea congelada del registro de invocaciones en orden de llamada. */
+  /** Frozen snapshot of recorded invocations in call order. */
   get invocations(): readonly MockProviderInvocation[] {
     return Object.freeze(
       this.log.map((entry) => Object.freeze({ ...entry })),
