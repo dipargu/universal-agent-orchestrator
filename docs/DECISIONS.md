@@ -243,3 +243,34 @@ Estados: `propuesta`, `aceptada`, `reemplazada`.
 - No hubo jerarquía real de sesiones, modelos por agente, tokens, ejecución paralela efectiva ni aportaciones de los departamentos.
 - No existen horas de inicio y fin por agente: las respuestas de error no incluían timestamps. La única marca disponible es la captura del director antes de los intentos (`2026-12-16T09:38:56.436Z`).
 - Cualquier repetición futura requiere que los nueve agentes estén realmente configurados y verificar sus permisos y modelos gratuitos antes de delegar.
+
+## ADR-017 — Endurecimiento de la configuración multiagente (Fase 0.3-S)
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** tras el experimento jerárquico 1 → 3 → 6 se identificaron los problemas P-10 y P-11 en `opencode.jsonc`. Los responsables y trabajadores tenían `read` y `glob`/`grep` sobre `*` (solo con excepciones parciales para `.env`), varios subagentes conservaban `edit` y allowlists de `shell` con `npm`, y `documentador` usaba `opencode/tidepool-alpha-free`, cuya disponibilidad y autorización no resultaban comprobables con el catálogo instalado. Antes de autorizar la Fase 0.4 se exige mínimo privilegio efectivo, no solo instrucciones en prompts.
+
+**Decisión:**
+
+- Mantener la jerarquía `director-tecnico` → (`jefe-desarrollo`, `jefe-calidad`, `jefe-supervision`) → seis trabajadores, con `experimental.subagent_depth: 2` y `default_agent: "director-tecnico"`.
+- Aplicar denegación por defecto (`*` sobre `*` en `deny`) a los nueve perfiles subagentes y denegar `edit` (cubre edición, escritura y parcheo), `shell`, `external_directory`, `webfetch`, `websearch`, `glob`, `grep`, `skill`, `browser`, `execute` y cualquier acción MCP o de herramientas no autorizada mediante esa denegación por defecto.
+- Restringir la lectura de cada responsable y trabajador a una allowlist explícita de rutas por rol. Los archivos protegidos (`package.json`, `package-lock.json`, `tsconfig*.json` y `opencode.jsonc`) solo son legibles por los roles que los necesitan para su función y nunca modificables por subagentes.
+- Denegar de forma explícita, después de las allowlists, rutas sensibles y credenciales: `.env*`, claves y certificados (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.crt`, `*.cer`, `*.jks`, `*.keystore`), `.npmrc`, `.netrc`, `.git-credentials`, `.git/*`, `.ssh/*`, `*id_rsa*`, `*id_ed25519*`, `*.log`, `*.local`, `*credentials*` y `*secret*`.
+- Deshabilitar `glob` y `grep` en los diez perfiles porque su permiso no se evalúa contra la ruta buscada (en `grep` el recurso es la expresión y en `glob` el patrón), por lo que no permiten aplicar de forma fiable la allowlist de lectura.
+- Cada responsable solo puede delegar en sus dos trabajadores asignados; los trabajadores no pueden delegar. `director-tecnico` solo puede delegar en los tres responsables.
+- `director-tecnico` es el único perfil de la jerarquía con `edit` permitido, y lo hace con `effect: "ask"` para exigir aprobación humana en cada integración. También tiene `shell` denegado.
+- Sustituir `opencode/tidepool-alpha-free` en `documentador` por `opencode/muse-ember-1.1-free`. En la verificación con OpenCode 2.5.1 el modelo figura en el catálogo con `status: "active"`, `enabled: true` y coste cero (`input`, `output` y caché a `0`).
+- Actualizar los prompts de sistema de los agentes para que describan el modo solo lectura y la integración por parte del director, sin usarlos como sustituto de los permisos técnicos.
+
+**Consecuencias:**
+
+- Los nueve subagentes son de solo lectura y sus aportaciones son propuestas o hallazgos; no pueden modificar archivos, ejecutar comandos ni acceder a red, MCP o directorios externos.
+- El director no puede ejecutar `shell`; las comprobaciones `npm run build`, `npm run typecheck` y `npm test` deben ejecutarlas una persona o un agente autorizado en una fase posterior. Las ediciones del director requieren aprobación humana explícita.
+- La allowlist de nombres sensibles es defensiva y basada en patrones; no es un escáner de secretos. Un secreto con un nombre no previsto dentro de una ruta permitida no se detectaría automáticamente.
+- Los agentes integrados de OpenCode (`build`, `plan`, `explore`, `general`) no forman parte de los diez perfiles personalizados y conservan sus políticas propias si una persona los selecciona explícitamente; los diez perfiles no pueden delegar en ellos. Los agentes ocultos de mantenimiento (`title`, `summary`, `compaction`) tampoco forman parte de la jerarquía.
+- El aislamiento es de permisos de herramientas de OpenCode, no una sandbox del sistema operativo: el proceso de OpenCode conserva los privilegios del usuario del host.
+- La disponibilidad de los modelos gratuitos depende del catálogo del proveedor `opencode`; debe volver a comprobarse antes de la Fase 0.4. `analista-casos-limite` mantiene `opencode/subq-savant-1.4-free`, que figura como `beta` y gratuito.
+- El cambio de configuración se aplica en caliente; para forzarlo en una sesión abierta se recarga con `/reload` (o `opencode reload`). No requiere reiniciar el servicio de fondo.
+
+**Verificación:** con OpenCode 2.5.1 instalado, `opencode debug config` y `opencode debug agents` terminaron con código 0 y mostraron los diez perfiles con sus permisos efectivos. Se ejecutaron 972 comprobaciones no destructivas contra esa configuración efectiva (lectura de rutas permitidas y sensibles, acciones denegadas, delegación y catálogo de modelos), sin leer credenciales ni archivos `.env` reales; todas pasaron.
