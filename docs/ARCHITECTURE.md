@@ -21,9 +21,9 @@ Objetivos de diseño:
 5. **Seguridad explícita.** Permisos, secretos y acciones externas se autorizan de forma deliberada.
 6. **Portabilidad.** Node.js y npm, sin scripts dependientes de shell.
 
-## 3. Estado actual (Fase 0.2)
+## 3. Estado actual (Fase 0.3)
 
-La fundación de contratos se mantiene y se añade un núcleo en memoria sin persistencia ni proveedores reales:
+La fundación de contratos y el núcleo en memoria se mantienen, y se añade un `MockProvider` reutilizable sin persistencia ni proveedores reales:
 
 ```text
 src/
@@ -45,10 +45,13 @@ src/
 │   ├── immutable.ts       Clonado/congelado de datos planos
 │   ├── runtime.ts         Reloj e IDs inyectables
 │   └── index.ts           Exportación pública del núcleo
+├── adapters/
+│   ├── mock-provider.ts   MockProvider offline y configurable
+│   └── index.ts           Exportación pública de adaptadores
 └── index.ts               Punto de entrada público
 ```
 
-Regla de dependencias actual: `contracts` no importa nada fuera de `contracts`; `core` depende solo de `contracts`; `src/index.ts` re-exporta contratos y núcleo.
+Regla de dependencias actual: `contracts` no importa nada fuera de `contracts`; `core` depende solo de `contracts`; `adapters` depende solo de `contracts`; `src/index.ts` re-exporta contratos, núcleo y adaptadores.
 
 ## 4. Arquitectura prevista
 
@@ -98,11 +101,11 @@ Convenciones:
 - Propiedades `readonly`: los contratos describen datos inmutables en tránsito.
 - Sin clases ni lógica en los contratos; la validación en runtime llegará con las fronteras de ejecución.
 
-## 6. Flujo actual (Fase 0.2)
+## 6. Flujo actual (Fase 0.3)
 
 1. `TaskEngine.createTask` crea una `Task` en `pending` y emite `task.created`.
 2. `queueTask` valida que el agente exista, esté habilitado y que su proveedor exista; asigna el agente y pasa a `queued` con `task.queued`.
-3. `startTask` adquiere el turno síncronamente, pasa a `running`, emite `task.started` y llama a `Provider.execute(task, agent, { signal })`.
+3. `startTask` adquiere el turno síncronamente, pasa a `running`, emite `task.started` y llama a `Provider.execute(task, agent, { signal })`. En pruebas puede usarse `MockProvider`.
 4. El resultado se valida y normaliza; el motor actualiza a `succeeded`, `failed` o `cancelled`, conserva el resultado y emite el evento terminal correspondiente.
 5. Excepciones síncronas o promesas rechazadas se convierten en un `TaskResult` fallido con mensaje genérico; resultados inválidos se rechazan como `invalid_result`.
 
@@ -112,19 +115,20 @@ Detalles de funcionamiento actual:
 - **Cancelación:** `cancelTask` permite `pending/queued/running -> cancelled`. En ejecución aborta la señal cooperativa y marca la tarea como `cancelled` de inmediato, pero mantiene el turno ocupado hasta que la promesa del proveedor termina. Las respuestas tardías se ignoran. Si el proveedor ignora el `AbortSignal`, el turno sigue ocupado.
 - **Eventos:** suscripción mediante `TaskEngine.subscribe`; emisión síncrona ordenada con cola interna para preservar el orden por tarea ante reentrada. Los errores de observadores se aíslan. No es todavía un EventBus general.
 - **Inmutabilidad:** tareas, agentes, eventos y resultados se almacenan/emiten congelados; los metadatos planos se clonan. Los proveedores se guardan por referencia para permitir su estado interno.
-- **Datos:** sin persistencia; resultados y tareas viven solo en memoria del proceso.
+- **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
+- **Datos:** sin persistencia; resultados, tareas e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-014).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-016).
 
 ## 7. Evolución
 
 - **Persistencia:** empezar en memoria; añadir SQLite solo si se justifica.
-- **Proveedores:** un adaptador por proveedor, sin lógica compartida implícita; el `MockProvider` reutilizable empieza en la Fase 0.3.
+- **Proveedores:** un adaptador por proveedor, sin lógica compartida implícita; `MockProvider` está disponible desde la Fase 0.3 y los proveedores reales quedan para fases posteriores con autorización expresa.
 - **Permisos:** deny-by-default en acciones externas.
 - **Memoria:** separar contexto de tarea de conocimiento persistente.
 - **Dashboard:** consumidor de eventos, nunca fuente de verdad.
 - **MCP:** interfaz oficial sobre el núcleo, sin duplicar reglas.
 
-## 8. Fuera de alcance (Fase 0.2)
+## 8. Fuera de alcance (Fase 0.3)
 
 Dashboard, proveedores reales, FreeLLMAPI, claves API, modelos de pago, MCP, persistencia/SQLite, memoria, permisos de runtime, scheduler avanzado, bus de eventos general, métricas y publicación. Tampoco hay timeout automático para proveedores que ignoran la cancelación.

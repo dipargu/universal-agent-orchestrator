@@ -212,3 +212,34 @@ Estados: `propuesta`, `aceptada`, `reemplazada`.
 
 - No hay métricas de tokens, duración ni hallazgos externos de esta delegación.
 - La limitación queda documentada; futuras delegaciones requerirán permisos técnicos verificables y modelo autorizado confirmado.
+
+## ADR-015 — MockProvider determinista y offline
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** la Fase 0.3 autoriza exclusivamente un `MockProvider` reutilizable para probar éxito, fallo, excepciones, retrasos, cancelación y respuestas tardías sin red, créditos ni dependencias nuevas.
+
+**Decisión:** implementar `MockProvider` en `src/adapters/mock-provider.ts` como implementación de `Provider`. Las respuestas se consumen en orden (`responses`) con `defaultResponse` de respaldo y tres variantes: `success`, `failure` y `exception`. Cada respuesta admite `delayMs` y `respectAbort` (por defecto `true`); con `respectAbort: false` se ignora el `AbortSignal` para simular respuestas tardías. El reloj es inyectable, la salida por defecto es `mock:<taskId>:<agentId>` y `invocations` expone instantáneas congeladas con secuencia, identificadores, timestamps, estado final y si la señal estaba abortada. La excepción con `delayMs: 0` se lanza de forma síncrona; con retraso se rechaza la promesa. No se añade persistencia ni se modifica el núcleo.
+
+**Consecuencias:**
+
+- Pruebas reproducibles y sin red ni consumo de créditos.
+- El escenario que ignora la cancelación permite verificar que `TaskEngine` mantiene el turno ocupado hasta la respuesta tardía y la descarta.
+- El registro interno es mutable por la instancia, pero sus instantáneas externas están congeladas.
+- Sigue sin existir timeout automático para proveedores que no terminan.
+
+## ADR-016 — Experimento de delegación jerárquica de la Fase 0.3
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** el director debía coordinar tres responsables (`jefe-desarrollo`, `jefe-calidad`, `jefe-supervision`), cada uno con dos trabajadores autorizados, para intentar utilizar nueve subagentes configurados. La inspección previa del entorno de OpenCode no mostró agentes personalizados definidos; solo estaban disponibles los subagentes genéricos `explore` y `general`.
+
+**Decisión:** se intentaron las nueve delegaciones sin eludir restricciones: primero los tres responsables en paralelo y después los seis trabajadores en paralelo para comprobar disponibilidad. Las nueve llamadas devolvieron `Unknown agent: <nombre>` sin crear sesiones. Conforme a la instrucción de continuar si un agente falla, el director realizó en solitario el diseño, la implementación, las pruebas y la documentación; no se sustituyeron por agentes genéricos no solicitados.
+
+**Consecuencias:**
+
+- No hubo jerarquía real de sesiones, modelos por agente, tokens, ejecución paralela efectiva ni aportaciones de los departamentos.
+- No existen horas de inicio y fin por agente: las respuestas de error no incluían timestamps. La única marca disponible es la captura del director antes de los intentos (`2026-12-16T09:38:56.436Z`).
+- Cualquier repetición futura requiere que los nueve agentes estén realmente configurados y verificar sus permisos y modelos gratuitos antes de delegar.

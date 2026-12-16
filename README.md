@@ -2,7 +2,7 @@
 
 Plataforma universal de orquestación multiagente, independiente del proveedor y con un objetivo de coste inicial cero.
 
-> **Estado:** Fase 0.2 — Motor de tareas en memoria completado. El proyecto todavía no integra proveedores reales ni persiste datos.
+> **Estado:** Fase 0.3 — `MockProvider` reutilizable completado. El proyecto todavía no integra proveedores reales ni persiste datos.
 
 ## Visión
 
@@ -20,7 +20,7 @@ La plataforma evolucionará hacia:
 
 La arquitectura completa y las fases previstas están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-## Estado actual (Fase 0.2)
+## Estado actual (Fase 0.3)
 
 Incluido:
 
@@ -29,8 +29,10 @@ Incluido:
 - Registros en memoria para tareas, agentes y proveedores.
 - Máquina de estados explícita y validada para tareas.
 - `TaskEngine` con ejecución de una tarea simultánea por instancia, cancelación cooperativa mediante `AbortSignal` y eventos de ciclo de vida.
+- `MockProvider` reutilizable, determinista, configurable y completamente offline: éxito, fallo controlado, excepciones simuladas, retrasos, cancelación cooperativa, escenario que ignora la cancelación y respuestas tardías.
+- Registro inmutable de invocaciones del `MockProvider` para pruebas.
 - Protección básica frente a mutaciones externas y aislamiento de errores en observadores.
-- Pruebas con el runner nativo `node:test` para registros, estados, motor, cancelación y eventos.
+- Pruebas con el runner nativo `node:test` para contratos, registros, estados, motor, eventos y `MockProvider`.
 - Documentación de arquitectura, roadmap y decisiones.
 - Cero dependencias de runtime.
 
@@ -38,7 +40,7 @@ No incluido todavía:
 
 - Persistencia en disco o SQLite, scheduler avanzado y cola persistente.
 - Orquestador automático o selección inteligente de proveedores/modelos.
-- Adaptadores de proveedores reales y `MockProvider` reutilizable (Fase 0.3).
+- Adaptadores de proveedores reales y FreeLLMAPI; el primer adaptador real requiere autorización expresa.
 - Bus de eventos general (se ampliará en fases posteriores).
 - Dashboard, MCP, memoria, permisos de runtime o métricas.
 - Publicación o licencia definitiva.
@@ -96,8 +98,11 @@ UniversalAgentOrchestrator/
 │   │   ├── task-registry.ts
 │   │   ├── task-state-machine.ts
 │   │   └── index.ts
+│   ├── adapters/           # Adaptadores offline
+│   │   ├── mock-provider.ts
+│   │   └── index.ts
 │   └── index.ts            # Punto de entrada público
-├── tests/                  # Pruebas de contratos, registros, estados, motor y eventos
+├── tests/                  # Pruebas de contratos, registros, estados, motor, eventos y MockProvider
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── DECISIONS.md
@@ -132,6 +137,29 @@ Todos los contratos son tipos puros: describen datos y límites, no implementan 
 - Los eventos se emiten en orden por tarea y los errores de los observadores quedan aislados.
 
 Los detalles de concurrencia, cancelación y límites están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/DECISIONS.md`](docs/DECISIONS.md).
+
+## MockProvider
+
+`MockProvider` implementa el contrato `Provider` sin red, créditos ni dependencias externas:
+
+```ts
+import { MockProvider } from "universal-agent-orchestrator";
+
+const provider = new MockProvider({
+  responses: [
+    { kind: "success", output: "resultado", delayMs: 10 },
+    { kind: "failure", code: "rate_limited", message: "Cuota", retryable: true },
+    { kind: "exception", message: "fallo simulado" },
+  ],
+  defaultResponse: { kind: "success" },
+});
+```
+
+- Las respuestas (`responses`) se consumen en orden y después se usa `defaultResponse`; sin configuración devuelve un éxito con salida `mock:<taskId>:<agentId>`.
+- `delayMs` simula latencia; `respectAbort: false` ignora la cancelación para probar respuestas tardías.
+- Por defecto respeta `AbortSignal` y devuelve un `TaskResult` cancelado.
+- `clock` es inyectable para timestamps deterministas y `invocations` expone un registro congelado de llamadas para pruebas.
+- Puede registrarse en `ProviderRegistry` y usarse con `TaskEngine` como cualquier otro proveedor.
 
 ## Principios
 

@@ -37,18 +37,23 @@ Entregables completados:
 
 Nota de alcance: el orquestador automático, el bus de eventos general y el `MockProvider` reutilizable se difirieron explícitamente; no forman parte de esta fase.
 
-## Fase 0.3 — MockProvider reutilizable y primer adaptador real (no autorizada)
+## Fase 0.3 — MockProvider reutilizable (completada; adaptador real no autorizado)
 
 **Objetivo:** consolidar un `MockProvider` reutilizable y, solo con autorización específica, evaluar un primer adaptador real gratuito o local.
 
-Alcance propuesto:
+Entregables completados:
 
-- `MockProvider` determinista y configurable (éxito, fallo, cancelación, respuestas controladas) sin red ni créditos.
-- Pruebas de integración reutilizables sobre el flujo `Task → Provider → TaskResult → Event`.
-- Evaluación de candidatos para el primer adaptador real: OpenCode, Codex CLI, Antigravity u otro proveedor autorizado.
+- `MockProvider` determinista y configurable (éxito, fallo, excepción, retraso, cancelación cooperativa, escenario que ignora `AbortSignal` y respuestas tardías) sin red, créditos ni dependencias.
+- Reloj inyectable y registro congelado de invocaciones para pruebas.
+- Pruebas unitarias e integración reutilizables sobre el flujo `Task → Provider → TaskResult → Event`.
+- Documentación actualizada.
+
+Pendiente y no autorizado:
+
+- Evaluación e integración de un primer adaptador real (OpenCode, Codex CLI, Antigravity u otro proveedor autorizado).
 - Requisitos previos para un adaptador real: autorización explícita, política de secretos y permisos, y manejo de timeouts, cancelación y cuota.
 
-**Criterio de salida:** `MockProvider` reutilizable probado; cualquier adaptador real solo tras autorización expresa y sin coste no autorizado.
+**Criterio de salida:** `MockProvider` reutilizable probado y `build`/`typecheck`/`test` en verde; cualquier adaptador real solo tras autorización expresa y sin coste no autorizado. El criterio del mock se cumple; la parte de adaptador real permanece fuera de alcance.
 
 ## Fase 0.4 — Permisos y seguridad (no autorizada)
 
