@@ -3,6 +3,15 @@ import type { ProviderId } from "./common.js";
 import type { Task } from "./task.js";
 import type { TaskResult } from "./task-result.js";
 
+/** Opciones cooperativas que el motor pasa al proveedor al ejecutar. */
+export interface ProviderExecuteOptions {
+  /**
+   * Señal de interrupción cooperativa. El proveedor puede ignorarla; en ese
+   * caso el motor seguirá esperando a que la ejecución externa termine.
+   */
+  readonly signal: AbortSignal;
+}
+
 /**
  * Contrato que debe implementar todo adaptador de proveedor.
  *
@@ -20,7 +29,12 @@ export interface Provider {
    *
    * Debe devolver un `TaskResult` normalizado, incluidos los fallos
    * controlados. Los errores de programación o de red irrecuperables pueden
-   * propagarse como excepciones.
+   * propagarse como excepciones. Las implementaciones pueden omitir el tercer
+   * parámetro si no soportan cancelación cooperativa.
    */
-  execute(task: Task, agent: Agent): Promise<TaskResult>;
+  execute(
+    task: Task,
+    agent: Agent,
+    options?: ProviderExecuteOptions,
+  ): Promise<TaskResult>;
 }

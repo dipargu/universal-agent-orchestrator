@@ -1,7 +1,13 @@
 import type { AgentId, IsoTimestamp, TaskId } from "./common.js";
 
 /** Estados posibles del ciclo de vida de una tarea. */
-export type TaskStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
+export type TaskStatus =
+  | "pending"
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
 
 /** Prioridad relativa usada por el futuro motor de tareas. */
 export type TaskPriority = "low" | "normal" | "high";

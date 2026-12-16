@@ -7,18 +7,19 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 - Proyecto: Universal Agent Orchestrator.
 - Objetivo: plataforma universal de orquestación multiagente, agnóstica de proveedor.
 - Entorno de referencia: Linux Mint, 2 vCPU, 8 GB RAM, Node.js 26, presupuesto inicial 0 €.
-- Fase actual: **0.1 — Fundación completada**. La Fase 0.2 requiere autorización explícita.
+- Fase actual: **0.2 — Motor de tareas en memoria completado**. La Fase 0.3 requiere autorización explícita.
 
 ## 2. Reglas de alcance
 
 Mientras no se autorice otra fase:
 
-- Trabajar solo en la fundación: contratos, tooling, documentación y pruebas.
-- No implementar dashboard, motor de tareas, MCP, memoria ni permisos de runtime.
-- No integrar proveedores externos ni instalar FreeLLMAPI.
+- Mantener la Fase 0.2 cerrada: núcleo en memoria, contratos, tooling, documentación y pruebas.
+- No implementar dashboard, MCP, persistencia/SQLite, memoria, permisos de runtime ni scheduler avanzado.
+- No integrar proveedores reales ni instalar FreeLLMAPI.
 - No solicitar claves API ni usar modelos o servicios de pago.
 - No acceder a otros proyectos ni modificar archivos fuera de este repositorio.
-- No usar `sudo`, instalar servicios globales ni crear subagentes sin autorización.
+- No usar `sudo` ni instalar servicios globales.
+- No crear subagentes sin autorización explícita y verificación de permisos técnicos y modelo gratuito efectivo.
 - No realizar commits ni pushes sin autorización explícita.
 - Solicitar autorización antes de instalar cualquier dependencia.
 
@@ -29,7 +30,7 @@ Mientras no se autorice otra fase:
 - Cero dependencias de runtime salvo autorización expresa.
 - Pruebas con `node:test` y `node:assert/strict`; evitar frameworks añadidos.
 - Código e identificadores en inglés; documentación en español.
-- Contratos en `src/contracts/`, sin lógica de negocio ni dependencias externas.
+- Contratos en `src/contracts/`, sin lógica de negocio ni dependencias externas. Núcleo en memoria en `src/core/`.
 - Timestamps en ISO 8601 UTC; identificadores como `string` opacos en esta fase.
 - Prohibido `any` implícito o explícito sin justificación; usar `unknown` en fronteras y validar.
 - Respetar `readonly` en los contratos: los datos que cruzan fronteras no se mutan.

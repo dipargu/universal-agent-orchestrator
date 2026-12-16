@@ -2,7 +2,7 @@
 
 Plataforma universal de orquestación multiagente, independiente del proveedor y con un objetivo de coste inicial cero.
 
-> **Estado:** Fase 0.1 — Fundación completada. El proyecto todavía no ejecuta tareas reales ni integra proveedores externos.
+> **Estado:** Fase 0.2 — Motor de tareas en memoria completado. El proyecto todavía no integra proveedores reales ni persiste datos.
 
 ## Visión
 
@@ -20,22 +20,27 @@ La plataforma evolucionará hacia:
 
 La arquitectura completa y las fases previstas están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-## Estado actual (Fase 0.1)
+## Estado actual (Fase 0.2)
 
 Incluido:
 
 - TypeScript estricto sobre Node.js con módulos ESM.
 - Contratos fundamentales: `Task`, `Agent`, `Provider`, `TaskResult` y `Event`.
-- Scripts de desarrollo, compilación, verificación de tipos y pruebas.
-- Pruebas con el runner nativo `node:test`.
+- Registros en memoria para tareas, agentes y proveedores.
+- Máquina de estados explícita y validada para tareas.
+- `TaskEngine` con ejecución de una tarea simultánea por instancia, cancelación cooperativa mediante `AbortSignal` y eventos de ciclo de vida.
+- Protección básica frente a mutaciones externas y aislamiento de errores en observadores.
+- Pruebas con el runner nativo `node:test` para registros, estados, motor, cancelación y eventos.
 - Documentación de arquitectura, roadmap y decisiones.
 - Cero dependencias de runtime.
 
 No incluido todavía:
 
-- Motor de tareas ni orquestador ejecutable.
-- Integraciones con proveedores.
-- Dashboard, MCP, memoria, permisos o métricas.
+- Persistencia en disco o SQLite, scheduler avanzado y cola persistente.
+- Orquestador automático o selección inteligente de proveedores/modelos.
+- Adaptadores de proveedores reales y `MockProvider` reutilizable (Fase 0.3).
+- Bus de eventos general (se ampliará en fases posteriores).
+- Dashboard, MCP, memoria, permisos de runtime o métricas.
 - Publicación o licencia definitiva.
 
 ## Requisitos
@@ -81,8 +86,18 @@ UniversalAgentOrchestrator/
 │   │   ├── task-result.ts
 │   │   ├── task.ts
 │   │   └── index.ts
+│   ├── core/               # Núcleo en memoria
+│   │   ├── agent-registry.ts
+│   │   ├── errors.ts
+│   │   ├── immutable.ts
+│   │   ├── provider-registry.ts
+│   │   ├── runtime.ts
+│   │   ├── task-engine.ts
+│   │   ├── task-registry.ts
+│   │   ├── task-state-machine.ts
+│   │   └── index.ts
 │   └── index.ts            # Punto de entrada público
-├── tests/                  # Pruebas de estructura y contratos
+├── tests/                  # Pruebas de contratos, registros, estados, motor y eventos
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── DECISIONS.md
@@ -97,13 +112,26 @@ UniversalAgentOrchestrator/
 
 | Contrato | Propósito |
 |---|---|
-| `Task` | Unidad de trabajo con estado, prioridad y jerarquía opcional. |
+| `Task` | Unidad de trabajo con estado (`pending`, `queued`, `running`, `succeeded`, `failed`, `cancelled`), prioridad y jerarquía opcional. |
 | `Agent` | Agente registrado, ligado a un proveedor, con rol y nivel de coste. |
-| `Provider` | Interfaz que deben implementar los adaptadores de proveedor. |
+| `Provider` | Interfaz que deben implementar los adaptadores; `execute(task, agent, options?)` recibe `AbortSignal` opcional. |
 | `TaskResult` | Resultado normalizado de una ejecución. |
-| `Event` | Evento inmutable del dominio para métricas y dashboard. |
+| `Event` | Evento inmutable del dominio para métricas y dashboard; incluye `task.queued`. |
 
 Todos los contratos son tipos puros: describen datos y límites, no implementan comportamiento. Las reglas de evolución están en [`docs/DECISIONS.md`](docs/DECISIONS.md).
+
+## Núcleo en memoria
+
+`TaskEngine` ejecuta tareas con dobles de proveedor locales y deterministas:
+
+- `createTask` crea la tarea en `pending`.
+- `queueTask` valida agente y proveedor, asigna el agente y pasa a `queued`.
+- `startTask` ejecuta como máximo una tarea simultánea por motor y devuelve el `TaskResult` normalizado.
+- `cancelTask` cancela antes o durante la ejecución; si el proveedor ignora el `AbortSignal`, el turno sigue ocupado hasta que su promesa termine.
+- Las transiciones inválidas, estados terminales y referencias inexistentes se rechazan.
+- Los eventos se emiten en orden por tarea y los errores de los observadores quedan aislados.
+
+Los detalles de concurrencia, cancelación y límites están en [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ## Principios
 

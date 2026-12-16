@@ -21,34 +21,34 @@ Entregables:
 
 **Criterio de salida:** `npm run build`, `npm run typecheck` y `npm test` pasan; no hay secretos ni integraciones.
 
-## Fase 0.2 — Núcleo en memoria (siguiente, no autorizada)
+## Fase 0.2 — Motor de tareas en memoria (completada)
 
-**Objetivo:** ejecutar tareas con agentes simulados dentro de un proceso.
+**Objetivo:** ejecutar tareas con agentes y proveedores simulados dentro de un proceso.
+
+Entregables completados:
+
+- Registros en memoria de tareas, agentes y proveedores con detección de duplicados y protección frente a mutaciones.
+- Máquina de estados de tareas con transiciones explícitas y estados terminales inmutables.
+- `TaskEngine` con una ejecución simultánea por instancia, cancelación cooperativa (`AbortSignal`) y gestión de errores.
+- Eventos mínimos de ciclo de vida con orden por tarea y aislamiento de observadores.
+- Pruebas automatizadas con dobles locales deterministas, sin red ni dependencias de runtime.
+
+**Criterio de salida:** `npm run build`, `npm run typecheck` y `npm test` pasan; flujo completo con proveedor de prueba, errores controlados y eventos verificados.
+
+Nota de alcance: el orquestador automático, el bus de eventos general y el `MockProvider` reutilizable se difirieron explícitamente; no forman parte de esta fase.
+
+## Fase 0.3 — MockProvider reutilizable y primer adaptador real (no autorizada)
+
+**Objetivo:** consolidar un `MockProvider` reutilizable y, solo con autorización específica, evaluar un primer adaptador real gratuito o local.
 
 Alcance propuesto:
 
-- Registro de agentes y proveedores en memoria.
-- Motor de tareas con transiciones de estado válidas.
-- Interfaz de orquestador y una implementación simple (selección por rol/tier).
-- Bus de eventos síncrono o asíncrono mínimo.
-- Adaptador de prueba (fake provider), sin red.
-- Pruebas de integración del flujo `Task → Provider → TaskResult → Event`.
+- `MockProvider` determinista y configurable (éxito, fallo, cancelación, respuestas controladas) sin red ni créditos.
+- Pruebas de integración reutilizables sobre el flujo `Task → Provider → TaskResult → Event`.
+- Evaluación de candidatos para el primer adaptador real: OpenCode, Codex CLI, Antigravity u otro proveedor autorizado.
+- Requisitos previos para un adaptador real: autorización explícita, política de secretos y permisos, y manejo de timeouts, cancelación y cuota.
 
-**Criterio de salida:** flujo completo con proveedor falso, errores controlados y eventos verificados; sin dependencias externas.
-
-## Fase 0.3 — Primer adaptador real (no autorizada)
-
-**Objetivo:** conectar un único proveedor autorizado, preferentemente gratuito y local.
-
-Candidatos a evaluar: OpenCode, Codex CLI, Antigravity u otro proveedor autorizado.
-
-Requisitos previos:
-
-- Autorización explícita del proveedor y del usuario.
-- Política de secretos y permisos definida.
-- Manejo de timeouts, cancelación y errores de cuota.
-
-**Criterio de salida:** una tarea real ejecutada de extremo a extremo con trazabilidad y sin coste no autorizado.
+**Criterio de salida:** `MockProvider` reutilizable probado; cualquier adaptador real solo tras autorización expresa y sin coste no autorizado.
 
 ## Fase 0.4 — Permisos y seguridad (no autorizada)
 

@@ -108,3 +108,107 @@ Estados: `propuesta`, `aceptada`, `reemplazada`.
 
 - Se evita una publicación accidental con términos ambiguos.
 - La decisión de licencia se tratará antes de la Fase 1.0.
+
+## ADR-008 — Estados y transiciones de tarea
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** el contrato inicial de `Task` tenía `pending`, `running`, `succeeded`, `failed` y `cancelled`, pero la Fase 0.2 exige una transición explícita `pending -> queued -> running` y un estado conceptual `completed`.
+
+**Decisión:** añadir `queued` a `TaskStatus` y usar `succeeded` como equivalente de `completed`. Transiciones permitidas: `pending -> queued`, `pending -> cancelled`, `queued -> running`, `queued -> cancelled`, `running -> succeeded`, `running -> failed`, `running -> cancelled`. Los estados terminales son inmutables; no se reabren tareas ni se implementan reintentos automáticos.
+
+**Consecuencias:**
+
+- Ampliación aditiva y compatible con los contratos previos.
+- Cualquier reintento futuro deberá ser explícito (nueva tarea o estado/registro dedicado).
+- La máquina de estados vive en `src/core/task-state-machine.ts` y es reutilizada por el registro y el motor.
+
+## ADR-009 — Registros en memoria e inmutabilidad defensiva
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** la fase no requiere persistencia y se necesita impedir mutaciones accidentales a través de referencias externas.
+
+**Decisión:** usar `Map` en memoria para tareas, agentes y proveedores. Las tareas y agentes se almacenan como objetos congelados y los metadatos planos (objetos/arrays) se clonan y congelan. Los proveedores se guardan por referencia para permitir su estado interno. Reloj e identificadores son inyectables. No hay persistencia en disco.
+
+**Consecuencias:**
+
+- Datos de tareas y agentes seguros frente a cambios externos accidentales.
+- Los valores no planos dentro de metadatos no se clonan en profundidad; se esperan datos serializables sencillos.
+- Los agentes pueden registrarse antes que sus proveedores; la referencia se valida al encolar y al iniciar.
+
+## ADR-010 — Concurrencia de una tarea por TaskEngine
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** se necesita una primera versión segura frente a carreras sin introducir un scheduler.
+
+**Decisión:** cada instancia de `TaskEngine` permite como máximo una ejecución activa. La comprobación y adquisición del turno ocurren de forma síncrona antes de cualquier `await`. Si se intenta iniciar otra tarea con una activa, se lanza `EngineBusyError` y la tarea solicitada permanece en `queued`. El turno se libera en un bloque `finally` tras finalizar o fallar la ejecución.
+
+**Consecuencias:**
+
+- No hay ejecuciones simultáneas accidentales dentro de un motor.
+- No existe cola automática ni planificación de prioridades todavía.
+- Escalar concurrencia requerirá revisar esta decisión.
+
+## ADR-011 — Cancelación lógica, AbortSignal y espera efectiva
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** cancelar una tarea no garantiza que un proveedor externo detenga su trabajo; una respuesta tardía no debe convertir una tarea cancelada en exitosa.
+
+**Decisión:** ampliar `Provider.execute` con un tercer parámetro opcional `ProviderExecuteOptions { signal: AbortSignal }` para interrupción cooperativa. `cancelTask` marca la tarea como `cancelled` de inmediato y, si está en ejecución, aborta la señal. El turno de concurrencia no se libera hasta que la promesa del proveedor se resuelve o rechaza, aunque el proveedor ignore la señal. Las respuestas o errores tardíos se ignoran y se conserva un resultado cancelado sintético al confirmarse el fin de la promesa. La cancelación repetida se rechaza. No se implementa timeout.
+
+**Consecuencias:**
+
+- La cancelación lógica no equivale a confirmación de parada externa.
+- Un proveedor que ignore la señal y nunca termine puede mantener el motor ocupado indefinidamente (limitación conocida).
+- Los proveedores existentes que implementan dos parámetros siguen siendo compatibles.
+
+## ADR-012 — Gestión de errores y resultados del proveedor
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** los proveedores pueden lanzar excepciones, rechazar promesas o devolver resultados inválidos.
+
+**Decisión:** las excepciones síncronas y promesas rechazadas se convierten en un `TaskResult` fallido con código `provider_error` y mensaje genérico, sin propagar ni mostrar detalles internos. Los resultados se validan en runtime (identificadores, estado, invariantes, timestamps UTC y uso opcional); los inválidos se convierten en fallo `invalid_result`. Los resultados válidos se normalizan y congelan antes de almacenarse. Los resultados del proveedor se tratan como datos, nunca como instrucciones ejecutables.
+
+**Consecuencias:**
+
+- El motor no se bloquea por fallos del proveedor y nunca expone secretos en errores generados por el núcleo.
+- Los detalles de errores lanzados por el proveedor se descartan deliberadamente.
+- El `getResult` conserva el resultado normalizado en memoria.
+
+## ADR-013 — Eventos mínimos y observadores aislados
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** se necesita observar el ciclo de vida sin desarrollar todavía un EventBus general.
+
+**Decisión:** añadir `task.queued` a `EventType` y emitir `task.created`, `task.queued`, `task.started`, `task.succeeded`, `task.failed` y `task.cancelled` mediante suscripción en `TaskEngine`. Los eventos se congelan, usan una cola interna para preservar el orden por tarea ante reentrada y cada observador se ejecuta dentro de `try/catch`; los rechazos asíncronos también se absorben. La desuscripción es idempotente. El payload mínimo contiene estado y estado anterior.
+
+**Consecuencias:**
+
+- Un observador defectuoso no corrompe el estado ni impide que otros reciban eventos.
+- Los eventos terminales no se duplican y no se emite éxito tras una cancelación.
+- El EventBus general queda para una fase posterior.
+
+## ADR-014 — Experimento de delegación multiagente de la Fase 0.2
+
+- **Fecha:** 2026-12-16
+- **Estado:** aceptada
+
+**Contexto:** se autorizó como máximo un subagente `explore` de solo lectura con modelo gratuito confirmado. La inspección efectiva de OpenCode 2.5.1 mostró que `explore` tiene permitidos `shell`, `webfetch`, `websearch` y `external_directory`, y no tiene un modelo propio configurado.
+
+**Decisión:** omitir la delegación al no poder garantizar los permisos técnicos exigidos ni confirmar un modelo gratuito propio del subagente. No se realizó ninguna solicitud al subagente. El agente principal realizó la revisión propia. No se construyó un sistema multiagente genérico en el producto.
+
+**Consecuencias:**
+
+- No hay métricas de tokens, duración ni hallazgos externos de esta delegación.
+- La limitación queda documentada; futuras delegaciones requerirán permisos técnicos verificables y modelo autorizado confirmado.

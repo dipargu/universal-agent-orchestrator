@@ -1,7 +1,7 @@
 /**
  * Punto de entrada público del paquete.
  *
- * La Fase 0.1 solo expone contratos. La implementación del núcleo se añadirá
- * en una fase autorizada.
+ * Expone los contratos type-only y el núcleo en memoria de la Fase 0.2.
  */
 export type * from "./contracts/index.js";
+export * from "./core/index.js";

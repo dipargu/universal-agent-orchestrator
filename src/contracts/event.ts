@@ -3,6 +3,7 @@ import type { AgentId, EventId, IsoTimestamp, TaskId } from "./common.js";
 /** Eventos del dominio que el núcleo emitirá y el dashboard consumirá. */
 export type EventType =
   | "task.created"
+  | "task.queued"
   | "task.started"
   | "task.succeeded"
   | "task.failed"
