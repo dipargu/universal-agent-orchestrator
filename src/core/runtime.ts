@@ -2,16 +2,12 @@ import { randomUUID } from "node:crypto";
 
 import type { IsoTimestamp, TokenUsage } from "../contracts/index.js";
 
-/** Reloj inyectable que devuelve instantes ISO 8601 UTC. */
 export type Clock = () => IsoTimestamp;
 
-/** Generador inyectable de identificadores opacos. */
 export type IdGenerator = () => string;
 
-/** Reloj del sistema en UTC. */
 export const systemClock: Clock = () => new Date().toISOString();
 
-/** Generador por defecto basado en UUID aleatorio. */
 export const defaultIdGenerator: IdGenerator = () => randomUUID();
 
 const ISO_UTC_PATTERN =
@@ -26,7 +22,7 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
-/** Comprueba que el valor es una cadena ISO 8601 UTC válida y existente en calendario. */
+/** Checks that the value is a valid ISO 8601 UTC calendar timestamp. */
 export function isIsoUtcTimestamp(value: unknown): value is IsoTimestamp {
   if (typeof value !== "string") {
     return false;
@@ -81,12 +77,11 @@ export function isIsoUtcTimestamp(value: unknown): value is IsoTimestamp {
   );
 }
 
-/** Comprueba si una clave de objeto es peligrosa para contaminación de prototipo. */
+// Reject prototype-pollution keys.
 export function isForbiddenKey(key: string): boolean {
   return FORBIDDEN_KEYS.has(key);
 }
 
-/** Comprueba que un valor es un objeto plano (sin arrays ni instancias de clase). */
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
@@ -95,7 +90,6 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return prototype === Object.prototype || prototype === null;
 }
 
-/** Valida que un valor sea un objeto plano. */
 export function assertPlainObject(
   value: unknown,
   label: string,
@@ -105,13 +99,12 @@ export function assertPlainObject(
   }
 }
 
-/** Resultado de leer una propiedad propia de datos sin invocar getters. */
 export type OwnDataPropertyRead =
   | { readonly present: false }
   | { readonly present: true; readonly valid: false }
   | { readonly present: true; readonly valid: true; readonly value: unknown };
 
-/** Lee una propiedad propia de datos sin ejecutar getters ni recorrer el prototipo. */
+// Read an own data property without invoking getters or walking the prototype.
 export function readOwnDataProperty(
   target: Record<string, unknown>,
   key: string,
@@ -126,10 +119,7 @@ export function readOwnDataProperty(
   return { present: true, valid: true, value: descriptor.value };
 }
 
-/**
- * Lee una propiedad de datos recorriendo la cadena de prototipos sin invocar
- * getters y rechazando cualquier descriptor accessor (propio o heredado).
- */
+// Walk the prototype chain to read a data property while rejecting own or inherited accessors.
 export function readSafeDataProperty(
   target: object,
   key: string,
@@ -154,7 +144,7 @@ export function readSafeDataProperty(
   return undefined;
 }
 
-/** Verifica que un objeto plano no contenga getters, símbolos ni claves peligrosas. */
+// Reject plain objects with symbol keys, forbidden keys, or accessor properties.
 export function assertSafePlainObject(
   value: unknown,
   label: string,
@@ -177,7 +167,6 @@ export function assertSafePlainObject(
   }
 }
 
-/** Comprueba que un valor es una cadena no vacía tras recortar espacios. */
 export function assertNonEmptyString(
   value: unknown,
   label: string,
@@ -187,7 +176,6 @@ export function assertNonEmptyString(
   }
 }
 
-/** Comprueba que un valor es un identificador seguro y compatible con políticas. */
 export function isValidIdentifier(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -197,7 +185,6 @@ export function isValidIdentifier(value: unknown): value is string {
   );
 }
 
-/** Valida un identificador opaco recibido en runtime. */
 export function assertValidIdentifier(
   value: unknown,
   label: string,
@@ -207,7 +194,6 @@ export function assertValidIdentifier(
   }
 }
 
-/** Valida que el reloj inyectado sea una función. */
 export function assertClock(
   value: unknown,
   label: string,
@@ -217,7 +203,6 @@ export function assertClock(
   }
 }
 
-/** Valida que el generador de identificadores inyectado sea una función. */
 export function assertIdGenerator(
   value: unknown,
   label: string,
@@ -227,7 +212,7 @@ export function assertIdGenerator(
   }
 }
 
-/** Invoca un reloj y valida formato ISO UTC y coherencia temporal mínima. */
+// Call the clock and enforce valid ISO UTC format and monotonic ordering.
 export function readClock(
   clock: Clock,
   label: string,
@@ -245,7 +230,6 @@ export function readClock(
   return value;
 }
 
-/** Invoca un generador de IDs y valida el identificador devuelto. */
 export function generateIdentifier(
   idGenerator: IdGenerator,
   label: string,
@@ -255,7 +239,6 @@ export function generateIdentifier(
   return value;
 }
 
-/** Valida y congela un objeto `TokenUsage` en runtime. */
 export function normalizeTokenUsage(value: unknown, label: string): TokenUsage {
   assertSafePlainObject(value, label);
   for (const key of Object.getOwnPropertyNames(value)) {

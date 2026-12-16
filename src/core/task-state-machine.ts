@@ -6,7 +6,6 @@ import {
   isIsoUtcTimestamp,
 } from "./runtime.js";
 
-/** Todos los estados válidos del ciclo de vida de una tarea. */
 export const TASK_STATUSES: readonly TaskStatus[] = Object.freeze([
   "pending",
   "queued",
@@ -16,7 +15,7 @@ export const TASK_STATUSES: readonly TaskStatus[] = Object.freeze([
   "cancelled",
 ]);
 
-/** Estados terminales: no admiten transiciones posteriores. */
+/** Terminal statuses cannot transition to any other status. */
 export const TERMINAL_TASK_STATUSES: readonly TaskStatus[] = Object.freeze([
   "succeeded",
   "failed",
@@ -37,7 +36,6 @@ const ALLOWED_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> =
     cancelled: allow(),
   });
 
-/** Comprueba en runtime si un valor es un estado de tarea conocido. */
 export function isTaskStatus(value: unknown): value is TaskStatus {
   return (
     typeof value === "string" &&
@@ -45,19 +43,16 @@ export function isTaskStatus(value: unknown): value is TaskStatus {
   );
 }
 
-/** Indica si el estado es terminal. */
 export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return TERMINAL_TASK_STATUSES.includes(status);
 }
 
-/** Devuelve las transiciones permitidas desde un estado. */
 export function getAllowedTaskTransitions(
   status: TaskStatus,
 ): readonly TaskStatus[] {
   return ALLOWED_TRANSITIONS[status];
 }
 
-/** Indica si la transición está permitida sin lanzar errores. */
 export function canTransitionTaskStatus(
   from: TaskStatus,
   to: TaskStatus,
@@ -65,7 +60,6 @@ export function canTransitionTaskStatus(
   return ALLOWED_TRANSITIONS[from].includes(to);
 }
 
-/** Valida una transición y lanza si no está permitida. */
 export function assertTaskTransition(
   from: TaskStatus,
   to: TaskStatus,
@@ -75,7 +69,6 @@ export function assertTaskTransition(
   }
 }
 
-/** Resultado inmutable de aplicar una transición válida. */
 export interface TaskStateTransition {
   readonly task: Task;
   readonly from: TaskStatus;
@@ -83,15 +76,11 @@ export interface TaskStateTransition {
   readonly timestamp: IsoTimestamp;
 }
 
-/** Campos mutables que pueden acompañar a una transición controlada. */
 export interface TaskTransitionOptions {
   readonly assignedAgentId?: AgentId;
 }
 
-/**
- * Aplica una transición validada y devuelve una copia congelada de la tarea.
- * Los estados terminales no admiten cambios.
- */
+/** Applies a validated transition and returns a frozen copy; leaves the original task unchanged. */
 export function transitionTask(
   task: Task,
   to: TaskStatus,

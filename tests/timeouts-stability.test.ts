@@ -139,13 +139,13 @@ describe("Fase 0.4-B3 — timeout configurable, diferenciación y limpieza de te
       id: "fake",
       clock: () => T0,
       responses: [
-        // 1. Timeout cooperativo
+        // 1. Cooperative timeout
         { kind: "success", output: "lento", delayMs: 200, respectAbort: true },
-        // 2. Cancelación cooperativa antes del timeout
+        // 2. Cooperative cancel before timeout
         { kind: "success", output: "cancelable", delayMs: 200, respectAbort: true },
-        // 3. Fallo controlado del proveedor
+        // 3. Controlled provider failure
         { kind: "failure", code: "rate_limited", message: "Cuota", retryable: true },
-        // 4. Excepción del proveedor
+        // 4. Provider exception
         { kind: "exception", message: "boom interno" },
       ],
     });
@@ -187,7 +187,7 @@ describe("Fase 0.4-B3 — timeout configurable, diferenciación y limpieza de te
     assert.equal(provider.invocations[0]?.aborted, true);
     assert.equal(engine.getExecutionState().phase, "idle");
 
-    // 2. Cancelación antes de expirar el timeout (sobrescrito a 150ms)
+    // 2. Cancel before timeout expires (overridden to 150ms)
     const tCancel = engine.createTask({ id: "t-cancel", description: "Cancelar" });
     engine.queueTask(tCancel.id, BASE_AGENT.id);
     const cancelPromise = engine.startTask(tCancel.id, { timeoutMs: 150 });
@@ -206,7 +206,7 @@ describe("Fase 0.4-B3 — timeout configurable, diferenciación y limpieza de te
     assert.equal(cancelTerminal[0]?.type, "task.cancelled");
     assert.equal(cancelTerminal[0]?.payload.reason, "cancelled");
 
-    // 3. Fallo controlado del proveedor
+    // 3. Controlled provider failure
     const tFail = engine.createTask({ id: "t-fail", description: "Fallo controlado" });
     engine.queueTask(tFail.id, BASE_AGENT.id);
     const rFail = await engine.startTask(tFail.id);
@@ -218,7 +218,7 @@ describe("Fase 0.4-B3 — timeout configurable, diferenciación y limpieza de te
     assert.equal(failTerminal?.payload.reason, "provider_failure");
     assert.equal(failTerminal?.payload.errorCode, "rate_limited");
 
-    // 4. Excepción del proveedor
+    // 4. Provider exception
     const tErr = engine.createTask({ id: "t-err", description: "Excepción" });
     engine.queueTask(tErr.id, BASE_AGENT.id);
     const rErr = await engine.startTask(tErr.id);
@@ -269,7 +269,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
     assert.equal(timedOut.status, "failed");
     assert.equal(timedOut.error?.code, "execution_timeout");
 
-    // Finalización lógica alcanzada, pero detención efectiva pendiente -> draining.
+    // Logically finished, but provider has not settled yet -> draining.
     const drainingState = engine.getExecutionState();
     assert.equal(drainingState.phase, "draining");
     assert.equal(drainingState.busy, true);
@@ -280,12 +280,12 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
     assert.equal(drainingState.orphanedExecutions, 0);
     assert.equal(Object.isFrozen(drainingState), true);
 
-    // No se libera capacidad prematuramente.
+    // Slot must stay busy while draining.
     await assert.rejects(() => engine.startTask(second.id), EngineBusyError);
     assert.equal(engine.getTask(second.id)?.status, "queued");
     assert.equal(calls, 1);
 
-    // El proveedor responde tarde -> se ignora el resultado y ahora sí se libera la capacidad.
+    // Ignore late provider result and release the slot once it settles.
     gate.resolve(validSuccess(first.id, "tardio-ignorado"));
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 10);
@@ -309,7 +309,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
     assert.equal(idleState.busy, false);
     assert.equal(idleState.providerSettled, true);
 
-    // Ahora la siguiente tarea ejecuta normalmente.
+    // Next task can run once the slot is free.
     const nextResult = await engine.startTask(second.id);
     assert.equal(nextResult.status, "succeeded");
     assert.equal(nextResult.output, "segunda-ok");
@@ -412,7 +412,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
     engine.registerProvider(HOST_SUBJECT, provider);
     engine.registerAgent(HOST_SUBJECT, BASE_AGENT);
 
-    // Deny-by-default en getExecutionState y recoverExecutionSlot.
+    // Deny by default for getExecutionState and recoverExecutionSlot.
     assert.throws(
       () => engine.getExecutionState(OTHER_AGENT_SUBJECT),
       PermissionDeniedError,
@@ -422,7 +422,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
       PermissionDeniedError,
     );
 
-    // Recuperar en idle es un no-op seguro.
+    // Recovering while idle is a safe no-op.
     const noopRecovery = engine.recoverExecutionSlot(operator);
     assert.deepEqual(noopRecovery, {
       recovered: false,
@@ -430,7 +430,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
       orphanedExecutions: 0,
     });
 
-    // No se permite recuperar mientras una tarea está activamente en running.
+    // Reject recovery while a task is actively running.
     const tActive = engine.createTask(HOST_SUBJECT, {
       id: "t-active",
       description: "Activa",
@@ -447,7 +447,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
     activeGate.resolve(validSuccess(tActive.id, "activa-ok"));
     assert.equal((await activeExec).status, "succeeded");
 
-    // Proveedor colgado tras timeout -> draining -> recuperación autorizada.
+    // Hung provider after timeout -> draining -> authorized recovery.
     const tHung = engine.createTask(HOST_SUBJECT, {
       id: "t-hung",
       description: "Colgada",
@@ -467,7 +467,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
     });
     assert.equal(Object.isFrozen(recovered), true);
 
-    // El motor vuelve a idle con 1 ejecución huérfana rastreada y acepta nuevas tareas.
+    // Engine returns to idle with 1 tracked orphaned execution and accepts new tasks.
     assert.equal(engine.getExecutionState(operator).phase, "idle");
     assert.equal(engine.getExecutionState(operator).orphanedExecutions, 1);
 
@@ -480,7 +480,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
     assert.equal(nextResult.status, "succeeded");
     assert.equal(nextResult.output, "recuperado-ok");
 
-    // Si la promesa huérfana se resuelve más tarde, se ignora y se limpia del contador.
+    // Late settlement of the orphaned promise is ignored and decrements the counter.
     hungGate.resolve(validSuccess(tHung.id, "huérfano-tardío"));
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 10);
@@ -491,7 +491,7 @@ describe("Fase 0.4-B3 — capacidad en draining, resultados tardíos y recuperac
       "execution_timeout",
     );
 
-    // Auditoría registró tanto los deny como el allow de system.recover con sujetos opacos distintos.
+    // Audit log recorded both denied and allowed system.recover calls with distinct opaque subjects.
     const audit = engine.auditLog.list(operator);
     const deniedRecover = audit.find(
       (entry) =>
@@ -559,8 +559,7 @@ describe("Fase 0.4-B3 — estabilidad ante fallos de clock e idGenerator durante
     const engine = new HostTaskEngine({
       clock: () => {
         clockCalls += 1;
-        // 1: createTask, 2: task.created, 3: queueTask, 4: task.queued,
-        // 5: startTask startedAt, 6: transition running -> a partir de aquí falla.
+        // Calls 1-6: createTask, task.created, queueTask, task.queued, startedAt, running -> fail after this.
         if (clockCalls <= 6) {
           return T1;
         }
@@ -610,7 +609,7 @@ describe("Fase 0.4-B3 — estabilidad ante fallos de clock e idGenerator durante
       clock: () => T0,
       idGenerator: () => {
         idCalls += 1;
-        // 1: event task.created, 2: event task.queued -> a partir de ahí falla.
+        // Calls 1-2: task.created, task.queued -> fail after this.
         if (idCalls <= 2) {
           return `evt-${idCalls}`;
         }
@@ -646,7 +645,7 @@ describe("Fase 0.4-B3 — estabilidad ante fallos de clock e idGenerator durante
     assert.equal(events.at(-1)?.type, "task.succeeded");
     assert.match(events.at(-1)?.id ?? "", /^evt-fallback-\d+$/);
 
-    // Fuera de una ejecución activa, idGenerator inválido sigue rechazando (preserva 0.4-B1).
+    // Outside an active execution, an invalid idGenerator still throws.
     assert.throws(
       () => engine.createTask({ description: "Debe seguir rechazando fuera de ejecución" }),
       TypeError,
@@ -737,7 +736,7 @@ describe("Fase 0.4-B3 — redacción centralizada de secretos y límite de tama�
     }
     assert.ok(redacted.includes(REDACTED_PLACEHOLDER));
 
-    // Texto normal sin secretos permanece intacto.
+    // Normal text without secrets stays unchanged.
     assert.equal(
       redactSecrets("mock:task-1:agent-1 — resultado correcto"),
       "mock:task-1:agent-1 — resultado correcto",
@@ -766,7 +765,7 @@ describe("Fase 0.4-B3 — redacción centralizada de secretos y límite de tama�
       clock: () => T0,
     });
 
-    // Valida límites en constructor.
+    // Reject invalid limits in constructor.
     for (const bad of [0, -1, 1.5, MAX_OUTPUT_LENGTH_LIMIT + 1, "50"]) {
       assert.throws(
         () => new TaskEngine({ permissions, maxOutputLength: bad as number }),
@@ -788,19 +787,19 @@ describe("Fase 0.4-B3 — redacción centralizada de secretos y límite de tama�
       id: "fake",
       clock: () => T0,
       responses: [
-        // 1. Salida con secreto y longitud superior al límite
+        // 1. Output with secret exceeding max length
         {
           kind: "success",
           output: `ok key=sk-proj-1234567890abcdefghij123456 ${"x".repeat(200)}`,
         },
-        // 2. Fallo controlado con secreto en mensaje y longitud superior al límite
+        // 2. Controlled failure with secret in message exceeding max length
         {
           kind: "failure",
           code: "auth_error",
           message: `Denied Bearer mysecrettokenvalue1234567890 ${"y".repeat(200)}`,
           retryable: false,
         },
-        // 3. Fallo controlado con secreto en el propio código
+        // 3. Controlled failure with secret in error code
         {
           kind: "failure",
           code: "ghp_1234567890abcdefghij1234567890",
@@ -818,7 +817,7 @@ describe("Fase 0.4-B3 — redacción centralizada de secretos y límite de tama�
     engine.registerProvider(provider);
     engine.registerAgent(BASE_AGENT);
 
-    // 1. Output redactado y truncado
+    // 1. Redacted and truncated output
     const t1 = engine.createTask({ id: "t-out", description: "Salida grande" });
     engine.queueTask(t1.id, BASE_AGENT.id);
     const r1 = await engine.startTask(t1.id);
@@ -829,7 +828,7 @@ describe("Fase 0.4-B3 — redacción centralizada de secretos y límite de tama�
     assert.ok(r1.output.includes(REDACTED_PLACEHOLDER));
     assert.ok(r1.output.endsWith(TRUNCATED_SUFFIX));
 
-    // 2. Error redactado y truncado
+    // 2. Redacted and truncated error message
     const t2 = engine.createTask({ id: "t-err-msg", description: "Error grande" });
     engine.queueTask(t2.id, BASE_AGENT.id);
     const r2 = await engine.startTask(t2.id);
@@ -841,7 +840,7 @@ describe("Fase 0.4-B3 — redacción centralizada de secretos y límite de tama�
     assert.ok(r2.error.message.includes(REDACTED_PLACEHOLDER));
     assert.ok(r2.error.message.endsWith(TRUNCATED_SUFFIX));
 
-    // 3. Código con secreto normalizado
+    // 3. Normalized error code with secret
     const t3 = engine.createTask({ id: "t-err-code", description: "Código secreto" });
     engine.queueTask(t3.id, BASE_AGENT.id);
     const r3 = await engine.startTask(t3.id);

@@ -1,9 +1,4 @@
-/**
- * Punto de entrada público del paquete.
- *
- * Expone los contratos type-only, el núcleo en memoria y los adaptadores
- * offline disponibles.
- */
+// Public entry point for contracts, core runtime, and offline adapters.
 export type * from "./contracts/index.js";
 export * from "./core/index.js";
 export * from "./adapters/index.js";

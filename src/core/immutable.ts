@@ -1,6 +1,5 @@
 import { assertPlainObject, isForbiddenKey } from "./runtime.js";
 
-/** Profundidad máxima permitida al clonar estructuras inmutables. */
 export const MAX_IMMUTABLE_DEPTH = 32;
 
 const MAX_IMMUTABLE_NODES = 10_000;
@@ -9,12 +8,7 @@ interface CloneBudget {
   nodes: number;
 }
 
-/**
- * Clona datos planos (objetos planos, arrays y primitivos seguros) y los
- * congela para evitar mutaciones externas. Rechaza claves peligrosas,
- * getters/setters, símbolos, valores no planos, referencias circulares y
- * profundidad excesiva.
- */
+// Deep-clone and freeze plain data while rejecting accessors, symbols, cycles, and forbidden keys.
 function cloneValue(
   value: unknown,
   ancestors: Set<object>,
@@ -141,12 +135,11 @@ function cloneValue(
   }
 }
 
-/** Devuelve una copia inmutable de un valor plano validado. */
+/** Returns a deeply frozen copy of validated plain data. */
 export function cloneImmutable<T>(value: T): T {
   return cloneValue(value, new Set<object>(), 0, { nodes: 0 }) as T;
 }
 
-/** Valida que los metadatos sean un objeto plano y devuelve una copia congelada. */
 export function cloneMetadata(
   value: unknown,
   label: string,

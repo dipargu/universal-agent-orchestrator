@@ -178,7 +178,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       metadata: { secretField: "EXPLICIT_DENY_META" },
     });
 
-    // Negativo: sujeto sin task.read puede encolar y cancelar, pero no recibe campos confidenciales.
+    // Subject without task.read can queue/cancel but gets redacted task fields.
     const queuedRedacted = engine.queueTask(opOnly, "secret-1", BASE_AGENT.id);
     assert.equal(Object.isFrozen(queuedRedacted), true);
     assert.equal(queuedRedacted.id, "secret-1");
@@ -194,7 +194,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     assert.equal(queuedJson.includes(parent.id), false);
     assert.equal(queuedJson.includes(BASE_AGENT.id), false);
 
-    // Internamente la tarea sí se actualizó con todos sus datos intactos para lectores autorizados.
+    // Stored task remains intact for authorized readers.
     const hostViewQueued = engine.getTask(HOST_SUBJECT, "secret-1");
     assert.equal(hostViewQueued?.status, "queued");
     assert.equal(hostViewQueued?.description, "TOP_SECRET_TASK_DESCRIPTION");
@@ -210,7 +210,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     assert.equal(cancelledRedacted.metadata, undefined);
     assert.equal(JSON.stringify(cancelledRedacted).includes("TOP_SECRET"), false);
 
-    // Positivo: sujeto con task.read recibe la tarea completa en queueTask y cancelTask.
+    // Subject with task.read receives full task data from queueTask and cancelTask.
     const queuedFull = engine.queueTask(selective, "public-1", BASE_AGENT.id);
     assert.equal(queuedFull.description, "PUBLIC_TASK_DESCRIPTION");
     assert.equal(queuedFull.priority, "low");
@@ -223,7 +223,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     assert.equal(cancelledFull.status, "cancelled");
     assert.equal(cancelledFull.assignedAgentId, BASE_AGENT.id);
 
-    // Negativo con deny explícito sobre task.read: queueTask/cancelTask redactan la respuesta.
+    // Explicit deny on task.read redacts queueTask/cancelTask responses.
     const deniedReadQueued = engine.queueTask(selective, "secret-2", BASE_AGENT.id);
     assert.equal(deniedReadQueued.status, "queued");
     assert.equal(deniedReadQueued.description, REDACTED_PLACEHOLDER);
@@ -310,7 +310,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       engine.queueTask(HOST_SUBJECT, id, BASE_AGENT.id);
     };
 
-    // 1. Éxito sin result.read (incluso teniendo task.read y mutando el Subject durante la espera).
+    // 1. Success without result.read (even with task.read and Subject mutated while running).
     makeQueued("t-ok");
     const mutableStarter: { id: string; kind: "operator" | "system" } = {
       id: starterOnly.id,
@@ -334,12 +334,12 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       JSON.stringify(okRedacted).includes("CONFIDENTIAL_SUCCESS_OUTPUT"),
       false,
     );
-    // El resultado completo sigue disponible para sujetos con result.read.
+    // Full result remains available to callers with result.read.
     const hostOk = engine.getResult(HOST_SUBJECT, "t-ok");
     assert.equal(hostOk?.output, "CONFIDENTIAL_SUCCESS_OUTPUT");
     assert.deepEqual(hostOk?.usage, { inputTokens: 100, outputTokens: 50 });
 
-    // 2. Fallo del proveedor sin result.read -> error redactado, invariantes preservadas.
+    // 2. Provider failure without result.read -> redacted error, invariants kept.
     makeQueued("t-fail");
     const failRedacted = await engine.startTask(starterOnly, "t-fail");
     assert.equal(failRedacted.status, "failed");
@@ -360,7 +360,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       "secret_provider_code",
     );
 
-    // 3. Timeout sin result.read -> tampoco filtra detalles del error.
+    // 3. Timeout without result.read -> error details redacted.
     makeQueued("t-timeout");
     const timeoutRedacted = await engine.startTask(starterOnly, "t-timeout");
     assert.equal(timeoutRedacted.status, "failed");
@@ -371,7 +371,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       "execution_timeout",
     );
 
-    // 4. Cancelación sin result.read -> agentId y timestamps redactados.
+    // 4. Cancellation without result.read -> agentId and timestamps redacted.
     makeQueued("t-cancel");
     const cancelPromise = engine.startTask(starterOnly, "t-cancel", {
       timeoutMs: 2_000,
@@ -383,7 +383,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     assert.equal(cancelRedacted.output, null);
     assert.equal(cancelRedacted.error, null);
 
-    // 4b. Cancelación reentrante durante task.started sin result.read -> también redactada.
+    // 4b. Reentrant cancellation during task.started without result.read -> also redacted.
     makeQueued("t-reentrant-cancel");
     let reentrantTriggered = false;
     const unsubscribe = engine.subscribe(HOST_SUBJECT, (event) => {
@@ -405,7 +405,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     assert.equal(reentrantRedacted.agentId, REDACTED_PLACEHOLDER);
     assert.equal(reentrantRedacted.startedAt, REDACTED_EPOCH);
 
-    // 5. Positivo: sujeto con task.start y result.read recibe el resultado íntegro.
+    // 5. Subject with task.start and result.read receives the full result.
     makeQueued("public-full");
     const fullResult = await engine.startTask(starterWithRead, "public-full");
     assert.equal(fullResult.output, "FULL_VISIBLE_OUTPUT");
@@ -413,7 +413,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     assert.deepEqual(fullResult.usage, { inputTokens: 10, outputTokens: 5 });
     assert.equal(fullResult, engine.getResult(starterWithRead, "public-full"));
 
-    // 6. Negativo: deny explícito sobre result.read redacta la respuesta de startTask.
+    // 6. Explicit deny on result.read redacts startTask response.
     makeQueued("secret-denied-result");
     const deniedResult = await engine.startTask(
       starterWithRead,
@@ -482,7 +482,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       enabled: true,
     });
 
-    // 1. EngineBusyError: no filtra activeTaskId sin task.read sobre la tarea activa.
+    // 1. EngineBusyError hides activeTaskId without task.read on the active task.
     engine.createTask(HOST_SUBJECT, {
       id: "task-secret-running",
       description: "Ejecución confidencial",
@@ -518,7 +518,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     gate.resolve(validSuccess("task-secret-running"));
     await activeExec;
 
-    // 2. InvalidTaskTransitionError: no filtra el estado actual (`from`) sin task.read.
+    // 2. InvalidTaskTransitionError hides current status (`from`) without task.read.
     assert.throws(
       () => engine.queueTask(opWithoutRead, "task-secret-running", BASE_AGENT.id),
       (error: unknown) => {
@@ -550,7 +550,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       },
     );
 
-    // Con task.read sí expone el estado origen.
+    // Exposes previous status when caller has task.read.
     assert.throws(
       () => engine.cancelTask(opWithRead, "task-secret-running"),
       (error: unknown) =>
@@ -559,7 +559,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
         error.to === "cancelled",
     );
 
-    // 3. UnknownProviderError / UnknownAgentError / AgentDisabledError en queueTask.
+    // 3. UnknownProviderError, UnknownAgentError, and AgentDisabledError in queueTask.
     engine.createTask(HOST_SUBJECT, { id: "t-pending", description: "Pendiente" });
     assert.throws(
       () => engine.queueTask(opWithoutRead, "t-pending", "agent-missing-prov"),
@@ -592,7 +592,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       },
     );
 
-    // Con permisos de lectura sí incluye los identificadores.
+    // Includes IDs when caller has read permissions.
     assert.throws(
       () => engine.queueTask(opWithRead, "t-pending", "agent-missing-prov"),
       (error: unknown) =>
@@ -693,7 +693,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       timeoutMs: 20,
     });
 
-    // getExecutionState sin task.read omite taskId; con task.read (HOST) lo incluye.
+    // getExecutionState omits taskId without task.read and includes it with task.read.
     const blindState = engine.getExecutionState(sysReadOnly);
     assert.equal(blindState.phase, "running");
     assert.equal(blindState.busy, true);
@@ -703,7 +703,7 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
       "secret-exec-task",
     );
 
-    // recoverExecutionSlot sin system.read ni task.read no filtra activeTaskId al rechazar en running.
+    // recoverExecutionSlot hides activeTaskId when rejecting in running without system.read or task.read.
     assert.throws(
       () => engine.recoverExecutionSlot(sysRecoverOnly),
       (error: unknown) => {
@@ -718,14 +718,14 @@ describe("Fase 0.4-B4 — separación de permisos de operación y lectura en res
     assert.equal(engine.getExecutionState(sysReadOnly).phase, "draining");
     assert.equal(engine.getExecutionState(sysReadOnly).taskId, undefined);
 
-    // Recuperar en draining sin system.read ni task.read omite abandonedTaskId.
+    // Recovering in draining without system.read or task.read omits abandonedTaskId.
     const blindRecovery = engine.recoverExecutionSlot(sysRecoverOnly);
     assert.equal(blindRecovery.recovered, true);
     assert.equal(blindRecovery.previousPhase, "draining");
     assert.equal(blindRecovery.abandonedTaskId, undefined);
     assert.equal(blindRecovery.orphanedExecutions, 1);
 
-    // Eventos de fallo: errorCode se omite a suscriptores sin result.read y se entrega a quienes sí lo tienen.
+    // Failure events omit errorCode for subscribers without result.read.
     engine.createTask(HOST_SUBJECT, {
       id: "t-failed-event",
       description: "Fallo con código",
@@ -765,7 +765,7 @@ describe("Fase 0.4-B4 — identidad de recurso consistente en autorización y re
       },
     ]);
 
-    // 1. Getter heredado en prototipo para id, name y execute -> rechazado sin ejecutarse.
+    // 1. Inherited prototype getters for id, name, and execute are rejected without invoking them.
     let inheritedIdGetterCalled = false;
     const idProto = {};
     Object.defineProperty(idProto, "id", {
@@ -835,7 +835,7 @@ describe("Fase 0.4-B4 — identidad de recurso consistente en autorización y re
     );
     assert.equal(inheritedExecGetterCalled, false);
 
-    // 2. Proxy TOCTOU que cambia el descriptor de `id` entre lecturas: solo se lee una vez.
+    // 2. TOCTOU Proxy that mutates `id` across reads is read only once.
     let idDescriptorReads = 0;
     const toctouProvider = new Proxy(
       {
@@ -877,7 +877,7 @@ describe("Fase 0.4-B4 — identidad de recurso consistente en autorización y re
       { id: "allowed-toctou", name: "Proveedor TOCTOU" },
     );
 
-    // 3. Proxy cuyo descriptor reporta un ID no autorizado aunque el trap `get` devuelva uno permitido.
+    // 3. Proxy whose descriptor reports an unauthorized ID even if the `get` trap returns an allowed one.
     const lyingGetProvider = new Proxy(
       {
         id: "forbidden-secret",
@@ -934,7 +934,7 @@ describe("Fase 0.4-B4 — identidad de recurso consistente en autorización y re
       },
     ]);
 
-    // Mutar provider.id y provider.name tras el registro no altera el registro ni las vistas.
+    // Mutating provider.id or provider.name after registration does not affect the registry or views.
     const mutableProvider: {
       id: string;
       name: string;
@@ -960,7 +960,7 @@ describe("Fase 0.4-B4 — identidad de recurso consistente en autorización y re
       false,
     );
 
-    // Consistencia TOCTOU en registerAgent con Proxy.
+    // TOCTOU consistency in registerAgent with a Proxy.
     let agentIdReads = 0;
     const proxyAgent = new Proxy(
       {
@@ -990,7 +990,7 @@ describe("Fase 0.4-B4 — identidad de recurso consistente en autorización y re
     assert.equal(storedAgent.id, "allowed-agent");
     assert.equal(engine.agentRegistry.has(HOST_SUBJECT, "forbidden-agent"), false);
 
-    // Consistencia TOCTOU en createTask con Proxy.
+    // TOCTOU consistency in createTask with a Proxy.
     let taskIdReads = 0;
     const proxyTaskReq = new Proxy(
       {
@@ -1210,7 +1210,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     const snapshot = engine.auditLog.snapshot(AUDITOR_SUBJECT);
     const serialized = JSON.stringify(snapshot);
 
-    // Ningún identificador confidencial arbitrario (ni fragmentos) debe conservarse en auditoría.
+    // No raw private IDs or fragments may appear in the audit log.
     for (const sensitive of [
       confidentialSubject.id,
       "ana.perez",
@@ -1229,8 +1229,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
       );
     }
 
-    // Trazabilidad preservada: el mismo sujeto, la misma entidad (task y result) y la misma política
-    // comparten referencias opacas estables dentro de la instancia.
+    // Keep traceability: same subject, entity (task/result), and policy share stable opaque refs within the instance.
     const taskReadAllow = snapshot.entries.find(
       (entry) =>
         entry.subjectKind === "operator" &&
@@ -1261,7 +1260,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     assert.equal(taskReadAllow.policyId, resultReadAllow.policyId);
     assert.equal(taskReadDeny.policyId, undefined);
 
-    // Clave efímera por instancia: dos registros distintos no producen el mismo digest para el mismo ID.
+    // Ephemeral per-instance key: two logs produce different digests for the same ID.
     const logA = new PermissionAuditLog();
     const logB = new PermissionAuditLog();
     const sampleDecision: PermissionDecision = {
@@ -1285,10 +1284,10 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
   it("distingue el alcance por operación y evita colisiones con identificadores all/new/singleton (0.4-B6)", async () => {
     const engine = createFixture([]);
 
-    // 1. Creación sin id explícito -> singleton "new".
+    // 1. Create without explicit ID -> singleton "new".
     engine.createTask(HOST_SUBJECT, { description: "Autogenerada sin id" });
 
-    // 2. Entidades cuyos IDs colisionan con identificadores predefinidos ("all", "new", "execution", "permissions", "task").
+    // 2. Entity IDs colliding with reserved names ("all", "new", "execution", "permissions", "task").
     engine.registerProvider(HOST_SUBJECT, {
       id: "all",
       name: "Proveedor llamado all",
@@ -1337,7 +1336,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     const entries = engine.auditLog.list(AUDITOR_SUBJECT);
     const opaqueEntityPattern = /^opaque:entity:[0-9a-f]{16}$/;
 
-    // Colecciones y singletons predefinidos se clasifican correctamente y conservan su identificador seguro.
+    // Reserved collection and singleton operations keep their predefined safe IDs.
     for (const [action, expectedId] of [
       ["provider.list", "all"],
       ["agent.list", "all"],
@@ -1362,7 +1361,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
       assert.equal(entry.resource.id, expectedId);
     }
 
-    // Ninguna operación de entidad almacena "all", "new", "execution", "permissions" ni "task" en claro.
+    // Entity operations never store reserved names in plaintext.
     const entityEntries = entries.filter(
       (entry) =>
         entry.action !== "provider.list" &&
@@ -1387,7 +1386,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
       );
     }
 
-    // Correlación exacta task <-> result para las tareas con id "all" y "new".
+    // Exact task <-> result correlation for tasks named "all" and "new".
     const taskEntityCreates = entries.filter(
       (entry) => entry.action === "task.create" && entry.resourceScope === "entity",
     );
@@ -1416,7 +1415,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     assert.notEqual(allCreate.resource.id, newCreate.resource.id);
     assert.notEqual(newCreate.resource.id, execCreate.resource.id);
 
-    // Validación estricta directa en PermissionAuditLog.record frente a alcances/tipos incompatibles.
+    // Direct validation in PermissionAuditLog.record against mismatched scopes or types.
     const log = new PermissionAuditLog();
     const makeDecision = (
       action: string,
@@ -1434,7 +1433,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
       evaluatedAt: T0,
     });
 
-    // Positivo directo: task.read sobre "all" y "new" siempre produce entity opaco.
+    // task.read on "all" and "new" always produces an opaque entity ref.
     const directReadAll = log.record(makeDecision("task.read", "task", "all"), "operator");
     const directResultAll = log.record(
       makeDecision("result.read", "result", "all"),
@@ -1453,7 +1452,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     assert.equal(directCreateExplicitNew.resourceScope, "entity");
     assert.equal(directReadNew.resource.id, directCreateExplicitNew.resource.id);
 
-    // Negativo directo: rechaza alcances, tipos o identificadores predefinidos incoherentes.
+    // Reject inconsistent scopes, types, or reserved IDs.
     const invalidScopeCases: Array<() => unknown> = [
       () => log.record(makeDecision("task.read", "task", "all"), "operator", "collection"),
       () => log.record(makeDecision("task.read", "task", "new"), "operator", "singleton"),
@@ -1498,20 +1497,20 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
     assert.equal(recorded.resourceScope, "entity");
 
     const invalidCases: Array<() => unknown> = [
-      // Acción no predefinida
+      // Unknown action
       () =>
         log.record({ ...validDecision, action: "custom.unknown" }, "operator"),
-      // Tipo de sujeto inválido
+      // Invalid subjectKind
       () => log.record(validDecision, "admin" as never),
-      // Tipo de recurso inválido
+      // Invalid resource type
       () =>
         log.record(
           { ...validDecision, resource: { type: "secret" as never, id: "x" } },
           "operator",
         ),
-      // Efecto incoherente con allowed
+      // Effect does not match allowed
       () => log.record({ ...validDecision, allowed: false }, "operator"),
-      // Allow con reasonCode incorrecto
+      // Allow with wrong reasonCode
       () =>
         log.record(
           {
@@ -1526,7 +1525,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
           },
           "operator",
         ),
-      // default-deny con policyId
+      // default-deny with policyId
       () =>
         log.record(
           {
@@ -1538,7 +1537,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
           },
           "operator",
         ),
-      // explicit-allow sin policyId
+      // explicit-allow without policyId
       () =>
         log.record(
           {
@@ -1553,7 +1552,7 @@ describe("Fase 0.4-B4 — minimización de datos y categorías seguras predefini
           },
           "operator",
         ),
-      // Timestamp no ISO UTC
+      // Non-ISO UTC timestamp
       () => log.record({ ...validDecision, evaluatedAt: "not-a-date" }, "operator"),
     ];
 

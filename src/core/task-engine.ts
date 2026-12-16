@@ -75,15 +75,11 @@ import {
 import { TaskRegistry, type TaskTransitionUpdate } from "./task-registry.js";
 import { canTransitionTaskStatus } from "./task-state-machine.js";
 
-/** Timeout por defecto de ejecución en milisegundos (60 segundos). */
 export const DEFAULT_EXECUTION_TIMEOUT_MS = 60_000;
 
-/** Límite superior configurable para el timeout de ejecución (24 horas). */
 export const MAX_EXECUTION_TIMEOUT_MS = 86_400_000;
 
-/** Datos para crear una tarea desde el motor. */
 export interface CreateTaskRequest {
-  /** Identificador explícito opcional; si falta, se genera uno. */
   readonly id?: TaskId;
   readonly description: string;
   readonly priority?: TaskPriority;
@@ -91,13 +87,11 @@ export interface CreateTaskRequest {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-/** Opciones opcionales al iniciar una tarea concreta. */
 export interface StartTaskOptions {
-  /** Sobrescribe el timeout por defecto del motor para esta ejecución (en ms). */
+  /** Overrides the engine default execution timeout for this run (ms). */
   readonly timeoutMs?: number;
 }
 
-/** Eventos de ciclo de vida emitidos por el motor en esta fase. */
 export type TaskLifecycleEventType =
   | "task.created"
   | "task.queued"
@@ -106,7 +100,6 @@ export type TaskLifecycleEventType =
   | "task.failed"
   | "task.cancelled";
 
-/** Motivo verificable de terminación de una tarea. */
 export type TaskTerminationReason =
   | "completed"
   | "cancelled"
@@ -116,54 +109,35 @@ export type TaskTerminationReason =
   | "invalid_result"
   | "internal_error";
 
-/** Payload mínimo de un evento de ciclo de vida. */
 export interface TaskLifecycleEventPayload {
   readonly status: TaskStatus;
   readonly previousStatus?: TaskStatus;
-  /** Motivo estructurado en eventos terminales para diferenciar timeout, cancelación y fallo. */
   readonly reason?: TaskTerminationReason;
-  /** Código de error estructurado cuando `status === "failed"`. */
   readonly errorCode?: string;
 }
 
-/** Evento de ciclo de vida de una tarea. */
 export type TaskLifecycleEvent = Event<TaskLifecycleEventPayload>;
 
-/** Observador síncrono o asíncrono de eventos del motor. */
 export type TaskEventListener = (
   event: TaskLifecycleEvent,
 ) => void | Promise<void>;
 
-/** Fase de ocupación y detención efectiva del turno de ejecución. */
 export type EngineExecutionPhase = "idle" | "running" | "draining";
 
-/** Motivo por el que una ejecución sigue drenando tras su finalización lógica. */
 export type LogicalTerminationReason = "cancelled" | "timeout";
 
-/** Instantánea inmutable del estado de capacidad y detención efectiva del motor. */
 export interface EngineExecutionState {
-  /**
-   * - `idle`: sin ejecución en curso ni proveedor pendiente de detenerse.
-   * - `running`: tarea ejecutándose activamente.
-   * - `draining`: la tarea ya alcanzó estado terminal lógico (timeout o
-   *   cancelación), pero el proveedor aún no ha confirmado su detención efectiva.
-   */
+  /** `draining` means the task finished logically (timeout/cancel) while the provider has not settled yet. */
   readonly phase: EngineExecutionPhase;
-  /** Indica si la capacidad de ejecución está ocupada. */
   readonly busy: boolean;
-  /** Tarea asociada al turno ocupado, si aplica. */
   readonly taskId?: TaskId;
-  /** Indica si la tarea asociada ya finalizó lógicamente. */
   readonly logicallyFinished: boolean;
-  /** Motivo de la finalización lógica cuando `phase === "draining"`. */
   readonly logicalTermination?: LogicalTerminationReason;
-  /** Indica si la promesa del proveedor ya finalizó efectivamente. */
   readonly providerSettled: boolean;
-  /** Número de ejecuciones abandonadas mediante recuperación explícita aún pendientes. */
+  /** Number of executions abandoned via explicit recovery that have not settled yet. */
   readonly orphanedExecutions: number;
 }
 
-/** Resultado inmutable de solicitar una recuperación explícita del turno. */
 export interface ExecutionRecoveryResult {
   readonly recovered: boolean;
   readonly previousPhase: "idle" | "draining";
@@ -172,19 +146,14 @@ export interface ExecutionRecoveryResult {
   readonly orphanedExecutions: number;
 }
 
-/** Opciones del motor; reloj, IDs, auditoría, timeout y límites son configurables. */
 export interface TaskEngineOptions {
-  /** Motor de permisos obligatorio; sin políticas todo queda denegado. */
+  /** Required permission engine; empty policies deny everything by default. */
   readonly permissions: PermissionEngine;
   readonly clock?: Clock;
   readonly idGenerator?: IdGenerator;
-  /** Capacidad máxima del registro de auditoría en memoria (por defecto 1000). */
   readonly maxAuditEntries?: number;
-  /** Timeout por defecto de ejecución en milisegundos (por defecto 60000). */
   readonly executionTimeoutMs?: number;
-  /** Límite máximo de caracteres para `TaskResult.output` (por defecto 65536). */
   readonly maxOutputLength?: number;
-  /** Límite máximo de caracteres para `TaskError.message` (por defecto 1024). */
   readonly maxErrorMessageLength?: number;
 }
 
@@ -220,7 +189,6 @@ const ALLOWED_START_OPTIONS_KEYS: ReadonlySet<string> = new Set(["timeoutMs"]);
 const REDACTED_TIMESTAMP: IsoTimestamp = "1970-01-01T00:00:00.000Z";
 const REDACTED_RESULT_ERROR_CODE = "result_redacted";
 
-/** Valida un timeout de ejecución en milisegundos. */
 export function assertValidExecutionTimeoutMs(
   value: unknown,
   label = "executionTimeoutMs",
@@ -275,14 +243,9 @@ function maxTimestamp(
 }
 
 /**
- * Motor de tareas en memoria.
- *
- * Ejecuta como máximo una tarea simultánea por instancia. Todas las
- * operaciones públicas (mutantes, de lectura, de suscripción a eventos, de
- * estado de ejecución, de recuperación y de auditoría) exigen un `Subject`
- * procedente de una frontera de confianza y pasan por `PermissionEngine` con
- * registro en auditoría acotada en memoria. Las transiciones internas
- * consecuentes no se reautorizan y no son accesibles desde fuera.
+ * In-memory task engine (one active task per instance).
+ * Every public operation checks permissions with a trusted `Subject` and logs to
+ * the bounded audit log. Consequent internal transitions are not re-authorized.
  */
 export class TaskEngine {
   readonly taskRegistry: ReadonlyTaskRegistry;
@@ -390,7 +353,6 @@ export class TaskEngine {
     );
   }
 
-  /** Registra un proveedor tras comprobar `provider.register`. */
   registerProvider(subject: Subject, provider: Provider): Provider {
     if (
       typeof provider !== "object" ||
@@ -413,7 +375,6 @@ export class TaskEngine {
     return this.#providers.register(provider, id);
   }
 
-  /** Registra un agente tras comprobar `agent.register`. */
   registerAgent(subject: Subject, agent: Agent): Agent {
     assertSafePlainObject(agent, "Agent");
     const rawAgent = agent as unknown as Record<string, unknown>;
@@ -455,7 +416,6 @@ export class TaskEngine {
     return this.#agents.register(snapshot);
   }
 
-  /** Crea una tarea en `pending` y emite `task.created`. */
   createTask(subject: Subject, request: CreateTaskRequest): Task {
     assertSafePlainObject(request, "CreateTaskRequest");
     const rawRequest = request as unknown as Record<string, unknown>;
@@ -508,11 +468,8 @@ export class TaskEngine {
   }
 
   /**
-   * Valida agente y proveedor, asigna el agente y pasa la tarea a `queued`.
-   * La tarea permanece `pending` si la validación falla.
-   *
-   * Si el sujeto autorizado para `task.queue` carece de `task.read` sobre la
-   * tarea, la respuesta redacta los campos confidenciales de la tarea.
+   * Assigns an agent and moves the task to `queued`; keeps it `pending` if validation fails.
+   * Redacts private task fields in the return value when the caller lacks `task.read`.
    */
   queueTask(subject: Subject, taskId: TaskId, agentId: AgentId): Task {
     assertValidIdentifier(taskId, "Task id");
@@ -564,14 +521,8 @@ export class TaskEngine {
   }
 
   /**
-   * Ejecuta una tarea en cola con el proveedor de su agente asignado y
-   * aplicando el timeout configurado.
-   *
-   * Resuelve con el `TaskResult` final normalizado (incluidos timeout,
-   * cancelación y fallos del proveedor). Si el sujeto autorizado para
-   * `task.start` carece de `result.read` sobre `result:<taskId>`, la respuesta
-   * redacta salida, error, uso y detalles confidenciales mientras conserva el
-   * resultado completo internamente para lectores autorizados.
+   * Runs a queued task through its agent's provider with the configured timeout.
+   * Redacts the returned result when the caller lacks `result.read`, while storing the full result internally.
    */
   async startTask(
     subject: Subject,
@@ -740,15 +691,9 @@ export class TaskEngine {
   }
 
   /**
-   * Cancela lógicamente una tarea en `pending`, `queued` o `running`.
-   *
-   * Si está en ejecución, limpia el temporizador de timeout, solicita la
-   * interrupción cooperativa mediante `AbortSignal` y mantiene el turno en
-   * fase `draining` hasta que el proveedor confirme su detención efectiva o
-   * un operador autorizado ejecute `recoverExecutionSlot`.
-   *
-   * Si el sujeto autorizado para `task.cancel` carece de `task.read` sobre la
-   * tarea, la respuesta redacta los campos confidenciales de la tarea.
+   * Cancels a `pending`, `queued`, or `running` task.
+   * For running tasks, aborts the signal and keeps the slot `draining` until the provider settles or `recoverExecutionSlot` is called.
+   * Redacts private task fields when the caller lacks `task.read`.
    */
   cancelTask(subject: Subject, taskId: TaskId): Task {
     assertValidIdentifier(taskId, "Task id");
@@ -800,13 +745,7 @@ export class TaskEngine {
     return this.#projectTaskForCaller(caller, cancelled);
   }
 
-  /**
-   * Devuelve el estado de capacidad y detención efectiva del motor tras
-   * comprobar `system.read` sobre `system:execution`.
-   *
-   * Solo expone `taskId` si el sujeto dispone también de `task.read` sobre la
-   * tarea asociada al turno ocupado.
-   */
+  /** Returns engine capacity state; includes `taskId` only if the caller has `task.read`. */
   getExecutionState(subject: Subject): EngineExecutionState {
     const caller = this.#authorize(
       subject,
@@ -848,11 +787,8 @@ export class TaskEngine {
   }
 
   /**
-   * Recuperación explícita y autorizada (`system.recover` sobre
-   * `system:execution`) de un turno atascado en fase `draining` cuando un
-   * proveedor ignoró `AbortSignal` tras un timeout o cancelación.
-   *
-   * Rechaza liberar un turno cuya tarea siga ejecutándose activamente.
+   * Releases a slot stuck in `draining` when a provider ignored `AbortSignal`.
+   * Rejects recovery if the task is still actively running.
    */
   recoverExecutionSlot(subject: Subject): ExecutionRecoveryResult {
     const caller = this.#authorize(
@@ -916,14 +852,12 @@ export class TaskEngine {
     });
   }
 
-  /** Devuelve la tarea o `undefined` si no existe, tras comprobar `task.read`. */
   getTask(subject: Subject, taskId: TaskId): Task | undefined {
     assertValidIdentifier(taskId, "Task id");
     this.#authorize(subject, "task.read", { type: "task", id: taskId }, "entity");
     return this.#tasks.get(taskId);
   }
 
-  /** Devuelve el resultado o `undefined` si no existe, tras comprobar `result.read`. */
   getResult(subject: Subject, taskId: TaskId): TaskResult | undefined {
     assertValidIdentifier(taskId, "Task id");
     this.#authorize(
@@ -935,11 +869,7 @@ export class TaskEngine {
     return this.#results.get(taskId);
   }
 
-  /**
-   * Suscribe un observador autorizado a los eventos del motor.
-   * Solo recibe eventos de tareas sobre las que el sujeto tiene `task.read`.
-   * Devuelve una función idempotente para cancelar la suscripción.
-   */
+  /** Subscribes to events for tasks the caller can read; returns an idempotent unsubscribe function. */
   subscribe(subject: Subject, listener: TaskEventListener): () => void {
     if (typeof listener !== "function") {
       throw new TypeError("Event listener must be a function.");
@@ -1087,8 +1017,7 @@ export class TaskEngine {
     );
     execution.logicalResult = finalized;
 
-    // Permite que un proveedor cooperativo que responde en el mismo turno
-    // libere el slot antes de resolver `startTask`, sin bloquear si ignora abort.
+    // Let a cooperative provider settle on the next turn before resolving `startTask`.
     if (execution.providerSettled) {
       this.#resolveLogicalOnce(execution, finalized);
       return;
@@ -1215,7 +1144,7 @@ export class TaskEngine {
     try {
       abortController.abort();
     } catch {
-      // Un oyente de abort defectuoso no debe romper la cancelación ni el timeout.
+      // Isolate faulty abort listeners so cancellation and timeouts still complete.
     }
   }
 
@@ -1659,11 +1588,11 @@ export class TaskEngine {
         const outcome = subscription.listener(deliveredEvent);
         if (isPromiseLike(outcome)) {
           void Promise.resolve(outcome).catch(() => {
-            // Los rechazos asíncronos de observadores también se aíslan.
+            // Isolate async listener rejections.
           });
         }
       } catch {
-        // Una excepción de un observador no afecta al motor ni a otros.
+        // Isolate sync listener errors.
       }
     }
   }

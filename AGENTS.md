@@ -40,7 +40,7 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 - Gestor de paquetes: npm. Mantener `package-lock.json` versionado.
 - Cero dependencias de runtime salvo autorización expresa.
 - Pruebas con `node:test` y `node:assert/strict`; evitar frameworks añadidos.
-- Código e identificadores en inglés; documentación en español.
+- Código, identificadores, comentarios y mensajes de commit en inglés; documentación en español.
 - Contratos en `src/contracts/`, sin lógica de negocio ni dependencias externas (incluidos los contratos de permisos en `src/contracts/permission.ts`). Núcleo en memoria en `src/core/`.
 - Los permisos se evalúan con `PermissionEngine` de forma determinista, síncrona y sin LLM. La identidad (`Subject`) procede siempre de una frontera de confianza y nunca del contenido de una tarea.
 - Los registros mutables son internos del núcleo; los consumidores usan vistas de solo lectura y métodos autorizados de `TaskEngine`. No crear actores administradores implícitos ni vías alternativas que omitan la autorización.
@@ -48,6 +48,21 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 - Prohibido `any` implícito o explícito sin justificación; usar `unknown` en fronteras y validar.
 - Respetar `readonly` en los contratos: los datos que cruzan fronteras no se mutan.
 - No añadir abstracciones, carpetas ni archivos vacíos sin necesidad demostrable.
+
+## 3.1 Comentarios y mensajes de commit
+
+### Comentarios de código
+
+- Escribir todos los comentarios en inglés sencillo, directo y profesional.
+- Preferir comentarios breves de una línea; evitar emojis, adornos visuales, referencias a fases o prompts y explicaciones que repitan lo que ya dice el código.
+- Documentar decisiones no evidentes y la finalidad de bloques importantes.
+- Conservar advertencias críticas sobre invariantes, concurrencia, fronteras de confianza, permisos, confidencialidad, comportamiento de proveedores, casos límite y directivas de herramientas.
+
+### Mensajes de commit
+
+- Escribirlos en inglés, concretos y fáciles de entender.
+- Describir los cambios importantes realizados evitando mensajes genéricos o vocabulario innecesariamente complejo.
+- Usar prefijos como `fix(core)`, `feat(ui)` o `docs` cuando aporten contexto útil.
 
 ## 4. Comandos obligatorios
 

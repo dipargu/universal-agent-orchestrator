@@ -20,7 +20,7 @@ import type { TaskRegistry } from "./task-registry.js";
 
 export type { ProviderSummary };
 
-/** Frontera interna de autorización utilizada por las vistas de solo lectura. */
+/** Internal authorization boundary used by read-only registry views. */
 export interface ReadAuthorizer {
   readonly authorize: (
     subject: Subject,
@@ -35,7 +35,6 @@ export interface ReadAuthorizer {
   ) => boolean;
 }
 
-/** Vista de solo lectura y autorizada del registro de tareas. */
 export interface ReadonlyTaskRegistry {
   get(subject: Subject, id: TaskId): Task | undefined;
   has(subject: Subject, id: TaskId): boolean;
@@ -43,27 +42,24 @@ export interface ReadonlyTaskRegistry {
   listByStatus(subject: Subject, status: TaskStatus): readonly Task[];
 }
 
-/** Vista de solo lectura y autorizada del registro de agentes. */
 export interface ReadonlyAgentRegistry {
   get(subject: Subject, id: AgentId): Agent | undefined;
   has(subject: Subject, id: AgentId): boolean;
   list(subject: Subject): readonly Agent[];
 }
 
-/** Vista de solo lectura y autorizada del registro de proveedores. */
 export interface ReadonlyProviderRegistry {
   get(subject: Subject, id: ProviderId): ProviderSummary | undefined;
   has(subject: Subject, id: ProviderId): boolean;
   list(subject: Subject): readonly ProviderSummary[];
 }
 
-/** Vista de solo lectura y autorizada del registro de auditoría en memoria. */
 export interface ReadonlyPermissionAuditLog {
   list(subject: Subject): readonly PermissionAuditEntry[];
   snapshot(subject: Subject): PermissionAuditSnapshot;
 }
 
-/** Crea una vista protegida que no expone métodos mutantes ni la instancia original. */
+// Wrap internal registries in frozen read-only views so callers cannot mutate or bypass checks.
 export function toReadonlyTaskRegistry(
   registry: TaskRegistry,
   authorizer: ReadAuthorizer,
@@ -124,7 +120,6 @@ export function toReadonlyTaskRegistry(
   });
 }
 
-/** Crea una vista protegida que no expone métodos mutantes ni la instancia original. */
 export function toReadonlyAgentRegistry(
   registry: AgentRegistry,
   authorizer: ReadAuthorizer,
@@ -174,10 +169,7 @@ export function toReadonlyAgentRegistry(
   });
 }
 
-/**
- * Crea una vista protegida de proveedores sin exponer `execute` ni la instancia
- * mutable original.
- */
+// Exposes frozen provider summaries only, hiding `execute` and internal state.
 export function toReadonlyProviderRegistry(
   registry: ProviderRegistry,
   authorizer: ReadAuthorizer,
@@ -227,7 +219,6 @@ export function toReadonlyProviderRegistry(
   });
 }
 
-/** Crea una vista protegida de solo lectura sobre el registro de auditoría. */
 export function toReadonlyPermissionAuditLog(
   auditLog: PermissionAuditLog,
   authorizer: ReadAuthorizer,

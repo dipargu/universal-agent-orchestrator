@@ -7,16 +7,10 @@ import {
   assertValidIdentifier,
 } from "./runtime.js";
 
-/**
- * Registro en memoria de agentes.
- *
- * Cada agente se guarda como copia congelada; el registro no modifica los
- * objetos de entrada ni resuelve proveedores por sí mismo.
- */
+/** Stores frozen agent copies in memory without mutating caller inputs. */
 export class AgentRegistry {
   private readonly agents = new Map<AgentId, Agent>();
 
-  /** Registra un agente y rechaza identificadores duplicados. */
   register(agent: Agent): Agent {
     assertSafePlainObject(agent, "Agent");
     assertValidIdentifier(agent.id, "Agent id");
@@ -54,19 +48,16 @@ export class AgentRegistry {
     return stored;
   }
 
-  /** Devuelve el agente o `undefined` si no existe. */
   get(id: AgentId): Agent | undefined {
     assertValidIdentifier(id, "Agent id");
     return this.agents.get(id);
   }
 
-  /** Indica si existe un agente con ese identificador. */
   has(id: AgentId): boolean {
     assertValidIdentifier(id, "Agent id");
     return this.agents.has(id);
   }
 
-  /** Devuelve una lista congelada de agentes en orden de inserción. */
   list(): readonly Agent[] {
     return Object.freeze([...this.agents.values()]);
   }

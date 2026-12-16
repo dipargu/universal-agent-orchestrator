@@ -16,11 +16,9 @@ import {
   type Clock,
 } from "./runtime.js";
 
-/** Opciones del motor de permisos. */
 export interface PermissionEngineOptions {
-  /** Políticas iniciales; por defecto no hay ninguna (denegación por defecto). */
+  /** Initial policies; defaults to empty (deny by default). */
   readonly policies?: readonly Policy[];
-  /** Reloj inyectable para decisiones deterministas. */
   readonly clock?: Clock;
 }
 
@@ -172,7 +170,7 @@ function compilePolicies(policies: readonly unknown[]): readonly CompiledPolicy[
   return Object.freeze(compiled);
 }
 
-/** Valida y congela un `Subject` procedente de una frontera de confianza. */
+/** Validates and freezes a `Subject` from a trust boundary. */
 export function normalizeSubject(value: unknown): Subject {
   assertSafePlainObject(value, "Permission subject");
   for (const key of Object.getOwnPropertyNames(value)) {
@@ -310,17 +308,9 @@ function freezeDecision(decision: PermissionDecision): PermissionDecision {
 }
 
 /**
- * Motor determinista de permisos.
- *
- * Reglas de resolución:
- * 1. Cualquier política `deny` coincidente deniega, aunque exista un `allow`
- *    más específico.
- * 2. Si no hay `deny` y alguna política `allow` coincide, se permite.
- * 3. Si no coincide ninguna política, se deniega por defecto.
- *
- * Entre políticas del mismo efecto prevalece la más específica (mayor número
- * de caracteres literales en los patrones coincidentes) y, en empate, el
- * identificador de política lexicográficamente menor.
+ * Deterministic permission evaluator (deny by default).
+ * Any matching `deny` overrides `allow`. Ties with the same effect pick the
+ * most specific pattern (most literal characters), then lowest policy ID.
  */
 export class PermissionEngine {
   #policies: readonly CompiledPolicy[];
@@ -339,7 +329,6 @@ export class PermissionEngine {
     this.#policies = compilePolicies(policies);
   }
 
-  /** Evalúa una solicitud sin efectos secundarios ni dependencias externas. */
   authorize(request: PermissionRequest): PermissionDecision {
     assertSafePlainObject(request, "Permission request");
     for (const key of Object.getOwnPropertyNames(request)) {
@@ -407,7 +396,6 @@ export class PermissionEngine {
     });
   }
 
-  /** Devuelve una instantánea congelada de las políticas registradas. */
   listPolicies(): readonly Policy[] {
     return Object.freeze(this.#policies.map((compiled) => compiled.policy));
   }

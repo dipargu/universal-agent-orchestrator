@@ -170,7 +170,7 @@ describe("Fase 0.4-B1 (P-04) — resultados defectuosos del proveedor no dejan t
     assert.equal(getterExecuted, false);
     assert.equal(silentGetterCalled, false);
 
-    // El turno quedó liberado y una tarea posterior válida se ejecuta con normalidad.
+    // Confirm the slot was released and a valid task can run next.
     const recovery = engine.createTask({
       id: "task-recovery",
       description: "Recuperación",
@@ -513,7 +513,7 @@ describe("Fase 0.4-B1 (P-16) — validación de clock, idGenerator y coherencia 
       TypeError,
     );
 
-    // Reloj que retrocede al encolar.
+    // Clock moves backwards when queueing.
     const ticks = [T1, T1, T_BEFORE];
     let index = 0;
     const backwardEngine = new HostTaskEngine({
@@ -528,7 +528,7 @@ describe("Fase 0.4-B1 (P-16) — validación de clock, idGenerator y coherencia 
     );
     assert.equal(backwardEngine.getTask(created.id)?.status, "pending");
 
-    // MockProvider con reloj que retrocede entre inicio y fin.
+    // MockProvider clock moves backwards between start and finish.
     const mockTicks = [T1, T_BEFORE];
     let mockIndex = 0;
     const backwardMock = new MockProvider({

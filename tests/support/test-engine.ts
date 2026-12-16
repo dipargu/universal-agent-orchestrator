@@ -58,8 +58,8 @@ export interface HostAuditLogView {
 }
 
 /**
- * Envoltorio de pruebas que ejerce las operaciones como el host de confianza.
- * Las pruebas de permisos usan `TaskEngine` directamente con sujetos explícitos.
+ * Test wrapper that executes operations as the trusted host subject.
+ * Permission tests use `TaskEngine` directly with explicit subjects.
  */
 export class HostTaskEngine {
   #engine: TaskEngine;
