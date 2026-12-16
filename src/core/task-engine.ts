@@ -5,6 +5,7 @@ import type {
   Event,
   IsoTimestamp,
   Provider,
+  ProviderId,
   Resource,
   Subject,
   Task,
@@ -56,6 +57,7 @@ import {
   normalizeTokenUsage,
   readClock,
   readOwnDataProperty,
+  readSafeDataProperty,
   systemClock,
   type Clock,
   type IdGenerator,
@@ -63,12 +65,14 @@ import {
 import {
   DEFAULT_MAX_ERROR_MESSAGE_LENGTH,
   DEFAULT_MAX_OUTPUT_LENGTH,
+  REDACTED_PLACEHOLDER,
   assertValidMaxErrorMessageLength,
   assertValidMaxOutputLength,
   createSanitizedTaskError,
   sanitizeOutput,
 } from "./sanitization.js";
 import { TaskRegistry, type TaskTransitionUpdate } from "./task-registry.js";
+import { canTransitionTaskStatus } from "./task-state-machine.js";
 
 /** Timeout por defecto de ejecución en milisegundos (60 segundos). */
 export const DEFAULT_EXECUTION_TIMEOUT_MS = 60_000;
@@ -212,6 +216,8 @@ interface NormalizedProviderOutcome {
 }
 
 const ALLOWED_START_OPTIONS_KEYS: ReadonlySet<string> = new Set(["timeoutMs"]);
+const REDACTED_TIMESTAMP: IsoTimestamp = "1970-01-01T00:00:00.000Z";
+const REDACTED_RESULT_ERROR_CODE = "result_redacted";
 
 /** Valida un timeout de ejecución en milisegundos. */
 export function assertValidExecutionTimeoutMs(
@@ -388,48 +394,94 @@ export class TaskEngine {
     ) {
       throw new TypeError("Provider must be an object.");
     }
-    const idDescriptor = Object.getOwnPropertyDescriptor(provider, "id");
-    if (
-      idDescriptor !== undefined &&
-      (idDescriptor.get !== undefined || idDescriptor.set !== undefined)
-    ) {
-      throw new TypeError("Provider id must not be an accessor property.");
-    }
-    assertValidIdentifier(provider.id, "Provider id");
+    const id = readSafeDataProperty(provider, "id", "Provider id");
+    assertValidIdentifier(id, "Provider id");
     this.#authorize(subject, "provider.register", {
       type: "provider",
-      id: provider.id,
+      id,
     });
-    return this.#providers.register(provider);
+    return this.#providers.register(provider, id);
   }
 
   /** Registra un agente tras comprobar `agent.register`. */
   registerAgent(subject: Subject, agent: Agent): Agent {
     assertSafePlainObject(agent, "Agent");
-    assertValidIdentifier(agent.id, "Agent id");
+    const rawAgent = agent as unknown as Record<string, unknown>;
+    const idProp = readOwnDataProperty(rawAgent, "id");
+    const id = idProp.present && idProp.valid ? idProp.value : undefined;
+    assertValidIdentifier(id, "Agent id");
+    const nameProp = readOwnDataProperty(rawAgent, "name");
+    const providerIdProp = readOwnDataProperty(rawAgent, "providerId");
+    const roleProp = readOwnDataProperty(rawAgent, "role");
+    const tierProp = readOwnDataProperty(rawAgent, "tier");
+    const enabledProp = readOwnDataProperty(rawAgent, "enabled");
+    const metadataProp = readOwnDataProperty(rawAgent, "metadata");
+    const snapshot = {
+      id,
+      name: nameProp.present && nameProp.valid ? nameProp.value : undefined,
+      providerId:
+        providerIdProp.present && providerIdProp.valid
+          ? providerIdProp.value
+          : undefined,
+      role: roleProp.present && roleProp.valid ? roleProp.value : undefined,
+      tier: tierProp.present && tierProp.valid ? tierProp.value : undefined,
+      enabled:
+        enabledProp.present && enabledProp.valid ? enabledProp.value : undefined,
+      ...(metadataProp.present &&
+      metadataProp.valid &&
+      metadataProp.value !== undefined
+        ? { metadata: metadataProp.value }
+        : {}),
+    } as Agent;
     this.#authorize(subject, "agent.register", {
       type: "agent",
-      id: agent.id,
+      id,
     });
-    return this.#agents.register(agent);
+    return this.#agents.register(snapshot);
   }
 
   /** Crea una tarea en `pending` y emite `task.created`. */
   createTask(subject: Subject, request: CreateTaskRequest): Task {
     assertSafePlainObject(request, "CreateTaskRequest");
-    if (request.id !== undefined) {
-      assertValidIdentifier(request.id, "Task id");
+    const rawRequest = request as unknown as Record<string, unknown>;
+    const idProp = readOwnDataProperty(rawRequest, "id");
+    const explicitId =
+      idProp.present && idProp.valid ? idProp.value : undefined;
+    if (explicitId !== undefined) {
+      assertValidIdentifier(explicitId, "Task id");
     }
+    const descriptionProp = readOwnDataProperty(rawRequest, "description");
+    const priorityProp = readOwnDataProperty(rawRequest, "priority");
+    const parentIdProp = readOwnDataProperty(rawRequest, "parentId");
+    const metadataProp = readOwnDataProperty(rawRequest, "metadata");
+    const description =
+      descriptionProp.present && descriptionProp.valid
+        ? descriptionProp.value
+        : undefined;
+    const priority =
+      priorityProp.present && priorityProp.valid
+        ? priorityProp.value
+        : undefined;
+    const parentId =
+      parentIdProp.present && parentIdProp.valid
+        ? parentIdProp.value
+        : undefined;
+    const metadata =
+      metadataProp.present && metadataProp.valid
+        ? metadataProp.value
+        : undefined;
     this.#authorize(subject, "task.create", {
       type: "task",
-      id: request.id ?? "new",
+      id: explicitId ?? "new",
     });
     const task = this.#tasks.create({
-      ...(request.id !== undefined ? { id: request.id } : {}),
-      description: request.description,
-      ...(request.priority !== undefined ? { priority: request.priority } : {}),
-      ...(request.parentId !== undefined ? { parentId: request.parentId } : {}),
-      ...(request.metadata !== undefined ? { metadata: request.metadata } : {}),
+      ...(explicitId !== undefined ? { id: explicitId } : {}),
+      description: description as string,
+      ...(priority !== undefined ? { priority: priority as TaskPriority } : {}),
+      ...(parentId !== undefined ? { parentId: parentId as TaskId } : {}),
+      ...(metadata !== undefined
+        ? { metadata: metadata as Readonly<Record<string, unknown>> }
+        : {}),
     });
     this.#emitTaskEvent("task.created", task, { status: "pending" });
     return task;
@@ -438,24 +490,42 @@ export class TaskEngine {
   /**
    * Valida agente y proveedor, asigna el agente y pasa la tarea a `queued`.
    * La tarea permanece `pending` si la validación falla.
+   *
+   * Si el sujeto autorizado para `task.queue` carece de `task.read` sobre la
+   * tarea, la respuesta redacta los campos confidenciales de la tarea.
    */
   queueTask(subject: Subject, taskId: TaskId, agentId: AgentId): Task {
     assertValidIdentifier(taskId, "Task id");
-    this.#authorize(subject, "task.queue", { type: "task", id: taskId });
+    const caller = this.#authorize(subject, "task.queue", {
+      type: "task",
+      id: taskId,
+    });
     assertValidIdentifier(agentId, "Agent id");
     const task = this.#requireTask(taskId);
     if (task.status !== "pending") {
-      throw new InvalidTaskTransitionError(task.status, "queued");
+      throw new InvalidTaskTransitionError(
+        this.#canReadTask(caller, taskId) ? task.status : undefined,
+        "queued",
+      );
     }
     const agent = this.#agents.get(agentId);
     if (agent === undefined) {
-      throw new UnknownAgentError(agentId);
+      throw new UnknownAgentError(
+        this.#canReadAgent(caller, agentId) ? agentId : undefined,
+      );
     }
     if (!agent.enabled) {
-      throw new AgentDisabledError(agent.id);
+      throw new AgentDisabledError(
+        this.#canReadAgent(caller, agent.id) ? agent.id : undefined,
+      );
     }
     if (!this.#providers.has(agent.providerId)) {
-      throw new UnknownProviderError(agent.providerId);
+      const canSeeProviderId =
+        this.#canReadAgent(caller, agent.id) &&
+        this.#canReadProvider(caller, agent.providerId);
+      throw new UnknownProviderError(
+        canSeeProviderId ? agent.providerId : undefined,
+      );
     }
 
     const queued = this.#applyTransition(taskId, "queued", {
@@ -465,7 +535,7 @@ export class TaskEngine {
       status: "queued",
       previousStatus: "pending",
     });
-    return queued;
+    return this.#projectTaskForCaller(caller, queued);
   }
 
   /**
@@ -473,10 +543,10 @@ export class TaskEngine {
    * aplicando el timeout configurado.
    *
    * Resuelve con el `TaskResult` final normalizado (incluidos timeout,
-   * cancelación y fallos del proveedor). Si el proveedor ignora `AbortSignal`,
-   * el turno de capacidad se mantiene en fase `draining` hasta que el
-   * proveedor finalice efectivamente o un operador autorizado ejecute
-   * `recoverExecutionSlot`.
+   * cancelación y fallos del proveedor). Si el sujeto autorizado para
+   * `task.start` carece de `result.read` sobre `result:<taskId>`, la respuesta
+   * redacta salida, error, uso y detalles confidenciales mientras conserva el
+   * resultado completo internamente para lectores autorizados.
    */
   async startTask(
     subject: Subject,
@@ -503,13 +573,22 @@ export class TaskEngine {
       }
     }
 
-    this.#authorize(subject, "task.start", { type: "task", id: taskId });
+    const caller = this.#authorize(subject, "task.start", {
+      type: "task",
+      id: taskId,
+    });
     const task = this.#requireTask(taskId);
     if (task.status !== "queued") {
-      throw new InvalidTaskTransitionError(task.status, "running");
+      throw new InvalidTaskTransitionError(
+        this.#canReadTask(caller, taskId) ? task.status : undefined,
+        "running",
+      );
     }
     if (this.#activeExecution !== undefined) {
-      throw new EngineBusyError(this.#activeExecution.taskId);
+      const activeTaskId = this.#activeExecution.taskId;
+      throw new EngineBusyError(
+        this.#canReadTask(caller, activeTaskId) ? activeTaskId : undefined,
+      );
     }
 
     const agentId = task.assignedAgentId;
@@ -518,14 +597,26 @@ export class TaskEngine {
     }
     const agent = this.#agents.get(agentId);
     if (agent === undefined) {
-      throw new UnknownAgentError(agentId);
+      const canSeeAgent =
+        this.#canReadTask(caller, taskId) &&
+        this.#canReadAgent(caller, agentId);
+      throw new UnknownAgentError(canSeeAgent ? agentId : undefined);
     }
     if (!agent.enabled) {
-      throw new AgentDisabledError(agent.id);
+      const canSeeAgent =
+        this.#canReadTask(caller, taskId) &&
+        this.#canReadAgent(caller, agent.id);
+      throw new AgentDisabledError(canSeeAgent ? agent.id : undefined);
     }
     const provider = this.#providers.get(agent.providerId);
     if (provider === undefined) {
-      throw new UnknownProviderError(agent.providerId);
+      const canSeeProvider =
+        this.#canReadTask(caller, taskId) &&
+        this.#canReadAgent(caller, agent.id) &&
+        this.#canReadProvider(caller, agent.providerId);
+      throw new UnknownProviderError(
+        canSeeProvider ? agent.providerId : undefined,
+      );
     }
 
     const startedAt = readClock(
@@ -568,7 +659,7 @@ export class TaskEngine {
           startedAt,
         );
         this.#releaseSlotIfActive(execution);
-        return cancelledResult;
+        return this.#projectResultForCaller(caller, taskId, cancelledResult);
       }
       if (afterStart.status !== "running") {
         execution.logicallyFinished = true;
@@ -576,9 +667,13 @@ export class TaskEngine {
         this.#releaseSlotIfActive(execution);
         const existing = this.#results.get(taskId);
         if (existing !== undefined) {
-          return existing;
+          return this.#projectResultForCaller(caller, taskId, existing);
         }
-        return this.#finalizeInternalError(taskId, agentId, startedAt);
+        return this.#projectResultForCaller(
+          caller,
+          taskId,
+          this.#finalizeInternalError(taskId, agentId, startedAt),
+        );
       }
 
       const logicalPromise = new Promise<TaskResult>((resolve) => {
@@ -600,13 +695,17 @@ export class TaskEngine {
         this.#handleProviderSettled(execution, outcome);
       });
 
-      return await logicalPromise;
+      return this.#projectResultForCaller(caller, taskId, await logicalPromise);
     } catch {
       this.#clearExecutionTimers(execution);
       execution.logicallyFinished = true;
       execution.providerSettled = true;
       this.#releaseSlotIfActive(execution);
-      return this.#finalizeInternalError(taskId, agentId, startedAt);
+      return this.#projectResultForCaller(
+        caller,
+        taskId,
+        this.#finalizeInternalError(taskId, agentId, startedAt),
+      );
     }
   }
 
@@ -617,12 +716,25 @@ export class TaskEngine {
    * interrupción cooperativa mediante `AbortSignal` y mantiene el turno en
    * fase `draining` hasta que el proveedor confirme su detención efectiva o
    * un operador autorizado ejecute `recoverExecutionSlot`.
+   *
+   * Si el sujeto autorizado para `task.cancel` carece de `task.read` sobre la
+   * tarea, la respuesta redacta los campos confidenciales de la tarea.
    */
   cancelTask(subject: Subject, taskId: TaskId): Task {
     assertValidIdentifier(taskId, "Task id");
-    this.#authorize(subject, "task.cancel", { type: "task", id: taskId });
+    const caller = this.#authorize(subject, "task.cancel", {
+      type: "task",
+      id: taskId,
+    });
     const task = this.#requireTask(taskId);
     const previousStatus = task.status;
+
+    if (!canTransitionTaskStatus(previousStatus, "cancelled")) {
+      throw new InvalidTaskTransitionError(
+        this.#canReadTask(caller, taskId) ? previousStatus : undefined,
+        "cancelled",
+      );
+    }
 
     const isRunningActive =
       previousStatus === "running" &&
@@ -650,15 +762,18 @@ export class TaskEngine {
     } else {
       this.#emitTaskEvent("task.cancelled", cancelled, payload);
     }
-    return cancelled;
+    return this.#projectTaskForCaller(caller, cancelled);
   }
 
   /**
    * Devuelve el estado de capacidad y detención efectiva del motor tras
    * comprobar `system.read` sobre `system:execution`.
+   *
+   * Solo expone `taskId` si el sujeto dispone también de `task.read` sobre la
+   * tarea asociada al turno ocupado.
    */
   getExecutionState(subject: Subject): EngineExecutionState {
-    this.#authorize(subject, "system.read", {
+    const caller = this.#authorize(subject, "system.read", {
       type: "system",
       id: "execution",
     });
@@ -677,11 +792,12 @@ export class TaskEngine {
     const phase: EngineExecutionPhase = execution.logicallyFinished
       ? "draining"
       : "running";
+    const canSeeTaskId = this.#canReadTask(caller, execution.taskId);
 
     return Object.freeze({
       phase,
       busy: true,
-      taskId: execution.taskId,
+      ...(canSeeTaskId ? { taskId: execution.taskId } : {}),
       logicallyFinished: execution.logicallyFinished,
       ...(execution.logicalTermination !== undefined
         ? { logicalTermination: execution.logicalTermination }
@@ -699,7 +815,7 @@ export class TaskEngine {
    * Rechaza liberar un turno cuya tarea siga ejecutándose activamente.
    */
   recoverExecutionSlot(subject: Subject): ExecutionRecoveryResult {
-    this.#authorize(subject, "system.recover", {
+    const caller = this.#authorize(subject, "system.recover", {
       type: "system",
       id: "execution",
     });
@@ -713,8 +829,17 @@ export class TaskEngine {
       });
     }
 
+    const canSeeExecutionTaskId =
+      this.#canReadTask(caller, execution.taskId) ||
+      this.#isAllowed(caller, "system.read", {
+        type: "system",
+        id: "execution",
+      });
+
     if (!execution.logicallyFinished) {
-      throw new InvalidExecutionRecoveryError(execution.taskId);
+      throw new InvalidExecutionRecoveryError(
+        canSeeExecutionTaskId ? execution.taskId : undefined,
+      );
     }
 
     this.#clearExecutionTimers(execution);
@@ -738,7 +863,7 @@ export class TaskEngine {
     return Object.freeze({
       recovered: true,
       previousPhase: "draining",
-      abandonedTaskId: execution.taskId,
+      ...(canSeeExecutionTaskId ? { abandonedTaskId: execution.taskId } : {}),
       ...(execution.logicalTermination !== undefined
         ? { logicalTermination: execution.logicalTermination }
         : {}),
@@ -809,6 +934,70 @@ export class TaskEngine {
       resource,
     });
     return decision.allowed;
+  }
+
+  #canReadTask(subject: Subject, taskId: TaskId): boolean {
+    return this.#isAllowed(subject, "task.read", { type: "task", id: taskId });
+  }
+
+  #canReadResult(subject: Subject, taskId: TaskId): boolean {
+    return this.#isAllowed(subject, "result.read", {
+      type: "result",
+      id: taskId,
+    });
+  }
+
+  #canReadAgent(subject: Subject, agentId: AgentId): boolean {
+    return this.#isAllowed(subject, "agent.read", {
+      type: "agent",
+      id: agentId,
+    });
+  }
+
+  #canReadProvider(subject: Subject, providerId: ProviderId): boolean {
+    return this.#isAllowed(subject, "provider.read", {
+      type: "provider",
+      id: providerId,
+    });
+  }
+
+  #projectTaskForCaller(caller: Subject, task: Task): Task {
+    if (this.#canReadTask(caller, task.id)) {
+      return task;
+    }
+    return Object.freeze({
+      id: task.id,
+      description: REDACTED_PLACEHOLDER,
+      status: task.status,
+      priority: "normal",
+      createdAt: REDACTED_TIMESTAMP,
+    });
+  }
+
+  #projectResultForCaller(
+    caller: Subject,
+    taskId: TaskId,
+    result: TaskResult,
+  ): TaskResult {
+    if (this.#canReadResult(caller, taskId)) {
+      return result;
+    }
+    return Object.freeze({
+      taskId: result.taskId,
+      agentId: REDACTED_PLACEHOLDER,
+      status: result.status,
+      output: result.status === "succeeded" ? REDACTED_PLACEHOLDER : null,
+      error:
+        result.status === "failed"
+          ? Object.freeze({
+              code: REDACTED_RESULT_ERROR_CODE,
+              message: REDACTED_PLACEHOLDER,
+              retryable: false,
+            })
+          : null,
+      startedAt: REDACTED_TIMESTAMP,
+      finishedAt: REDACTED_TIMESTAMP,
+    });
   }
 
   #handleExecutionTimeout(execution: ActiveExecution, timeoutMs: number): void {
@@ -1386,15 +1575,28 @@ export class TaskEngine {
     for (const subscription of [...this.#subscriptions]) {
       if (
         event.taskId === undefined ||
-        !this.#isAllowed(subscription.subject, "task.read", {
-          type: "task",
-          id: event.taskId,
-        })
+        !this.#canReadTask(subscription.subject, event.taskId)
       ) {
         continue;
       }
+      const deliveredEvent: TaskLifecycleEvent =
+        event.payload.errorCode !== undefined &&
+        !this.#canReadResult(subscription.subject, event.taskId)
+          ? Object.freeze({
+              ...event,
+              payload: Object.freeze({
+                status: event.payload.status,
+                ...(event.payload.previousStatus !== undefined
+                  ? { previousStatus: event.payload.previousStatus }
+                  : {}),
+                ...(event.payload.reason !== undefined
+                  ? { reason: event.payload.reason }
+                  : {}),
+              }),
+            })
+          : event;
       try {
-        const outcome = subscription.listener(event);
+        const outcome = subscription.listener(deliveredEvent);
         if (isPromiseLike(outcome)) {
           void Promise.resolve(outcome).catch(() => {
             // Los rechazos asíncronos de observadores también se aíslan.

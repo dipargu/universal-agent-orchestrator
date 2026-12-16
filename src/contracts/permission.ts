@@ -119,32 +119,48 @@ export interface PermissionRequest {
   readonly resource: Resource;
 }
 
+/** Categoría segura predefinida de la acción registrada en auditoría. */
+export type AuditActionCategory =
+  | "mutate"
+  | "read"
+  | "list"
+  | "event"
+  | "audit"
+  | "system";
+
+/** Alcance seguro predefinido del recurso registrado en auditoría. */
+export type AuditResourceScope = "entity" | "collection" | "singleton";
+
 /**
  * Registro inmutable de una decisión de permiso para auditoría en memoria.
  *
- * Almacena únicamente metadatos estructurales validados de la decisión, sin
- * payloads, descripciones de tareas, resultados ni secretos.
+ * Almacena únicamente campos y categorías seguras predefinidas, sin payloads,
+ * texto libre de motivos, descripciones, resultados ni secretos.
  */
 export interface PermissionAuditEntry {
   /** Número de secuencia monotónico asignado por el registro de auditoría. */
   readonly sequence: number;
   /** Momento de la evaluación en ISO 8601 UTC. */
   readonly timestamp: IsoTimestamp;
-  /** Identificador del sujeto evaluado. */
+  /** Identificador sanitizado del sujeto evaluado. */
   readonly subjectId: SubjectId;
   /** Tipo del sujeto evaluado. */
   readonly subjectKind: SubjectKind;
-  /** Acción evaluada. */
+  /** Acción predefinida evaluada. */
   readonly action: Action;
-  /** Recurso protegido evaluado. */
+  /** Categoría segura predefinida de la acción evaluada. */
+  readonly actionCategory?: AuditActionCategory;
+  /** Recurso protegido evaluado (con identificador sanitizado). */
   readonly resource: Resource;
+  /** Alcance seguro predefinido del recurso evaluado. */
+  readonly resourceScope?: AuditResourceScope;
   /** Indica si la operación quedó autorizada. */
   readonly allowed: boolean;
   /** Efecto aplicado (`allow` o `deny`). */
   readonly effect: Effect;
   /** Código estable y verificable del motivo. */
   readonly reasonCode: PermissionDecisionReason;
-  /** Política coincidente, si hubo coincidencia explícita. */
+  /** Política coincidente sanitizada, si hubo coincidencia explícita. */
   readonly policyId?: string;
 }
 

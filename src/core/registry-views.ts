@@ -4,7 +4,6 @@ import type {
   AgentId,
   PermissionAuditEntry,
   PermissionAuditSnapshot,
-  Provider,
   ProviderId,
   Resource,
   Subject,
@@ -14,15 +13,11 @@ import type {
 } from "../contracts/index.js";
 import type { AgentRegistry } from "./agent-registry.js";
 import type { PermissionAuditLog } from "./permission-audit-log.js";
-import type { ProviderRegistry } from "./provider-registry.js";
+import type { ProviderRegistry, ProviderSummary } from "./provider-registry.js";
 import { assertValidIdentifier } from "./runtime.js";
 import type { TaskRegistry } from "./task-registry.js";
 
-/** Resumen inmutable de un proveedor sin exponer `execute` ni estado interno. */
-export interface ProviderSummary {
-  readonly id: ProviderId;
-  readonly name: string;
-}
+export type { ProviderSummary };
 
 /** Frontera interna de autorización utilizada por las vistas de solo lectura. */
 export interface ReadAuthorizer {
@@ -64,13 +59,6 @@ export interface ReadonlyProviderRegistry {
 export interface ReadonlyPermissionAuditLog {
   list(subject: Subject): readonly PermissionAuditEntry[];
   snapshot(subject: Subject): PermissionAuditSnapshot;
-}
-
-function toProviderSummary(provider: Provider): ProviderSummary {
-  return Object.freeze({
-    id: provider.id,
-    name: provider.name,
-  });
 }
 
 /** Crea una vista protegida que no expone métodos mutantes ni la instancia original. */
@@ -171,8 +159,7 @@ export function toReadonlyProviderRegistry(
     get: (subject: Subject, id: ProviderId): ProviderSummary | undefined => {
       assertValidIdentifier(id, "Provider id");
       authorizer.authorize(subject, "provider.read", { type: "provider", id });
-      const provider = registry.get(id);
-      return provider !== undefined ? toProviderSummary(provider) : undefined;
+      return registry.getSummary(id);
     },
     has: (subject: Subject, id: ProviderId): boolean => {
       assertValidIdentifier(id, "Provider id");
@@ -186,14 +173,13 @@ export function toReadonlyProviderRegistry(
       });
       return Object.freeze(
         registry
-          .list()
-          .filter((provider) =>
+          .listSummaries()
+          .filter((summary) =>
             authorizer.isAllowed(caller, "provider.read", {
               type: "provider",
-              id: provider.id,
+              id: summary.id,
             }),
-          )
-          .map(toProviderSummary),
+          ),
       );
     },
   });

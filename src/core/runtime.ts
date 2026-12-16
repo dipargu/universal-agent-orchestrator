@@ -126,6 +126,34 @@ export function readOwnDataProperty(
   return { present: true, valid: true, value: descriptor.value };
 }
 
+/**
+ * Lee una propiedad de datos recorriendo la cadena de prototipos sin invocar
+ * getters y rechazando cualquier descriptor accessor (propio o heredado).
+ */
+export function readSafeDataProperty(
+  target: object,
+  key: string,
+  label: string,
+): unknown {
+  let current: object | null = target;
+  const visited = new Set<object>();
+  while (current !== null && current !== Object.prototype) {
+    if (visited.has(current)) {
+      break;
+    }
+    visited.add(current);
+    const descriptor = Object.getOwnPropertyDescriptor(current, key);
+    if (descriptor !== undefined) {
+      if (descriptor.get !== undefined || descriptor.set !== undefined) {
+        throw new TypeError(`${label} must not be an accessor property.`);
+      }
+      return descriptor.value;
+    }
+    current = Object.getPrototypeOf(current) as object | null;
+  }
+  return undefined;
+}
+
 /** Verifica que un objeto plano no contenga getters, símbolos ni claves peligrosas. */
 export function assertSafePlainObject(
   value: unknown,

@@ -26,10 +26,12 @@ export class TaskNotFoundError extends Error {
 
 /** El agente referenciado no está registrado. */
 export class UnknownAgentError extends Error {
-  readonly agentId: string;
+  readonly agentId: string | undefined;
 
-  constructor(agentId: string) {
-    super(`Unknown agent: ${agentId}`);
+  constructor(agentId?: string) {
+    super(
+      agentId !== undefined ? `Unknown agent: ${agentId}` : "Unknown agent.",
+    );
     this.name = "UnknownAgentError";
     this.agentId = agentId;
   }
@@ -37,10 +39,14 @@ export class UnknownAgentError extends Error {
 
 /** El agente está deshabilitado y no puede recibir tareas. */
 export class AgentDisabledError extends Error {
-  readonly agentId: string;
+  readonly agentId: string | undefined;
 
-  constructor(agentId: string) {
-    super(`Agent is disabled: ${agentId}`);
+  constructor(agentId?: string) {
+    super(
+      agentId !== undefined
+        ? `Agent is disabled: ${agentId}`
+        : "Agent is disabled.",
+    );
     this.name = "AgentDisabledError";
     this.agentId = agentId;
   }
@@ -48,10 +54,14 @@ export class AgentDisabledError extends Error {
 
 /** El proveedor referenciado no está registrado. */
 export class UnknownProviderError extends Error {
-  readonly providerId: string;
+  readonly providerId: string | undefined;
 
-  constructor(providerId: string) {
-    super(`Unknown provider: ${providerId}`);
+  constructor(providerId?: string) {
+    super(
+      providerId !== undefined
+        ? `Unknown provider: ${providerId}`
+        : "Unknown provider.",
+    );
     this.name = "UnknownProviderError";
     this.providerId = providerId;
   }
@@ -70,11 +80,15 @@ export class AgentNotAssignedError extends Error {
 
 /** Transición de estado no permitida por la máquina de estados. */
 export class InvalidTaskTransitionError extends Error {
-  readonly from: TaskStatus;
+  readonly from: TaskStatus | undefined;
   readonly to: TaskStatus;
 
-  constructor(from: TaskStatus, to: TaskStatus) {
-    super(`Invalid task transition: ${from} -> ${to}`);
+  constructor(from: TaskStatus | undefined, to: TaskStatus) {
+    super(
+      from !== undefined
+        ? `Invalid task transition: ${from} -> ${to}`
+        : `Invalid task transition to ${to}.`,
+    );
     this.name = "InvalidTaskTransitionError";
     this.from = from;
     this.to = to;
@@ -83,10 +97,14 @@ export class InvalidTaskTransitionError extends Error {
 
 /** Ya hay una tarea ejecutándose en la instancia del motor. */
 export class EngineBusyError extends Error {
-  readonly activeTaskId: string;
+  readonly activeTaskId: string | undefined;
 
-  constructor(activeTaskId: string) {
-    super(`TaskEngine is busy executing task: ${activeTaskId}`);
+  constructor(activeTaskId?: string) {
+    super(
+      activeTaskId !== undefined
+        ? `TaskEngine is busy executing task: ${activeTaskId}`
+        : "TaskEngine is busy executing another task.",
+    );
     this.name = "EngineBusyError";
     this.activeTaskId = activeTaskId;
   }
@@ -94,11 +112,13 @@ export class EngineBusyError extends Error {
 
 /** No es seguro liberar el turno mientras una tarea sigue ejecutándose activamente. */
 export class InvalidExecutionRecoveryError extends Error {
-  readonly activeTaskId: string;
+  readonly activeTaskId: string | undefined;
 
-  constructor(activeTaskId: string) {
+  constructor(activeTaskId?: string) {
     super(
-      `Cannot recover execution slot while task "${activeTaskId}" is still actively running; cancel it or wait for timeout first.`,
+      activeTaskId !== undefined
+        ? `Cannot recover execution slot while task "${activeTaskId}" is still actively running; cancel it or wait for timeout first.`
+        : "Cannot recover execution slot while a task is still actively running; cancel it or wait for timeout first.",
     );
     this.name = "InvalidExecutionRecoveryError";
     this.activeTaskId = activeTaskId;
