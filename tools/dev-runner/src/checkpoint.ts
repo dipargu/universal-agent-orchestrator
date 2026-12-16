@@ -47,6 +47,7 @@ export interface BuildCheckpointInput {
   readonly branch: string;
   readonly sessionId: string | null;
   readonly validationStatus: CheckpointValidationStatus;
+  readonly pendingSnapshot: WorkspaceBaselineSnapshot;
   readonly baselineSnapshot: WorkspaceBaselineSnapshot;
 }
 
@@ -94,6 +95,7 @@ export function buildCheckpoint(input: BuildCheckpointInput): Checkpoint {
     sessionId: input.sessionId,
     validationStatus: input.validationStatus,
     baselineSnapshot: input.baselineSnapshot,
+    pendingSnapshot: input.pendingSnapshot,
   };
 }
 
@@ -133,7 +135,8 @@ export function validateWorkspaceBaselineSnapshot(
   const branch = assertNonEmptyString(obj["branch"], `${label}.branch`);
   const headCommit = assertNonEmptyString(obj["headCommit"], `${label}.headCommit`);
   const filesObj = assertObject(obj["files"], `${label}.files`);
-  const files: Record<string, WorkspaceFileEntry> = {};
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(headCommit)) throw new Error(`Invalid ${label}.headCommit.`);
+  const files: Record<string, WorkspaceFileEntry> = Object.create(null);
 
   for (const [key, entryRaw] of Object.entries(filesObj)) {
     const entry = assertObject(entryRaw, `${label}.files["${key}"]`);
@@ -156,7 +159,20 @@ export function validateWorkspaceBaselineSnapshot(
     if (linkTarget !== null && typeof linkTarget !== "string") {
       throw new Error(`${label}.files["${key}"].linkTarget must be string or null.`);
     }
+    const indexMode = entry["indexMode"];
+    if (key !== entry["path"] || key.startsWith("/") || key.split("/").some((v) => !v || v === ".." || v === ".") ||
+        entry["exists"] !== (kind !== "missing") ||
+        (kind === "symlink") !== (linkTarget !== null) ||
+        (indexMode === null) !== (indexOid === null) ||
+        (indexMode !== null && (typeof indexMode !== "string" || !/^\d{6}$/.test(indexMode))) ||
+        (indexOid !== null && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(indexOid)) ||
+        (kind === "file" && !/^\d+:[a-f0-9]{64}$/.test(worktreeHash ?? "")) ||
+        (kind === "symlink" && !/^[a-f0-9]{64}$/.test(worktreeHash ?? "")) ||
+        ((kind === "missing" || kind === "directory") && worktreeHash !== null)) {
+      throw new Error(`Inconsistent ${label} entry for "${key}".`);
+    }
     files[key] = {
+      indexMode,
       path: assertNonEmptyString(entry["path"], `${label}.files["${key}"].path`),
       statusXY: assertString(entry["statusXY"], `${label}.files["${key}"].statusXY`),
       exists: entry["exists"],
@@ -198,6 +214,8 @@ export function validateCheckpoint(raw: unknown): Checkpoint {
     throw new Error("checkpoint.sessionId must be string or null.");
   }
 
+  if (typeof obj["savedAt"] !== "string" || !Number.isFinite(Date.parse(obj["savedAt"])) ||
+      !Number.isSafeInteger(obj["attempt"])) throw new Error("Invalid checkpoint timestamp or attempt.");
   return {
     version: 1,
     queueName: assertNonEmptyString(obj["queueName"], "checkpoint.queueName"),
@@ -225,6 +243,7 @@ export function validateCheckpoint(raw: unknown): Checkpoint {
     branch: assertNonEmptyString(obj["branch"], "checkpoint.branch"),
     sessionId,
     validationStatus: validationStatus as CheckpointValidationStatus,
+    pendingSnapshot: validateWorkspaceBaselineSnapshot(obj["pendingSnapshot"], "checkpoint.pendingSnapshot"),
     baselineSnapshot: validateWorkspaceBaselineSnapshot(
       obj["baselineSnapshot"],
       "checkpoint.baselineSnapshot",
@@ -319,7 +338,7 @@ export function buildExecutionPrompt(options: {
     "- Preserve all existing tests.",
     "",
     "## Specification",
-    redactSecrets(options.specMarkdown.trim()),
+    redactSecrets(options.specMarkdown),
   ];
 
   if (options.checkpoint) {
@@ -368,7 +387,7 @@ export function buildReadOnlyReviewPrompt(options: {
     `- Modified files: ${options.modifiedFiles.length > 0 ? options.modifiedFiles.join(", ") : "(none)"}`,
     "",
     "## Specification",
-    redactSecrets(options.specMarkdown.trim()),
+    redactSecrets(options.specMarkdown),
     "",
     "## Required Verdict Format",
     'Emit exactly one verdict line as the very first line of your response: either "VERDICT: APPROVE" or "VERDICT: REJECT".',

@@ -31,6 +31,14 @@ export interface ProcessRunResult {
   readonly spawnError: string | null;
 }
 
+export class UnconfirmedTerminationError extends Error {}
+
+export function requireTermination(confirmed: boolean, operation: string): void {
+  if (confirmed !== true) {
+    throw new UnconfirmedTerminationError(`Cannot confirm termination of ${operation}. Manual intervention required.`);
+  }
+}
+
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_KILL_GRACE_MS = 2000;
 const DEFAULT_CONFIRM_TERMINATION_MS = 1500;
@@ -145,8 +153,8 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
   }
 
   return await new Promise<ProcessRunResult>((resolvePromise) => {
-    let stdout = "";
-    let stderr = "";
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let stdoutTruncated = false;
@@ -221,9 +229,9 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
 
       let terminationConfirmed = true;
       const pid = child.pid;
-      if (spawnError === null && pid !== undefined && pid > 0) {
+      if (pid !== undefined && pid > 0) {
         if (options.verifyTermination) {
-          terminationConfirmed = await options.verifyTermination(pid);
+          terminationConfirmed = await options.verifyTermination(pid).catch(() => false);
         } else if (timedOut || cancelled || useProcessGroup) {
           // Ensure no descendants in the process group outlive the parent process.
           if (useProcessGroup && isProcessGroupAlive(pid)) {
@@ -240,8 +248,8 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
       resolvePromise({
         exitCode,
         signal,
-        stdout,
-        stderr,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
         stdoutTruncated,
         stderrTruncated,
         timedOut,
@@ -295,10 +303,10 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
       const remaining = maxBytes - stdoutBytes;
       if (chunk.length > remaining) {
         stdoutTruncated = true;
-        stdout += chunk.subarray(0, remaining).toString("utf8");
+        stdout.push(chunk.subarray(0, remaining));
         stdoutBytes += remaining;
       } else {
-        stdout += chunk.toString("utf8");
+        stdout.push(chunk);
         stdoutBytes += chunk.length;
       }
     });
@@ -311,10 +319,10 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
       const remaining = maxBytes - stderrBytes;
       if (chunk.length > remaining) {
         stderrTruncated = true;
-        stderr += chunk.subarray(0, remaining).toString("utf8");
+        stderr.push(chunk.subarray(0, remaining));
         stderrBytes += remaining;
       } else {
-        stderr += chunk.toString("utf8");
+        stderr.push(chunk);
         stderrBytes += chunk.length;
       }
     });
@@ -327,6 +335,7 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
       void finalize(exitCode, signal, null);
     });
 
+    child.stdin?.on("error", (err) => { void finalize(null, null, err.message); });
     if (options.stdin !== undefined) {
       child.stdin?.write(options.stdin, "utf8");
     }

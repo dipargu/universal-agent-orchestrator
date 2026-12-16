@@ -1,5 +1,6 @@
-// Queue controller orchestrating authorized tasks, canonical single-writer locking, pause/resume, failover, and validation.
+// Queue controller orchestrating authorized tasks, canonical single-writer locking, pause/resume and validation.
 
+import { isUtf8 } from "node:buffer";
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type {
@@ -9,7 +10,7 @@ import type {
   ModelCatalogEntry,
   ObservableTokenMetrics,
   ProviderId,
-  ProviderSwitchRecord,
+  PauseRequestPayload,
   QueueConfig,
   QueueTaskConfig,
   QuotaReport,
@@ -29,22 +30,26 @@ import {
   loadCheckpoint,
   saveCheckpoint,
 } from "./checkpoint.js";
+import { requireTermination, UnconfirmedTerminationError } from "./process-runner.js";
 import { RunnerStateStore } from "./queue-store.js";
 import {
   acquireWriterLock,
+  computeCanonicalJsonSha256,
+  sha256Hex,
+  scanForSecrets,
   assertNotNestedRunner,
   assertSafeBranch,
   assertSupportedPlatform,
   resolveCanonicalWriterLockPath,
   snapshotProtectedTree,
   truncateSafe,
-  type WriterLockHandle,
 } from "./security.js";
 import {
   IndependentValidator,
   diffWorkspaceSnapshots,
   inspectGitWorkspace,
   parseReviewVerdict,
+  type ValidateTaskInput,
 } from "./validator.js";
 
 export interface QueueControllerOptions {
@@ -90,9 +95,10 @@ export interface RunOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface ResumeOptions extends RunOptions {
-  readonly clearExhausted?: boolean;
-  readonly acknowledgeFailure?: boolean;
+class PreflightStop extends Error {
+  constructor(readonly report: QuotaReport, detail: string) {
+    super(detail);
+  }
 }
 
 export class QueueController {
@@ -104,6 +110,7 @@ export class QueueController {
   readonly #modelCatalog: ReadonlyMap<string, ModelCatalogEntry>;
   readonly #pausePollIntervalMs: number;
   #activeRun = false;
+  #latestState: RunnerState | null = null;
   #activeAbortController: AbortController | null = null;
 
   constructor(options: QueueControllerOptions) {
@@ -131,7 +138,7 @@ export class QueueController {
       createIfMissing: false,
     });
     const pendingPause = await this.#store.readPauseRequest();
-    if (pendingPause && state.queueStatus === "running") {
+    if (pendingPause && pendingPause.id !== state.acknowledgedPauseId && state.queueStatus === "running") {
       return {
         ...state,
         pauseState: "requested",
@@ -141,15 +148,48 @@ export class QueueController {
     return state;
   }
 
-  async checkQuotas(): Promise<Readonly<Record<ProviderId, QuotaReport>>> {
-    const [antigravity, codex] = await Promise.all([
-      this.#adapters.antigravity.checkQuota(this.#repoRoot, this.#config.lowQuotaThresholdPercent),
-      this.#adapters.codex.checkQuota(this.#repoRoot, this.#config.lowQuotaThresholdPercent),
-    ]);
-    return { antigravity, codex };
+  async checkQuotas(signal?: AbortSignal): Promise<Readonly<Record<ProviderId, QuotaReport>>> {
+    assertNotNestedRunner();
+    assertSupportedPlatform();
+    const path = await resolveCanonicalWriterLockPath(this.#repoRoot);
+    const lock = await acquireWriterLock(path, "quota", this.#repoRoot);
+    try {
+      const antigravity = await this.#queryQuota("antigravity", signal);
+      const codex = await this.#queryQuota("codex", signal);
+      return { antigravity, codex };
+    } catch (err) {
+      if (err instanceof UnconfirmedTerminationError) await lock.markUnconfirmedTermination(err.message);
+      throw err;
+    } finally {
+      await lock.release();
+    }
   }
 
-  async simulate(): Promise<SimulationReport> {
+  async #queryQuota(provider: ProviderId, signal?: AbortSignal): Promise<QuotaReport> {
+    signal?.throwIfAborted();
+    const report = await this.#adapters[provider].checkQuota(
+      this.#repoRoot, this.#config.lowQuotaThresholdPercent, signal,
+    );
+    requireTermination(report.terminationConfirmed, `${provider} quota query`);
+    signal?.throwIfAborted();
+    return report;
+  }
+
+  async #preflight(provider: ProviderId, signal: AbortSignal): Promise<QuotaReport> {
+    const report = await this.#queryQuota(provider, signal);
+    if (report.paidCreditsUsed === "confirmed_used") {
+      throw new PreflightStop(report, `${provider} reported confirmed paid credits usage.`);
+    }
+    if (report.provider !== provider || report.source !== "cli_usage" || report.failureCategory !== "none" ||
+        (report.status !== "ok" && report.status !== "low") ||
+        report.remainingPercent === null || !(report.remainingPercent > 0 && report.remainingPercent <= 100) ||
+        report.paidCreditsUsed !== "confirmed_zero") {
+      throw new PreflightStop(report, `Blocked ${provider} preflight (${report.status}, ${report.failureCategory}, credits ${report.paidCreditsUsed}).`);
+    }
+    return report;
+  }
+
+  async simulate(signal?: AbortSignal): Promise<SimulationReport> {
     const state = await this.#store.loadOrInit(this.#config, this.#repoRoot, {
       createIfMissing: false,
     });
@@ -161,7 +201,7 @@ export class QueueController {
     let dirtyFilesCount = 0;
 
     try {
-      const gitNow = await inspectGitWorkspace(this.#repoRoot);
+      const gitNow = await inspectGitWorkspace(this.#repoRoot, signal);
       actualBranch = gitNow.branch;
       dirtyFilesCount = gitNow.dirtyFiles.length;
       workingTreeClean = dirtyFilesCount === 0;
@@ -216,14 +256,14 @@ export class QueueController {
   async pause(reason = "Paused by operator"): Promise<RunnerState> {
     const cleanReason = reason.trim() || "Paused by operator";
     // Always persist the out-of-band pause request first so an active writer cannot miss it.
-    await this.#store.writePauseRequest(cleanReason);
+    const request = await this.#store.writePauseRequest(cleanReason);
 
     if (this.#activeAbortController) {
       this.#activeAbortController.abort();
     }
 
     const lockPath = await resolveCanonicalWriterLockPath(this.#repoRoot);
-    let lock: WriterLockHandle | null = null;
+    let lock;
     try {
       lock = await acquireWriterLock(lockPath, `pause:${this.#config.name}`, this.#repoRoot);
     } catch {
@@ -240,19 +280,15 @@ export class QueueController {
 
     try {
       const state = await this.#store.loadOrInit(this.#config, this.#repoRoot);
-      const updated = await this.#updateQueueState(state, {
-        queueStatus: "paused",
-        pauseState: "confirmed",
-        pauseReason: cleanReason,
-      });
-      await this.#store.clearPauseRequest();
-      return updated;
+      if (state.queueStatus === "failed" || state.requiresManualDecision || state.queueStatus === "completed") return state;
+      if (state.queueStatus === "running") throw new Error("Interrupted writer. Manual inspection required.");
+      return await this.#confirmPause(state, cleanReason, request.id);
     } finally {
       await lock.release();
     }
   }
 
-  async resume(options: ResumeOptions = {}): Promise<RunnerState> {
+  async resume(options: RunOptions = {}): Promise<RunnerState> {
     return await this.#runWithLock({ ...options, isResume: true });
   }
 
@@ -260,7 +296,7 @@ export class QueueController {
     return await this.#runWithLock({ ...options, isResume: false });
   }
 
-  async #runWithLock(options: ResumeOptions & { readonly isResume: boolean }): Promise<RunnerState> {
+  async #runWithLock(options: RunOptions & { readonly isResume: boolean }): Promise<RunnerState> {
     assertNotNestedRunner();
     assertSupportedPlatform();
 
@@ -273,16 +309,14 @@ export class QueueController {
       throw new Error("Another writer is already active in this controller instance.");
     }
 
-    const gitPre = await inspectGitWorkspace(this.#repoRoot);
-    assertSafeBranch(gitPre.branch, this.#config.expectedBranch);
-
     const lockPath = await resolveCanonicalWriterLockPath(this.#repoRoot);
     const lock = await acquireWriterLock(lockPath, `queue:${this.#config.name}`, this.#repoRoot);
     this.#activeRun = true;
     const internalAbort = new AbortController();
     this.#activeAbortController = internalAbort;
 
-    let externalPauseReason: string | null = null;
+    let activeTask: QueueTaskConfig | null = null;
+    let acknowledged: string | null = null;
     const onExternalAbort = (): void => {
       internalAbort.abort();
     };
@@ -294,106 +328,45 @@ export class QueueController {
       }
     }
 
-    // Clear stale pause request when explicitly resuming; otherwise honor pending pause request.
-    if (options.isResume) {
-      await this.#store.clearPauseRequest();
-    }
-
-    const pausePoller = setInterval(() => {
-      if (internalAbort.signal.aborted) {
-        return;
-      }
-      void this.#store
-        .readPauseRequest()
-        .then((req) => {
-          if (req && !internalAbort.signal.aborted) {
-            externalPauseReason = req.reason;
-            internalAbort.abort();
-          }
-        })
-        .catch(() => undefined);
-    }, this.#pausePollIntervalMs);
-    pausePoller.unref?.();
-
+    const signal = internalAbort.signal;
+    let pausePoller: NodeJS.Timeout | undefined;
+    const pendingRequest = async (): Promise<PauseRequestPayload | null> => {
+      const request = await this.#store.readPauseRequest();
+      return request && request.id !== acknowledged ? request : null;
+    };
     try {
       let state = await this.#store.loadOrInit(this.#config, this.#repoRoot);
-
-      if (options.isResume) {
-        if (
-          (state.queueStatus === "failed" || state.requiresManualDecision) &&
-          options.acknowledgeFailure !== true
-        ) {
-          throw new Error(
-            "Queue is stopped after a definitive failure or manual-decision gate; resolve workspace issues and pass acknowledgeFailure=true to resume.",
-          );
-        }
-
-        const now = new Date().toISOString();
-        const updatedTasks: Record<string, TaskRuntimeState> = { ...state.tasks };
-        for (const task of this.#config.tasks) {
-          const current = updatedTasks[task.id];
-          if (!current) {
-            continue;
-          }
-          // Reset interrupted running/validating tasks to pending; never re-run completed tasks.
-          if (current.state === "running" || current.state === "validating") {
-            updatedTasks[task.id] = {
-              ...current,
-              state: "pending",
-              updatedAt: now,
-            };
-          }
-        }
-
-        state = {
-          ...state,
-          queueStatus: "idle",
-          pauseState: "none",
-          pauseReason: null,
-          requiresManualDecision: false,
-          exhaustedProviders: options.clearExhausted === false ? state.exhaustedProviders : [],
-          tasks: updatedTasks,
-          updatedAt: now,
-        };
-        await this.#store.save(state);
-      } else {
-        if (state.queueStatus === "paused") {
-          return state;
-        }
-        if (state.queueStatus === "failed" || state.requiresManualDecision) {
-          throw new Error(
-            "Queue is stopped after a definitive failure; inspect pending changes and use resume with manual acknowledgement.",
-          );
-        }
-        const pendingPause = await this.#store.readPauseRequest();
-        if (pendingPause) {
-          state = await this.#updateQueueState(state, {
-            queueStatus: "paused",
-            pauseState: "confirmed",
-            pauseReason: pendingPause.reason,
-          });
-          await this.#store.clearPauseRequest();
-          return state;
-        }
+      if (state.queueStatus === "failed" || state.requiresManualDecision ||
+          Object.values(state.tasks).some((item) => item.state === "failed")) {
+        throw new Error("Definitive failure or manual-decision gate. Inspect pending work and authorize a new queue.");
       }
+      if (state.queueStatus === "running") throw new Error("Interrupted writer. Manual inspection required.");
+      if (state.queueStatus === "completed" || (!options.isResume && state.queueStatus === "paused")) return state;
 
-      // Enforce clean working tree on fresh run; verify baseline continuity on resume.
+      this.#latestState = state;
+      acknowledged = state.acknowledgedPauseId;
+      const checkPause = async (): Promise<void> => {
+        if (await pendingRequest()) internalAbort.abort();
+        signal.throwIfAborted();
+      };
+      await checkPause();
+      pausePoller = setInterval(() => {
+        if (!signal.aborted) void checkPause().catch(() => internalAbort.abort());
+      }, this.#pausePollIntervalMs);
+      pausePoller.unref();
+
+      const gitPre = await inspectGitWorkspace(this.#repoRoot, signal);
+      assertSafeBranch(gitPre.branch, this.#config.expectedBranch);
       state = await this.#verifyAndEstablishBaseline(state, gitPre);
-
       state = await this.#updateQueueState(state, {
         queueStatus: "running",
         pauseState: "none",
         pauseReason: null,
+        exhaustedProviders: [],
       });
 
       for (const task of this.#config.tasks) {
-        if (internalAbort.signal.aborted) {
-          return await this.#confirmPause(
-            state,
-            externalPauseReason ?? "Cancelled by signal.",
-          );
-        }
-
+        await checkPause();
         const currentTaskState = state.tasks[task.id];
         if (!currentTaskState || currentTaskState.state === "completed") {
           continue;
@@ -405,17 +378,6 @@ export class QueueController {
           });
           continue;
         }
-        if (currentTaskState.state === "failed") {
-          // B05: Never advance past a failed task.
-          state = await this.#blockRemainingDependentTasks(state, task.id);
-          return await this.#updateQueueState(state, {
-            queueStatus: "failed",
-            pauseState: "none",
-            pauseReason: currentTaskState.lastError ?? `Task "${task.id}" failed.`,
-            requiresManualDecision: true,
-          });
-        }
-
         const unmetDeps = task.dependencies.filter(
           (depId) => state.tasks[depId]?.state !== "completed",
         );
@@ -427,21 +389,12 @@ export class QueueController {
           continue;
         }
 
-        state = await this.#executeTask(
-          state,
-          task,
-          internalAbort.signal,
-          lock,
-          () => externalPauseReason,
-        );
-
-        if (state.queueStatus === "paused") {
-          await this.#store.clearPauseRequest();
-          return state;
-        }
+        activeTask = task;
+        state = await this.#executeTask(state, task, signal, checkPause);
+        activeTask = null;
+        if (state.queueStatus === "paused") return state;
 
         if (state.tasks[task.id]?.state === "failed" || state.queueStatus === "failed") {
-          // B05: Stop the entire queue immediately on any definitive task failure (even for independent tasks).
           state = await this.#blockRemainingDependentTasks(state, task.id);
           return await this.#updateQueueState(state, {
             queueStatus: "failed",
@@ -464,7 +417,38 @@ export class QueueController {
           allCompleted || anyFailed ? null : "Some tasks remain blocked or pending.",
         requiresManualDecision: anyFailed,
       });
+    } catch (err) {
+      const current = this.#latestState;
+      if (err instanceof UnconfirmedTerminationError) {
+        await lock.markUnconfirmedTermination(err.message);
+        if (!current) throw err;
+        return await this.#interrupt(current, activeTask, err.message, "timeout", { unconfirmed: true });
+      }
+      if (!current) throw err;
+      const cancelled = signal.aborted;
+      const report = err instanceof PreflightStop ? err.report : undefined;
+      if (cancelled || report) {
+        const request = await pendingRequest().catch(() => null);
+        const reason = err instanceof PreflightStop ? err.message : request?.reason ?? "Cancelled by signal.";
+        try {
+          return await this.#interrupt(current, activeTask, reason, report?.failureCategory ?? "cancelled",
+            { report, requestId: request?.id });
+        } catch (failure) {
+          if (failure instanceof UnconfirmedTerminationError) {
+            await lock.markUnconfirmedTermination(failure.message);
+            return await this.#interrupt(current, activeTask, failure.message, "timeout", { unconfirmed: true });
+          }
+          await this.#interrupt(current, activeTask, "Checkpoint unavailable. Inspect pending work.", "execution_error");
+          throw failure;
+        }
+      }
+      if (current.queueStatus === "running") {
+        await this.#interrupt(current, activeTask, "Workspace or execution error. Inspect before continuing.",
+          "execution_error");
+      }
+      throw err;
     } finally {
+      this.#latestState = null;
       clearInterval(pausePoller);
       if (options.signal) {
         options.signal.removeEventListener("abort", onExternalAbort);
@@ -483,7 +467,7 @@ export class QueueController {
         reason: "Additional budget must remain 0 EUR and paid credits must remain disabled.",
       };
     }
-    if (!bp.ownerVerifiedBillingSettings) {
+    if (bp.ownerVerifiedBillingSettings !== true) {
       return {
         ok: false,
         reason:
@@ -508,132 +492,86 @@ export class QueueController {
       });
     }
 
-    if (gitPre.headCommit !== state.validatedBaseline.headCommit) {
-      throw new Error(
-        `Repository HEAD changed since last validated baseline (expected ${state.validatedBaseline.headCommit}, got ${gitPre.headCommit}).`,
-      );
-    }
-
-    // Check if an interrupted task has a valid checkpoint; if not, working tree must match validatedBaseline.
-    const hasResumableCheckpointTask = Object.values(state.tasks).some(
-      (t) => t.state === "pending" && t.lastCheckpointPath !== null,
-    );
-    if (!hasResumableCheckpointTask) {
-      const unexpectedDiff = diffWorkspaceSnapshots(state.validatedBaseline, gitPre.baseline);
-      if (unexpectedDiff.changedFiles.length > 0) {
-        throw new Error(
-          `Unexpected workspace modifications detected relative to validated baseline: ${unexpectedDiff.changedFiles.join(", ")}.`,
-        );
-      }
-    }
-
+    const pending = Object.values(state.tasks).filter((t) => t.state === "pending" && t.lastCheckpointPath);
+    if (pending.length > 1) throw new Error("Multiple pending checkpoints.");
+    const expected = pending[0] ? (await this.#loadBoundCheckpoint(pending[0])).pendingSnapshot : state.validatedBaseline;
+    this.#assertWorkspace(expected, gitPre.baseline);
     return state;
+  }
+
+  #assertWorkspace(expected: WorkspaceBaselineSnapshot, current: WorkspaceBaselineSnapshot): void {
+    const changes = diffWorkspaceSnapshots(expected, current).changedFiles;
+    if (current.branch !== expected.branch || current.headCommit !== expected.headCommit || changes.length) {
+      throw new Error(`Unexpected workspace changes (branch, HEAD or paths): ${changes.join(", ")}.`);
+    }
+  }
+
+  async #loadBoundCheckpoint(task: TaskRuntimeState): Promise<Checkpoint> {
+    const checkpoint = await loadCheckpoint(task.lastCheckpointPath!, {
+      checkpointsDir: this.#store.checkpointsDir,
+      queueName: this.#config.name,
+      taskId: task.id,
+      taskSpecSha256: task.taskSpecSha256,
+      promptSha256: task.promptSha256,
+    });
+    const spec = this.#config.tasks.find((t) => t.id === task.id)!;
+    if (computeCanonicalJsonSha256(checkpoint) !== task.checkpointSha256 ||
+        checkpoint.promptFile !== spec.promptFile || checkpoint.attempt !== task.attempts ||
+        checkpoint.provider !== task.activeProvider || checkpoint.model !== task.activeModel ||
+        checkpoint.reasoningEffort !== task.activeReasoningEffort || checkpoint.sessionId !== task.sessionId ||
+        checkpoint.baseCommit !== task.baselineSnapshot?.headCommit || checkpoint.branch !== task.baselineSnapshot.branch ||
+        computeCanonicalJsonSha256(checkpoint.baselineSnapshot) !== computeCanonicalJsonSha256(task.baselineSnapshot) ||
+        checkpoint.pendingSnapshot.headCommit !== checkpoint.baseCommit || checkpoint.pendingSnapshot.branch !== checkpoint.branch) {
+      throw new Error("Checkpoint does not match the authorized task and original baseline.");
+    }
+    return checkpoint;
+  }
+
+  async #readSpec(task: QueueTaskConfig, runtime: TaskRuntimeState): Promise<string> {
+    const bytes = await readFile(resolve(this.#repoRoot, task.promptFile));
+    if (sha256Hex(bytes) !== runtime.promptSha256 || !isUtf8(bytes)) {
+      throw new Error(`Prompt for "${task.id}" modified after authorization or invalid UTF-8.`);
+    }
+    const text = bytes.toString("utf8");
+    if (scanForSecrets(text).length) throw new Error("Prompt contains potential secrets.");
+    return text;
   }
 
   async #executeTask(
     initialState: RunnerState,
     task: QueueTaskConfig,
     signal: AbortSignal,
-    lock: WriterLockHandle,
-    getExternalPauseReason: () => string | null,
+    checkPause: () => Promise<void>,
   ): Promise<RunnerState> {
     let state = initialState;
-    const specMarkdown = await readFile(resolve(this.#repoRoot, task.promptFile), "utf8");
-    const taskStateInit = state.tasks[task.id]!;
-
-    // Preserve the task's original baseline across resumes; otherwise snapshot current validated workspace.
-    let taskBaseline: WorkspaceBaselineSnapshot;
-    if (taskStateInit.baselineSnapshot !== null) {
-      taskBaseline = taskStateInit.baselineSnapshot;
-    } else {
-      const gitStart = await inspectGitWorkspace(this.#repoRoot, signal);
-      taskBaseline = gitStart.baseline;
-      state = await this.#updateTaskState(state, task.id, {
-        baselineSnapshot: taskBaseline,
-      });
-    }
-
-    // Strict checkpoint validation on resume: never silently discard a corrupted or incompatible checkpoint.
-    let checkpoint: Checkpoint | null = null;
-    const existingCpPath = state.tasks[task.id]?.lastCheckpointPath;
-    if (existingCpPath) {
-      checkpoint = await loadCheckpoint(existingCpPath, {
-        checkpointsDir: this.#store.checkpointsDir,
-        queueName: this.#config.name,
-        taskId: task.id,
-        taskSpecSha256: taskStateInit.taskSpecSha256,
-        promptSha256: taskStateInit.promptSha256,
-      });
-      // Restore original baseline from checkpoint if present.
-      taskBaseline = checkpoint.baselineSnapshot;
-    }
+    const initial = state.tasks[task.id]!;
+    const taskBaseline = initial.baselineSnapshot ?? state.validatedBaseline!;
+    this.#assertWorkspace(state.validatedBaseline!, taskBaseline);
+    let checkpoint = initial.lastCheckpointPath ? await this.#loadBoundCheckpoint(initial) : null;
+    this.#assertWorkspace(checkpoint?.pendingSnapshot ?? taskBaseline,
+      (await inspectGitWorkspace(this.#repoRoot, signal)).baseline);
+    state = await this.#updateTaskState(state, task.id, { baselineSnapshot: taskBaseline });
 
     const protectedHashesBefore = await snapshotProtectedTree(this.#repoRoot);
     let correctiveInstructions: string[] = [];
-
     while (true) {
-      if (signal.aborted) {
-        const reason = getExternalPauseReason() ?? "Cancelled by signal.";
-        state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
-          pendingWork: ["Resume interrupted task execution."],
-          resultsAndErrors: [reason],
-        });
-        return await this.#confirmPause(state, reason);
-      }
-
+      await checkPause();
       const taskState = state.tasks[task.id]!;
-      let activeProvider = taskState.activeProvider;
-      let activeModel = taskState.activeModel;
-      let activeEffort = taskState.activeReasoningEffort;
-      let adapter = this.#adapters[activeProvider];
-
-      // Pre-flight quota check.
-      const quotaReport = await adapter.checkQuota(
-        this.#repoRoot,
-        this.#config.lowQuotaThresholdPercent,
-      );
-
-      if (quotaReport.paidCreditsUsed === "confirmed_used") {
-        const msg = `Blocked: provider ${activeProvider} reported confirmed paid credits usage.`;
-        state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
-          pendingWork: ["Verify provider billing configuration before resuming."],
-          resultsAndErrors: [msg],
-        });
-        return await this.#confirmPause(state, msg, true);
-      }
-
-      if (quotaReport.status === "low") {
+      const { activeProvider, activeModel, activeReasoningEffort: activeEffort } = taskState;
+      const adapter = this.#adapters[activeProvider];
+      const quota = await this.#preflight(activeProvider, signal);
+      const specMarkdown = await this.#readSpec(task, taskState);
+      this.#assertWorkspace(checkpoint?.pendingSnapshot ?? taskBaseline,
+        (await inspectGitWorkspace(this.#repoRoot, signal)).baseline);
+      if (quota.status === "low") {
         const saved = await this.#saveAndLoadCheckpoint(state, task, taskBaseline, "not_run", {
-          pendingWork: ["Complete task; provider quota is low."],
-          resultsAndErrors: [`Low quota warning for ${activeProvider}: ${quotaReport.detail}`],
+          resultsAndErrors: [`Low quota: ${quota.detail}`],
         });
+        this.#assertWorkspace(checkpoint?.pendingSnapshot ?? taskBaseline, saved.checkpoint.pendingSnapshot);
         state = saved.state;
         checkpoint = saved.checkpoint;
       }
-
-      if (
-        quotaReport.status === "exhausted" ||
-        state.exhaustedProviders.includes(activeProvider)
-      ) {
-        const failover = await this.#handleQuotaExhaustion(
-          state,
-          task,
-          activeProvider,
-          quotaReport.detail,
-          taskBaseline,
-        );
-        state = failover.state;
-        if (!failover.switched) {
-          return state;
-        }
-        checkpoint = failover.checkpoint ?? checkpoint;
-        const refreshed = state.tasks[task.id]!;
-        activeProvider = refreshed.activeProvider;
-        activeModel = refreshed.activeModel;
-        activeEffort = refreshed.activeReasoningEffort;
-        adapter = this.#adapters[activeProvider];
-      }
-
+      await checkPause();
       const cliModel = this.#resolveCliModel(activeModel);
       const nextAttempt = state.tasks[task.id]!.attempts + 1;
 
@@ -666,15 +604,7 @@ export class QueueController {
 
       const turnFinishedAt = new Date().toISOString();
 
-      if (!execResult.terminationConfirmed) {
-        return await this.#handleUnconfirmedTermination(
-          state,
-          task,
-          taskBaseline,
-          lock,
-          `Implementation process (${activeProvider}) termination could not be confirmed.`,
-        );
-      }
+      requireTermination(execResult.terminationConfirmed, "implementation");
 
       if (execResult.sessionId !== null) {
         state = await this.#updateTaskState(state, task.id, {
@@ -682,53 +612,7 @@ export class QueueController {
         });
       }
 
-      // Optional proactive compaction when context exceeds configured threshold and CLI supports it.
       let didCompact = false;
-      const threshold = task.compactContextThresholdTokens;
-      if (
-        execResult.ok &&
-        threshold !== undefined &&
-        execResult.tokens.inputTokens !== null &&
-        execResult.tokens.inputTokens >= threshold &&
-        adapter.supportsCompaction &&
-        execResult.sessionId !== null
-      ) {
-        const compactRes = await adapter.compactSession(
-          this.#repoRoot,
-          execResult.sessionId,
-          30_000,
-          signal,
-        );
-        if (compactRes.terminationConfirmed === false) {
-          return await this.#handleUnconfirmedTermination(
-            state,
-            task,
-            taskBaseline,
-            lock,
-            `Compaction process (${activeProvider}) termination could not be confirmed.`,
-          );
-        }
-        if (compactRes.cancelled) {
-          const reason = getExternalPauseReason() ?? "Cancelled during compaction.";
-          state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
-            pendingWork: ["Resume task after cancelled compaction."],
-            resultsAndErrors: [reason],
-          });
-          state = await this.#updateTaskState(state, task.id, {
-            state: "pending",
-            lastError: reason,
-            lastFailureCategory: "cancelled",
-          });
-          return await this.#confirmPause(state, reason);
-        }
-        if (compactRes.compacted) {
-          didCompact = true;
-          state = await this.#updateTaskState(state, task.id, {
-            compactions: state.tasks[task.id]!.compactions + 1,
-          });
-        }
-      }
-
       const recordImplMetric = async (
         failureCategory: FailureCategory,
         validationPassed: boolean | null,
@@ -751,43 +635,43 @@ export class QueueController {
         });
       };
 
-      // Handle cancellation / pause request.
-      if (execResult.cancelled || execResult.failureCategory === "cancelled") {
-        await recordImplMetric("cancelled", null);
-        const reason = getExternalPauseReason() ?? execResult.errorMessage ?? "Execution cancelled.";
-        state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
-          pendingWork: ["Resume cancelled task from checkpoint."],
-          resultsAndErrors: [reason],
-        });
-        state = await this.#updateTaskState(state, task.id, {
-          state: "pending",
-          lastError: reason,
-          lastFailureCategory: "cancelled",
-        });
-        return await this.#confirmPause(state, reason);
-      }
+      await recordImplMetric(signal.aborted ? "cancelled" : execResult.failureCategory, null);
+      signal.throwIfAborted();
 
-      // Handle confirmed runtime quota exhaustion -> checkpoint + at most 1x failover.
-      if (!execResult.ok && execResult.failureCategory === "quota_exhausted") {
-        await recordImplMetric("quota_exhausted", null);
-        const failover = await this.#handleQuotaExhaustion(
-          state,
-          task,
-          activeProvider,
-          execResult.errorMessage ?? "Confirmed quota exhaustion during execution.",
-          taskBaseline,
+      const threshold = task.compactContextThresholdTokens;
+      if (
+        execResult.ok &&
+        threshold !== undefined &&
+        execResult.tokens.inputTokens !== null &&
+        execResult.tokens.inputTokens >= threshold &&
+        adapter.supportsCompaction &&
+        execResult.sessionId !== null
+      ) {
+        const compactRes = await adapter.compactSession(
+          this.#repoRoot,
+          execResult.sessionId,
+          30_000,
+          signal,
         );
-        state = failover.state;
-        if (!failover.switched) {
-          return state;
+        requireTermination(compactRes.terminationConfirmed, "compaction");
+        signal.throwIfAborted();
+        if (compactRes.compacted) {
+          didCompact = true;
+          state = await this.#updateTaskState(state, task.id, {
+            compactions: state.tasks[task.id]!.compactions + 1,
+          });
+          await recordImplMetric("none", null);
         }
-        checkpoint = failover.checkpoint ?? checkpoint;
-        continue;
       }
 
-      // Handle context exhaustion -> compact (Antigravity) or fresh session from checkpoint (Codex); NEVER switch provider.
+      if (execResult.failureCategory === "quota_exhausted" || execResult.failureCategory === "rate_limited" ||
+          execResult.failureCategory === "malformed_output" || execResult.cancelled) {
+        return await this.#interrupt(state, task, execResult.errorMessage ?? execResult.failureCategory,
+          execResult.failureCategory);
+      }
+
+      // Recover context on the same provider within the task limit.
       if (!execResult.ok && execResult.failureCategory === "context_exhausted") {
-        await recordImplMetric("context_exhausted", null);
         const errMsg = execResult.errorMessage ?? "Context window exhausted.";
         const saved = await this.#saveAndLoadCheckpoint(state, task, taskBaseline, "not_run", {
           pendingWork: ["Continue task with reduced context from checkpoint."],
@@ -806,6 +690,9 @@ export class QueueController {
           });
         }
 
+        state = await this.#updateTaskState(state, task.id, {
+          contextRecoveries: recoveriesUsed + 1,
+        });
         let compacted = false;
         const currentSession = state.tasks[task.id]!.sessionId;
         if (adapter.supportsCompaction && currentSession !== null) {
@@ -815,35 +702,20 @@ export class QueueController {
             30_000,
             signal,
           );
-          if (compactRes.terminationConfirmed === false) {
-            return await this.#handleUnconfirmedTermination(
-              state,
-              task,
-              taskBaseline,
-              lock,
-              `Context-recovery compaction process (${activeProvider}) termination could not be confirmed.`,
-            );
-          }
-          if (compactRes.cancelled) {
-            const reason = getExternalPauseReason() ?? "Cancelled during context recovery compaction.";
-            state = await this.#updateTaskState(state, task.id, {
-              state: "pending",
-              lastError: reason,
-              lastFailureCategory: "cancelled",
-            });
-            return await this.#confirmPause(state, reason);
-          }
+          requireTermination(compactRes.terminationConfirmed, "context recovery");
+          signal.throwIfAborted();
           compacted = compactRes.compacted;
         }
 
         state = await this.#updateTaskState(state, task.id, {
-          contextRecoveries: recoveriesUsed + 1,
           compactions: state.tasks[task.id]!.compactions + (compacted ? 1 : 0),
           // If compaction is unavailable or failed, clear sessionId to start a fresh session from checkpoint.
           sessionId: compacted ? currentSession : null,
           lastError: errMsg,
           lastFailureCategory: "context_exhausted",
         });
+        didCompact = compacted;
+        await recordImplMetric("context_exhausted", null);
         correctiveInstructions = [
           "Previous session hit context limits. Continue strictly from the checkpoint without losing original requirements.",
         ];
@@ -856,7 +728,6 @@ export class QueueController {
         (execResult.failureCategory === "auth_failure" ||
           execResult.failureCategory === "security_denial")
       ) {
-        await recordImplMetric(execResult.failureCategory, null);
         const errMsg = execResult.errorMessage ?? execResult.failureCategory;
         state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
           pendingWork: ["Resolve authentication or security denial before retrying."],
@@ -869,9 +740,8 @@ export class QueueController {
         });
       }
 
-      // Handle rate_limited, execution_error, timeout, or malformed_output within corrective retry limit (never switch provider).
+      // Only execution errors and timeouts are eligible for a corrective attempt.
       if (!execResult.ok) {
-        await recordImplMetric(execResult.failureCategory, null);
         const errMsg = execResult.errorMessage ?? `Execution failed (${execResult.failureCategory}).`;
         const saved = await this.#saveAndLoadCheckpoint(state, task, taskBaseline, "not_run", {
           pendingWork: ["Retry after resolving execution failure."],
@@ -901,13 +771,11 @@ export class QueueController {
         continue;
       }
 
-      // Agent reported success -> enter independent validation.
       state = await this.#updateTaskState(state, task.id, {
         state: "validating",
       });
 
-      // Run optional independent read-only review via alternate provider.
-      let reviewOutcome: { readonly passed: boolean; readonly summary: string } | null = null;
+      let reviewOutcome: ValidateTaskInput["reviewResult"] = null;
       if (
         task.independentReview.enabled &&
         task.independentReview.provider &&
@@ -916,12 +784,10 @@ export class QueueController {
         const reviewResult = await this.#runIndependentReview(
           state,
           task,
-          specMarkdown,
           nextAttempt,
           taskBaseline,
           signal,
-          lock,
-          getExternalPauseReason,
+          checkPause,
         );
         state = reviewResult.state;
         if (reviewResult.paused) {
@@ -930,20 +796,7 @@ export class QueueController {
         reviewOutcome = reviewResult.outcome;
       }
 
-      if (signal.aborted) {
-        const reason = getExternalPauseReason() ?? "Cancelled before independent validation.";
-        state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
-          pendingWork: ["Re-run independent validation on resume."],
-          resultsAndErrors: [reason],
-        });
-        state = await this.#updateTaskState(state, task.id, {
-          state: "pending",
-          lastError: reason,
-          lastFailureCategory: "cancelled",
-        });
-        return await this.#confirmPause(state, reason);
-      }
-
+      await checkPause();
       const validation = await this.#validator.validate({
         config: this.#config,
         task,
@@ -953,29 +806,12 @@ export class QueueController {
         signal,
       });
 
-      if (signal.aborted) {
-        const reason = getExternalPauseReason() ?? "Cancelled during independent validation.";
-        state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
-          pendingWork: ["Re-run independent validation on resume."],
-          resultsAndErrors: [reason],
-        });
-        state = await this.#updateTaskState(state, task.id, {
-          state: "pending",
-          lastError: reason,
-          lastFailureCategory: "cancelled",
-        });
-        return await this.#confirmPause(state, reason);
-      }
-
+      await checkPause();
       await recordImplMetric(validation.passed ? "none" : "validation_failed", validation.passed);
 
       if (validation.passed) {
-        // Update validatedBaseline so validated changes persist cleanly into subsequent tasks without auto-commits.
-        const postTaskGit = await inspectGitWorkspace(this.#repoRoot);
-        state = await this.#updateQueueState(state, {
-          validatedBaseline: postTaskGit.baseline,
-        });
-        state = await this.#updateTaskState(state, task.id, {
+        if (!validation.validatedBaseline) throw new Error("Missing verified workspace.");
+        state = await this.#updateTaskState({ ...state, validatedBaseline: validation.validatedBaseline }, task.id, {
           state: "completed",
           lastError: null,
           lastFailureCategory: "none",
@@ -994,22 +830,19 @@ export class QueueController {
         return state;
       }
 
-      // Validation failed -> save checkpoint and retry up to maxCorrectiveAttempts (max 2).
       const reasons =
         validation.failureReasons.length > 0
           ? validation.failureReasons
           : ["Independent validation failed."];
 
-      const saved = await this.#saveAndLoadCheckpoint(state, task, taskBaseline, "failed", {
+      state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "failed", {
         testsRun: validation.checks.map((c) => `${c.command}: ${c.passed ? "PASS" : "FAIL"}`),
         resultsAndErrors: reasons,
         pendingWork: ["Fix all independent validation failures."],
       });
-      state = saved.state;
-      checkpoint = saved.checkpoint;
-
       const correctiveUsed = state.tasks[task.id]!.correctiveAttempts;
-      if (correctiveUsed >= task.maxCorrectiveAttempts) {
+      if (!validation.workspaceStable || !validation.protectedFilesOk || !validation.branchOk ||
+          !validation.headCommitOk || correctiveUsed >= task.maxCorrectiveAttempts) {
         return await this.#updateTaskState(state, task.id, {
           state: "failed",
           lastError: reasons.join(" | "),
@@ -1018,6 +851,7 @@ export class QueueController {
         });
       }
 
+      checkpoint = await this.#loadBoundCheckpoint(state.tasks[task.id]!);
       state = await this.#updateTaskState(state, task.id, {
         correctiveAttempts: correctiveUsed + 1,
         lastError: reasons.join(" | "),
@@ -1031,16 +865,14 @@ export class QueueController {
   async #runIndependentReview(
     initialState: RunnerState,
     task: QueueTaskConfig,
-    specMarkdown: string,
     attempt: number,
     taskBaseline: WorkspaceBaselineSnapshot,
     signal: AbortSignal,
-    lock: WriterLockHandle,
-    getExternalPauseReason: () => string | null,
+    checkPause: () => Promise<void>,
   ): Promise<{
     readonly state: RunnerState;
     readonly paused: boolean;
-    readonly outcome: { readonly passed: boolean; readonly summary: string } | null;
+    readonly outcome: NonNullable<ValidateTaskInput["reviewResult"]> | null;
   }> {
     let state = initialState;
     const reviewProvider = task.independentReview.provider!;
@@ -1048,6 +880,9 @@ export class QueueController {
     const reviewEffort = task.independentReview.reasoningEffort ?? "medium";
     const reviewAdapter = this.#adapters[reviewProvider];
 
+    await checkPause();
+    await this.#preflight(reviewProvider, signal);
+    const specMarkdown = await this.#readSpec(task, state.tasks[task.id]!);
     const gitBeforeReview = await inspectGitWorkspace(this.#repoRoot, signal);
     const taskChangedForReview = diffWorkspaceSnapshots(
       taskBaseline,
@@ -1061,6 +896,7 @@ export class QueueController {
       modifiedFiles: taskChangedForReview,
     });
 
+    await checkPause();
     const reviewExec = await reviewAdapter.execute({
       prompt: reviewPrompt,
       cwd: this.#repoRoot,
@@ -1074,19 +910,9 @@ export class QueueController {
 
     const reviewFinishedAt = new Date().toISOString();
 
-    if (!reviewExec.terminationConfirmed) {
-      state = await this.#handleUnconfirmedTermination(
-        state,
-        task,
-        taskBaseline,
-        lock,
-        `Independent review process (${reviewProvider}) termination could not be confirmed.`,
-      );
-      return { state, paused: true, outcome: null };
-    }
+    requireTermination(reviewExec.terminationConfirmed, "independent review");
 
     if (reviewExec.cancelled || reviewExec.failureCategory === "cancelled") {
-      const reason = getExternalPauseReason() ?? "Cancelled during independent review.";
       state = await this.#recordAttemptMetric(state, {
         taskId: task.id,
         attempt,
@@ -1103,28 +929,20 @@ export class QueueController {
         failureCategory: "cancelled",
         validationPassed: null,
       });
-      state = await this.#saveTaskCheckpoint(state, task, taskBaseline, "not_run", {
-        pendingWork: ["Re-run independent review and validation on resume."],
-        resultsAndErrors: [reason],
-      });
-      state = await this.#updateTaskState(state, task.id, {
-        state: "pending",
-        lastError: reason,
-        lastFailureCategory: "cancelled",
-      });
-      state = await this.#confirmPause(state, reason);
-      return { state, paused: true, outcome: null };
+      signal.throwIfAborted();
+      throw new Error("Review cancelled.");
     }
 
-    const gitAfterReview = await inspectGitWorkspace(this.#repoRoot);
+    const gitAfterReview = await inspectGitWorkspace(this.#repoRoot, signal);
     const reviewDiff = diffWorkspaceSnapshots(gitBeforeReview.baseline, gitAfterReview.baseline);
 
     let reviewPassed = false;
     let reviewSummary = "";
-    if (reviewDiff.changedFiles.length > 0) {
+    if (reviewDiff.changedFiles.length > 0 || gitBeforeReview.branch !== gitAfterReview.branch ||
+        gitBeforeReview.headCommit !== gitAfterReview.headCommit) {
       reviewPassed = false;
       reviewSummary = `Read-only reviewer unexpectedly modified files: ${reviewDiff.changedFiles.join(", ")}`;
-    } else if (!reviewExec.ok) {
+    } else if (!reviewExec.ok || reviewExec.stdoutTruncated) {
       reviewPassed = false;
       reviewSummary =
         reviewExec.errorMessage ?? `Independent review failed (${reviewExec.failureCategory}).`;
@@ -1160,140 +978,55 @@ export class QueueController {
       validationPassed: reviewPassed,
     });
 
+    if (!reviewExec.ok) {
+      state = await this.#interrupt(state, task, reviewSummary, reviewExec.failureCategory, { provider: reviewProvider });
+      return { state, paused: true, outcome: null };
+    }
     return {
       state,
       paused: false,
-      outcome: { passed: reviewPassed, summary: reviewSummary },
+      outcome: { passed: reviewPassed, summary: reviewSummary, snapshot: gitBeforeReview.baseline },
     };
   }
 
-  async #handleQuotaExhaustion(
-    initialState: RunnerState,
-    task: QueueTaskConfig,
-    exhaustedProvider: ProviderId,
-    detail: string,
-    taskBaseline: WorkspaceBaselineSnapshot,
-  ): Promise<{
-    readonly state: RunnerState;
-    readonly switched: boolean;
-    readonly checkpoint: Checkpoint | null;
-  }> {
-    let state = initialState;
-    const exhaustedSet = new Set<ProviderId>(state.exhaustedProviders);
-    exhaustedSet.add(exhaustedProvider);
-
-    state = await this.#updateQueueState(state, {
-      exhaustedProviders: [...exhaustedSet],
-    });
-
-    const saved = await this.#saveAndLoadCheckpoint(state, task, taskBaseline, "not_run", {
-      pendingWork: ["Continue task from checkpoint on fallback provider or after quota reset."],
-      resultsAndErrors: [`Confirmed quota exhaustion on ${exhaustedProvider}: ${detail}`],
-    });
-    state = saved.state;
-
-    const taskState = state.tasks[task.id]!;
-    const fallbackProvider = task.fallbackProvider;
-    const fallbackModel = task.fallbackModel;
-    const fallbackEffort = task.fallbackReasoningEffort ?? "medium";
-
-    if (
-      fallbackProvider !== null &&
-      fallbackModel !== undefined &&
-      taskState.providerSwitches < 1 &&
-      !exhaustedSet.has(fallbackProvider)
-    ) {
-      const fallbackQuota = await this.#adapters[fallbackProvider].checkQuota(
-        this.#repoRoot,
-        this.#config.lowQuotaThresholdPercent,
-      );
-      if (fallbackQuota.paidCreditsUsed === "confirmed_used") {
-        state = await this.#confirmPause(
-          state,
-          `Fallback provider ${fallbackProvider} reported confirmed paid credits usage.`,
-          true,
-        );
-        return { state, switched: false, checkpoint: saved.checkpoint };
-      }
-      if (fallbackQuota.status === "exhausted") {
-        exhaustedSet.add(fallbackProvider);
-        state = await this.#updateTaskState(state, task.id, {
-          state: "pending",
-          lastError: `Both providers exhausted (${exhaustedProvider}, ${fallbackProvider}).`,
-          lastFailureCategory: "quota_exhausted",
-        });
-        state = await this.#updateQueueState(state, {
-          exhaustedProviders: [...exhaustedSet],
-          queueStatus: "paused",
-          pauseState: "confirmed",
-          pauseReason: "All authorized providers are exhausted.",
-        });
-        return { state, switched: false, checkpoint: saved.checkpoint };
-      }
-
-      const switchRecord: ProviderSwitchRecord = {
-        timestamp: new Date().toISOString(),
-        fromProvider: exhaustedProvider,
-        toProvider: fallbackProvider,
-        fromModel: taskState.activeModel,
-        toModel: fallbackModel,
-        reason: `Confirmed quota exhaustion on ${exhaustedProvider}: ${truncateSafe(detail, 200)}`,
-      };
-
-      state = await this.#updateTaskState(state, task.id, {
-        activeProvider: fallbackProvider,
-        activeModel: fallbackModel,
-        activeReasoningEffort: fallbackEffort,
-        providerSwitches: taskState.providerSwitches + 1,
-        sessionId: null,
-        switches: [...taskState.switches, switchRecord],
-        lastError: null,
-        lastFailureCategory: "none",
-      });
-      return { state, switched: true, checkpoint: saved.checkpoint };
-    }
-
-    const bothExhausted =
-      fallbackProvider !== null &&
-      exhaustedSet.has(task.primaryProvider) &&
-      exhaustedSet.has(fallbackProvider);
-
-    state = await this.#updateTaskState(state, task.id, {
-      state: "pending",
-      lastError: bothExhausted
-        ? "Both primary and fallback providers are exhausted."
-        : `Provider ${exhaustedProvider} exhausted and no further automatic switch is permitted.`,
-      lastFailureCategory: "quota_exhausted",
-    });
-
-    state = await this.#updateQueueState(state, {
-      queueStatus: "paused",
-      pauseState: "confirmed",
-      pauseReason: bothExhausted
-        ? "All authorized providers are exhausted."
-        : `Quota exhausted on ${exhaustedProvider}; automatic provider switch limit reached or no fallback authorized.`,
-    });
-    return { state, switched: false, checkpoint: saved.checkpoint };
-  }
-
-  async #handleUnconfirmedTermination(
-    initialState: RunnerState,
-    task: QueueTaskConfig,
-    taskBaseline: WorkspaceBaselineSnapshot,
-    lock: WriterLockHandle,
+  async #interrupt(
+    initial: RunnerState,
+    task: QueueTaskConfig | null,
     reason: string,
+    category: FailureCategory,
+    options: {
+      readonly unconfirmed?: boolean;
+      readonly report?: QuotaReport | undefined;
+      readonly requestId?: string | undefined;
+      readonly provider?: ProviderId;
+    } = {},
   ): Promise<RunnerState> {
-    await lock.markUnconfirmedTermination(reason);
-    let state = await this.#saveTaskCheckpoint(initialState, task, taskBaseline, "unknown", {
-      pendingWork: ["Verify no orphan child processes remain before manual recovery."],
-      resultsAndErrors: [reason],
+    let state = initial;
+    const { unconfirmed = false, report, requestId, provider } = options;
+    const manual = unconfirmed || report?.paidCreditsUsed === "confirmed_used" ||
+      category === "security_denial" || category === "auth_failure" || category === "execution_error";
+    if (task && state.tasks[task.id]?.state !== "completed" && state.tasks[task.id]?.state !== "failed") {
+      const current = state.tasks[task.id]!;
+      // Never start another Git process while termination is uncertain.
+      if (!unconfirmed && current.baselineSnapshot && (report || category !== "execution_error")) {
+        state = await this.#saveTaskCheckpoint(state, task, current.baselineSnapshot, "not_run", {
+          pendingWork: ["Inspect pending work and repeat validation."],
+          resultsAndErrors: [reason],
+        });
+      }
+      state = await this.#updateTaskState(state, task.id, {
+        state: "pending", lastError: reason, lastFailureCategory: category,
+      });
+    }
+    return await this.#updateQueueState(state, {
+      queueStatus: "paused",
+      pauseState: unconfirmed ? "requested" : "confirmed",
+      pauseReason: reason,
+      requiresManualDecision: manual,
+      acknowledgedPauseId: requestId ?? state.acknowledgedPauseId,
+      exhaustedProviders: category === "quota_exhausted" && task
+        ? [report?.provider ?? provider ?? task.primaryProvider] : state.exhaustedProviders,
     });
-    state = await this.#updateTaskState(state, task.id, {
-      state: "pending",
-      lastError: reason,
-      lastFailureCategory: "timeout",
-    });
-    return await this.#confirmPause(state, reason, true);
   }
 
   async #blockRemainingDependentTasks(
@@ -1327,19 +1060,13 @@ export class QueueController {
     return state;
   }
 
-  async #confirmPause(
-    state: RunnerState,
-    reason: string,
-    requiresManualDecision = false,
-  ): Promise<RunnerState> {
-    const updated = await this.#updateQueueState(state, {
+  async #confirmPause(state: RunnerState, reason: string, id: string): Promise<RunnerState> {
+    return await this.#updateQueueState(state, {
       queueStatus: "paused",
       pauseState: "confirmed",
       pauseReason: reason,
-      ...(requiresManualDecision ? { requiresManualDecision: true } : {}),
+      acknowledgedPauseId: id,
     });
-    await this.#store.clearPauseRequest();
-    return updated;
   }
 
   async #saveAndLoadCheckpoint(
@@ -1357,13 +1084,7 @@ export class QueueController {
   ): Promise<{ readonly state: RunnerState; readonly checkpoint: Checkpoint }> {
     const updated = await this.#saveTaskCheckpoint(state, task, taskBaseline, validationStatus, extra);
     const taskState = updated.tasks[task.id]!;
-    const cp = await loadCheckpoint(taskState.lastCheckpointPath!, {
-      checkpointsDir: this.#store.checkpointsDir,
-      queueName: this.#config.name,
-      taskId: task.id,
-      taskSpecSha256: taskState.taskSpecSha256,
-      promptSha256: taskState.promptSha256,
-    });
+    const cp = await this.#loadBoundCheckpoint(taskState);
     return { state: updated, checkpoint: cp };
   }
 
@@ -1381,13 +1102,15 @@ export class QueueController {
     },
   ): Promise<RunnerState> {
     const taskState = state.tasks[task.id]!;
-    let modifiedFiles: readonly string[] = [];
-    try {
-      const gitNow = await inspectGitWorkspace(this.#repoRoot);
-      modifiedFiles = diffWorkspaceSnapshots(taskBaseline, gitNow.baseline).changedFiles;
-    } catch {
-      modifiedFiles = ["unknown (git inspection unavailable)"];
+    // After an abort, only the bounded checkpoint inspection may run with a fresh signal.
+    const active = this.#activeAbortController?.signal;
+    const pendingSnapshot = (await inspectGitWorkspace(this.#repoRoot, active?.aborted ? undefined : active)).baseline;
+    if (taskState.state === "pending") {
+      const expected = taskState.lastCheckpointPath
+        ? (await this.#loadBoundCheckpoint(taskState)).pendingSnapshot : taskBaseline;
+      this.#assertWorkspace(expected, pendingSnapshot);
     }
+    const modifiedFiles = diffWorkspaceSnapshots(taskBaseline, pendingSnapshot).changedFiles;
 
     const cp = buildCheckpoint({
       queueName: this.#config.name,
@@ -1409,10 +1132,12 @@ export class QueueController {
       sessionId: taskState.sessionId,
       validationStatus,
       baselineSnapshot: taskBaseline,
+      pendingSnapshot,
     });
     const filePath = await saveCheckpoint(this.#store.checkpointsDir, cp);
     return await this.#updateTaskState(state, task.id, {
       lastCheckpointPath: filePath,
+      checkpointSha256: computeCanonicalJsonSha256(cp),
     });
   }
 
@@ -1424,6 +1149,12 @@ export class QueueController {
     return entry.cliModel;
   }
 
+  async #persist(state: RunnerState): Promise<RunnerState> {
+    await this.#store.save(state);
+    if (this.#activeRun) this.#latestState = state;
+    return state;
+  }
+
   async #updateQueueState(
     state: RunnerState,
     patch: Partial<
@@ -1431,6 +1162,7 @@ export class QueueController {
         RunnerState,
         | "queueStatus"
         | "pauseState"
+        | "acknowledgedPauseId"
         | "pauseReason"
         | "requiresManualDecision"
         | "validatedBaseline"
@@ -1443,8 +1175,7 @@ export class QueueController {
       ...patch,
       updatedAt: new Date().toISOString(),
     };
-    await this.#store.save(updated);
-    return updated;
+    return await this.#persist(updated);
   }
 
   async #updateTaskState(
@@ -1466,8 +1197,7 @@ export class QueueController {
       },
       updatedAt: new Date().toISOString(),
     };
-    await this.#store.save(updated);
-    return updated;
+    return await this.#persist(updated);
   }
 
   async #recordAttemptMetric(
@@ -1476,11 +1206,11 @@ export class QueueController {
   ): Promise<RunnerState> {
     const updated: RunnerState = {
       ...state,
-      metrics: [...state.metrics, metric],
+      metrics: [...state.metrics.filter((m) =>
+        m.taskId !== metric.taskId || m.attempt !== metric.attempt || m.kind !== metric.kind), metric],
       updatedAt: new Date().toISOString(),
     };
-    await this.#store.save(updated);
-    return updated;
+    return await this.#persist(updated);
   }
 }
 

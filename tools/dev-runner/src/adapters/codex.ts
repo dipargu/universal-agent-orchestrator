@@ -42,7 +42,7 @@ function readNum(obj: Record<string, unknown> | null, keys: readonly string[]): 
   }
   for (const key of keys) {
     const val = obj[key];
-    if (typeof val === "number" && Number.isFinite(val)) {
+    if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) {
       return val;
     }
   }
@@ -67,7 +67,7 @@ interface ParsedCodexStream {
   readonly invalidLines: number;
   readonly turnCompleted: boolean;
   readonly sessionId: string | null;
-  readonly lastAgentMessage: string;
+  readonly finalTurnText: string;
   readonly errorCode: string | null;
   readonly errorType: string | null;
   readonly errorText: string | null;
@@ -84,10 +84,10 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
   let invalidLines = 0;
   let turnCompleted = false;
   let sessionId: string | null = null;
-  let lastAgentMessage = "";
+  const messages: string[] = [];
+  const errors: string[] = [];
   let errorCode: string | null = null;
   let errorType: string | null = null;
-  let errorText: string | null = null;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
   let cachedTokens: number | null = null;
@@ -111,6 +111,12 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
       continue;
     }
     validEvents += 1;
+    if (eventType === "turn.started" || turnCompleted) messages.length = 0;
+    turnCompleted = eventType === "turn.completed";
+    if (turnCompleted && (parsed["error"] != null ||
+        ["status", "state"].some((key) => Object.hasOwn(parsed, key) && parsed[key] !== "completed"))) {
+      invalidLines++;
+    }
 
     const threadId = readStr(parsed, ["thread_id", "session_id", "conversation_id"]);
     if (threadId !== null) {
@@ -119,16 +125,10 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
 
     if (eventType === "error" || eventType === "turn.failed") {
       const errObj = asRecord(parsed["error"]);
-      errorCode = readStr(errObj, ["code"]) ?? readStr(parsed, ["code"]) ?? errorCode;
-      errorType = readStr(errObj, ["type"]) ?? errorType;
-      errorText =
-        readStr(parsed, ["message"]) ??
-        readStr(errObj, ["message", "code"]) ??
-        "Codex reported an error event.";
-    }
-
-    if (eventType === "turn.completed" || eventType === "response.completed") {
-      turnCompleted = true;
+      errorCode = readStr(errObj, ["code"]) ?? readStr(parsed, ["code"]);
+      errorType = readStr(errObj, ["type"]);
+      errors.push(...[errorCode, errorType, readStr(parsed, ["message"]),
+        readStr(errObj, ["message"]), "Codex error event"].filter((v): v is string => !!v));
     }
 
     const item = asRecord(parsed["item"]);
@@ -139,13 +139,17 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
         itemText !== null &&
         (itemType === "agent_message" || itemType === "message" || itemType === "assistant_message")
       ) {
-        lastAgentMessage = itemText;
+        if (eventType === "item.completed") messages.push(itemText);
+        else invalidLines++;
       }
     }
 
-    const directMessage = readStr(parsed, ["message", "output", "response"]);
-    if (directMessage !== null && eventType === "turn.completed" && lastAgentMessage === "") {
-      lastAgentMessage = directMessage;
+    if (turnCompleted) {
+      for (const key of ["message", "output", "response"]) {
+        const text = readStr(parsed, [key]);
+        if (text) messages.push(text);
+        else if (parsed[key] != null) invalidLines++;
+      }
     }
 
     const usage = asRecord(parsed["usage"]);
@@ -165,10 +169,10 @@ function parseCodexJsonl(stdout: string): ParsedCodexStream {
     invalidLines,
     turnCompleted,
     sessionId,
-    lastAgentMessage,
+    finalTurnText: messages.join("\n"),
     errorCode,
     errorType,
-    errorText,
+    errorText: errors.length ? errors.join("\n") : null,
     tokens: {
       inputTokens,
       outputTokens,
@@ -301,7 +305,7 @@ export class CodexCliAdapter implements CliAdapter {
       };
     }
 
-    if (run.stdoutTruncated) {
+    if (run.stdoutTruncated || run.stderrTruncated || !run.terminationConfirmed) {
       return {
         ...baseResult,
         ok: false,
@@ -318,7 +322,9 @@ export class CodexCliAdapter implements CliAdapter {
     const parsed = parseCodexJsonl(run.stdout);
     const sessionId = parsed.sessionId ?? request.sessionId ?? null;
 
-    if (run.exitCode !== 0 || parsed.errorText !== null) {
+    const stderrCategory = classifyStructuredError({ stderr: run.stderr });
+    if (run.exitCode !== 0 || parsed.errorText !== null ||
+        stderrCategory === "security_denial" || stderrCategory === "auth_failure") {
       // Classify strictly from structured error events and stderr, never from agent prose.
       const category = classifyStructuredError({
         errorCode: parsed.errorCode,
@@ -329,8 +335,9 @@ export class CodexCliAdapter implements CliAdapter {
       return {
         ...baseResult,
         ok: false,
-        failureCategory: category,
-        outputText: truncateSafe(parsed.lastAgentMessage, 4096),
+        failureCategory: category === "quota_exhausted" && (parsed.invalidLines || parsed.turnCompleted)
+          ? "malformed_output" : category,
+        outputText: truncateSafe(parsed.finalTurnText, 4096),
         errorMessage: truncateSafe(
           parsed.errorText ??
             (run.stderr.trim() || `Codex CLI exited with code ${String(run.exitCode)}`),
@@ -372,7 +379,7 @@ export class CodexCliAdapter implements CliAdapter {
       };
     }
 
-    if (parsed.lastAgentMessage.trim() === "") {
+    if (parsed.finalTurnText.trim() === "") {
       return {
         ...baseResult,
         ok: false,
@@ -390,7 +397,7 @@ export class CodexCliAdapter implements CliAdapter {
       ...baseResult,
       ok: true,
       failureCategory: "none",
-      outputText: truncateSafe(parsed.lastAgentMessage, 16_384),
+      outputText: parsed.finalTurnText,
       errorMessage: null,
       sessionId,
       tokens: parsed.tokens,
@@ -402,7 +409,7 @@ export class CodexCliAdapter implements CliAdapter {
     // Codex CLI 0.178.0 does not provide an official non-interactive quota query subcommand.
     return createUnknownQuotaReport(
       this.provider,
-      "Codex CLI has no official non-interactive quota query command; quota is declared unknown until a runtime quota error occurs.",
+      "Quota is unknown because no non-interactive Codex usage query is configured.",
       "none",
     );
   }
@@ -416,6 +423,7 @@ export class CodexCliAdapter implements CliAdapter {
     // Codex CLI 0.178.0 has no non-interactive compaction command; use fresh sessions with checkpoints.
     return {
       supported: false,
+      terminationConfirmed: true,
       compacted: false,
       detail: "Codex CLI does not support non-interactive compaction; start a fresh session from checkpoint.",
     };

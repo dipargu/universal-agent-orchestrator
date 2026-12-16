@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { AntigravityCliAdapter } from "../src/adapters/antigravity.js";
 import { CodexCliAdapter } from "../src/adapters/codex.js";
+import { MeteredTestCodex } from "./fixtures/metered-codex.js";
 import { QueueController } from "../src/controller.js";
 import { validateQueueConfig } from "../src/queue-store.js";
 import { acquireWriterLock, assertNoForbiddenCliArgs } from "../src/security.js";
@@ -75,7 +76,7 @@ function makeAdapters(agyScenarioPath: string, codexScenarioPath: string) {
       extraPrefixArgs: [fakeCliPath, "antigravity", agyScenarioPath],
       killGraceMs: 250,
     }),
-    codex: new CodexCliAdapter({
+    codex: new MeteredTestCodex({
       binary: process.execPath,
       extraPrefixArgs: [fakeCliPath, "codex", codexScenarioPath],
       killGraceMs: 250,
@@ -89,6 +90,7 @@ function makePassingCheckRunner(testPassCount = 129) {
     command: check,
     passed: true,
     exitCode: 0,
+    terminationConfirmed: true,
     durationMs: 5,
     summary: check === "npm_test" ? `ℹ pass ${testPassCount}\nℹ fail 0` : `${check} passed`,
   });
@@ -161,7 +163,7 @@ describe("UAO Development Queue Runner", () => {
     const repo = await createTempGitRepo();
     try {
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 85, contextWindowTokens: 200000 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 85, contextWindowTokens: 200000 }) }],
         compact: [{ exitCode: 0, stdout: "Compacted session agy-conv-1" }],
         exec: [
           {
@@ -232,7 +234,7 @@ describe("UAO Development Queue Runner", () => {
     const repo = await createTempGitRepo();
     try {
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 75 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 75 }) }],
         exec: [
           {
             exitCode: 0,
@@ -260,6 +262,7 @@ describe("UAO Development Queue Runner", () => {
               command: "npm run build",
               passed: false,
               exitCode: 2,
+              terminationConfirmed: true,
               durationMs: 10,
               summary: "TS2322: Type mismatch in src/index.ts",
             };
@@ -303,7 +306,7 @@ describe("UAO Development Queue Runner", () => {
       const logFile = join(repo.scenarioDir, "calls.jsonl");
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
         logFile,
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 90 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 90 }) }],
         exec: [
           { exitCode: 0, output: "Task 1 done", sessionId: "s1" },
           { exitCode: 0, output: "Task 2 done", sessionId: "s2" },
@@ -358,18 +361,19 @@ describe("UAO Development Queue Runner", () => {
     }
   });
 
-  it("4 & 6. cambia de proveedor una sola vez ante cuota agotada confirmada continuando desde checkpoint", async () => {
+  it("4 & 6. pauses on confirmed runtime exhaustion and resumes from checkpoint on the same provider", async () => {
     const repo = await createTempGitRepo();
     try {
       const codexLog = join(repo.scenarioDir, "codex-calls.jsonl");
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 50 }) }],
+        logFile: join(repo.scenarioDir, "impl.jsonl"),
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 50 }) }],
         exec: [
           {
             exitCode: 1,
-            error: "insufficient_quota: 5-hour limit reached",
-            stderr: "429 quota exceeded",
+            error: { code: "insufficient_quota" },
           },
+          { output: "Resumed after quota reset" },
         ],
       });
       const codexScenario = await writeScenario(repo.scenarioDir, "codex", {
@@ -405,15 +409,17 @@ describe("UAO Development Queue Runner", () => {
       });
 
       const state = await controller.run();
-      assert.equal(state.queueStatus, "completed");
-      assert.equal(state.tasks["task-1"]?.activeProvider, "codex");
-      assert.equal(state.tasks["task-1"]?.providerSwitches, 1);
-      assert.equal(state.tasks["task-1"]?.switches.length, 1);
-      assert.match(state.tasks["task-1"]!.switches[0]!.reason, /quota/i);
+      assert.equal(state.queueStatus, "paused");
+      assert.equal(state.tasks["task-1"]?.activeProvider, "antigravity");
+      assert.equal(state.tasks["task-1"]?.providerSwitches, 0);
+      assert.deepEqual(state.tasks["task-1"]?.switches, []);
       assert.ok(state.exhaustedProviders.includes("antigravity"));
-
-      const codexCallRaw = await readFile(codexLog, "utf8");
-      assert.match(codexCallRaw, /Authorized UAO Development Task/);
+      assert.ok(state.tasks["task-1"]?.lastCheckpointPath);
+      const resumed = await controller.resume();
+      assert.equal(resumed.queueStatus, "completed");
+      assert.equal(resumed.tasks["task-1"]?.attempts, 2);
+      assert.match(await readFile(join(repo.scenarioDir, "impl.jsonl"), "utf8"), /Continuation Checkpoint/);
+      await assert.rejects(readFile(codexLog), { code: "ENOENT" });
     } finally {
       await repo.cleanup();
     }
@@ -436,7 +442,7 @@ describe("UAO Development Queue Runner", () => {
         repoRoot: repo.repoRoot,
         runtimeDir: repo.runtimeDir,
         config,
-        adapters: makeAdapters(agyScenario, codexScenario),
+        adapters: { ...makeAdapters(agyScenario, codexScenario), codex: new CodexCliAdapter() },
         validator: new IndependentValidator({
           repoRoot: repo.repoRoot,
           customCheckRunner: makePassingCheckRunner(129),
@@ -452,17 +458,18 @@ describe("UAO Development Queue Runner", () => {
       assert.equal(quotas.codex.paidCreditsUsed, "unknown");
 
       const state = await controller.run();
-      assert.equal(state.queueStatus, "completed");
+      assert.equal(state.queueStatus, "paused");
+      assert.equal(state.tasks["task-1"]?.attempts, 0);
     } finally {
       await repo.cleanup();
     }
   });
 
-  it("7. pausa la cola cuando ambos proveedores están agotados", async () => {
+  it("7. stops at the first exhausted provider without switching", async () => {
     const repo = await createTempGitRepo();
     try {
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 0, exhausted: true }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 0, exhausted: true }) }],
         exec: [],
       });
       const codexScenario = await writeScenario(repo.scenarioDir, "codex", {
@@ -487,8 +494,8 @@ describe("UAO Development Queue Runner", () => {
       const state = await controller.run();
       assert.equal(state.queueStatus, "paused");
       assert.match(state.pauseReason ?? "", /exhausted/i);
-      assert.deepEqual([...state.exhaustedProviders].sort(), ["antigravity", "codex"]);
-      assert.equal(state.tasks["task-1"]?.providerSwitches, 1);
+      assert.deepEqual([...state.exhaustedProviders].sort(), ["antigravity"]);
+      assert.equal(state.tasks["task-1"]?.providerSwitches, 0);
       assert.equal(state.tasks["task-1"]?.state, "pending");
     } finally {
       await repo.cleanup();
@@ -499,7 +506,7 @@ describe("UAO Development Queue Runner", () => {
     const repo = await createTempGitRepo();
     try {
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 80 }) }],
         exec: [
           { exitCode: 0, output: "Attempt 1" },
           { exitCode: 0, output: "Attempt 2" },
@@ -528,6 +535,7 @@ describe("UAO Development Queue Runner", () => {
         command: check,
         passed: check !== "npm_test",
         exitCode: check === "npm_test" ? 1 : 0,
+        terminationConfirmed: true,
         durationMs: 5,
         summary: check === "npm_test" ? "Test assertion failed" : "ok",
       });
@@ -556,7 +564,7 @@ describe("UAO Development Queue Runner", () => {
     const repo = await createTempGitRepo();
     try {
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 80 }) }],
         exec: [{ hangMs: 5000, exitCode: 0, output: "Too late" }],
       });
       const codexScenario = await writeScenario(repo.scenarioDir, "codex", { exec: [] });
@@ -596,7 +604,7 @@ describe("UAO Development Queue Runner", () => {
     const repo = await createTempGitRepo();
     try {
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 80 }) }],
         exec: [{ hangMs: 5000, exitCode: 0, output: "Never finishes" }],
       });
       const codexScenario = await writeScenario(repo.scenarioDir, "codex", { exec: [] });
@@ -623,8 +631,15 @@ describe("UAO Development Queue Runner", () => {
       });
 
       const abort = new AbortController();
-      setTimeout(() => abort.abort(), 200);
-      const state = await controller.run({ signal: abort.signal });
+      const running = controller.run({ signal: abort.signal });
+      const deadline = Date.now() + 4000;
+      while (!await readFile(agyScenario + ".antigravity.count.exec", "utf8").catch(() => "")) {
+        assert.ok(Date.now() < deadline);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      abort.abort();
+      const state = await running;
+      assert.equal(state.tasks["task-1"]?.attempts, 1);
       assert.equal(state.queueStatus, "paused");
       assert.equal(state.tasks["task-1"]?.state, "pending");
       assert.equal(state.tasks["task-1"]?.lastFailureCategory, "cancelled");
@@ -646,7 +661,7 @@ describe("UAO Development Queue Runner", () => {
 
       // Also verify concurrent run() calls on the same controller fail fast.
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 80 }) }],
         exec: [{ hangMs: 400, exitCode: 0, output: "Slow success" }],
       });
       const codexScenario = await writeScenario(repo.scenarioDir, "codex", { exec: [] });
@@ -679,7 +694,7 @@ describe("UAO Development Queue Runner", () => {
     const repo = await createTempGitRepo();
     try {
       const agyMalformed = await writeScenario(repo.scenarioDir, "agy-bad", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 80 }) }],
         exec: [{ exitCode: 0, rawStdout: "NOT VALID JSON AT ALL" }],
       });
       const codexMalformed = await writeScenario(repo.scenarioDir, "codex-bad", {
@@ -711,7 +726,7 @@ describe("UAO Development Queue Runner", () => {
 
       // Auth failure must NOT trigger quota failover.
       const agyAuthFail = await writeScenario(repo.scenarioDir, "agy-auth", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 80 }) }],
         exec: [{ exitCode: 1, stderr: "401 Unauthorized: please login again" }],
       });
       const config = buildConfig(repo.repoRoot, {
@@ -766,7 +781,7 @@ describe("UAO Development Queue Runner", () => {
     const repo = await createTempGitRepo();
     try {
       const agyScenario = await writeScenario(repo.scenarioDir, "agy", {
-        usage: [{ exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) }],
+        usage: [{ exitCode: 0, stdout: JSON.stringify({ paidCreditsUsed: false, remainingPercent: 80 }) }],
         exec: [
           {
             exitCode: 0,

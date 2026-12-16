@@ -1,5 +1,6 @@
 // Security guards: secret redaction, scope/path checks, recursive integrity hashes, and canonical writer lock.
 
+import { lstatSync, unlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import {
   lstat,
@@ -9,9 +10,6 @@ import {
   readFile,
   readlink,
   realpath,
-  rename,
-  unlink,
-  writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 
@@ -92,7 +90,7 @@ function canonicalizeValue(value: unknown): unknown {
     return value.map((item) => canonicalizeValue(item));
   }
   const obj = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
+  const sorted: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(obj).sort()) {
     const val = obj[key];
     if (val !== undefined) {
@@ -330,19 +328,6 @@ export interface WriterLockHandle {
   release(): Promise<void>;
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === "EPERM";
-  }
-}
-
 async function readLinuxProcessStartTicks(pid: number): Promise<string | null> {
   if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) {
     return null;
@@ -365,91 +350,16 @@ async function readLinuxProcessStartTicks(pid: number): Promise<string | null> {
 export async function resolveCanonicalWriterLockPath(repoRoot: string): Promise<string> {
   const canonicalRoot = await realpath(resolve(repoRoot));
   const dotGitPath = join(canonicalRoot, ".git");
-  try {
-    const info = await lstat(dotGitPath);
-    if (info.isDirectory()) {
-      return join(dotGitPath, "uao-dev-runner.writer.lock");
+  const info = await lstat(dotGitPath);
+  if (info.isDirectory()) return join(dotGitPath, "uao-dev-runner.writer.lock");
+  if (info.isFile()) {
+    const content = await readFile(dotGitPath, "utf8");
+    const gitDir = content.match(/^gitdir:\s*(.+)\s*$/)?.[1];
+    if (gitDir) {
+      return join(await realpath(resolve(canonicalRoot, gitDir.trim())), "uao-dev-runner.writer.lock");
     }
-    if (info.isFile()) {
-      const content = await readFile(dotGitPath, "utf8");
-      const match = content.match(/^gitdir:\s*(.+)\s*$/m);
-      if (match?.[1]) {
-        const gitDir = resolve(canonicalRoot, match[1].trim());
-        const canonicalGitDir = await realpath(gitDir);
-        return join(canonicalGitDir, "uao-dev-runner.writer.lock");
-      }
-    }
-  } catch {
-    // Fall back to canonical repo root if .git is not present (e.g., unit test).
   }
-  return join(canonicalRoot, ".uao-dev-runner.writer.lock");
-}
-
-function parseLockPayload(raw: string): WriterLockPayload | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return null;
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (
-    typeof obj["pid"] !== "number" ||
-    !Number.isInteger(obj["pid"]) ||
-    obj["pid"] <= 0 ||
-    typeof obj["owner"] !== "string" ||
-    obj["owner"].trim() === ""
-  ) {
-    return null;
-  }
-  return {
-    version: 2,
-    pid: obj["pid"],
-    startTimeTicks: typeof obj["startTimeTicks"] === "string" ? obj["startTimeTicks"] : null,
-    repoRoot: typeof obj["repoRoot"] === "string" ? obj["repoRoot"] : "",
-    owner: obj["owner"],
-    acquiredAt: typeof obj["acquiredAt"] === "string" ? obj["acquiredAt"] : "",
-    ...(obj["unconfirmedTermination"] === true ? { unconfirmedTermination: true } : {}),
-    ...(typeof obj["manualInterventionReason"] === "string"
-      ? { manualInterventionReason: obj["manualInterventionReason"] }
-      : {}),
-  };
-}
-
-export async function isWriterLockActive(lockPath: string): Promise<boolean> {
-  const canonicalLock = resolve(lockPath);
-  if (ACTIVE_IN_PROCESS_LOCKS.has(canonicalLock)) {
-    return true;
-  }
-  try {
-    const raw = await readFile(canonicalLock, "utf8");
-    const parsed = parseLockPayload(raw);
-    if (!parsed) {
-      return true;
-    }
-    if (parsed.unconfirmedTermination) {
-      return true;
-    }
-    if (!isPidAlive(parsed.pid)) {
-      return false;
-    }
-    if (parsed.startTimeTicks !== null) {
-      const liveTicks = await readLinuxProcessStartTicks(parsed.pid);
-      if (liveTicks !== null && liveTicks !== parsed.startTimeTicks) {
-        return false;
-      }
-    }
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      return false;
-    }
-    return true;
-  }
+  throw new Error("Cannot establish a canonical repository lock path.");
 }
 
 export async function acquireWriterLock(
@@ -458,6 +368,9 @@ export async function acquireWriterLock(
   repoRoot = "",
 ): Promise<WriterLockHandle> {
   const canonicalLock = resolve(lockPath);
+  if (repoRoot && canonicalLock !== await resolveCanonicalWriterLockPath(repoRoot)) {
+    throw new Error("Writer lock does not belong to the canonical repository root.");
+  }
   if (ACTIVE_IN_PROCESS_LOCKS.has(canonicalLock)) {
     throw new Error(`Another writer is already active in this process (${canonicalLock}).`);
   }
@@ -468,105 +381,58 @@ export async function acquireWriterLock(
     version: 2,
     pid: process.pid,
     startTimeTicks,
-    repoRoot,
+    repoRoot: repoRoot ? await realpath(repoRoot) : "",
     owner: ownerLabel,
     acquiredAt: new Date().toISOString(),
   };
   const payloadText = `${JSON.stringify(payload, null, 2)}\n`;
 
-  const tryCreate = async (): Promise<void> => {
-    const fh = await open(canonicalLock, "wx");
-    try {
-      await fh.writeFile(payloadText, "utf8");
-    } finally {
-      await fh.close();
+  const handle = await open(canonicalLock, "wx+", 0o600).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "EEXIST") {
+      throw new Error(
+        `Writer lock exists at ${canonicalLock}. If the owner is uncertain, manual intervention is required.`,
+      );
     }
-  };
-
+    throw err;
+  });
+  const identity = await handle.stat();
   try {
-    await tryCreate();
+    await handle.writeFile(payloadText, "utf8");
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "EEXIST") {
-      throw err;
-    }
-
-    let raw: string;
-    try {
-      raw = await readFile(canonicalLock, "utf8");
-    } catch {
-      throw new Error(
-        `Unreadable writer lock at ${canonicalLock}; manual verification and cleanup required.`,
-      );
-    }
-
-    const existing = parseLockPayload(raw);
-    if (!existing) {
-      throw new Error(
-        `Corrupted or unrecognized writer lock at ${canonicalLock}; manual intervention required.`,
-      );
-    }
-
-    if (existing.unconfirmedTermination) {
-      throw new Error(
-        `Writer lock at ${canonicalLock} is blocked pending manual intervention: ${existing.manualInterventionReason ?? "previous process termination could not be confirmed."}`,
-      );
-    }
-
-    // Verify whether the lock holder is still alive (and matches start time on Linux).
-    let holderAlive = isPidAlive(existing.pid);
-    if (holderAlive && existing.startTimeTicks !== null) {
-      const liveTicks = await readLinuxProcessStartTicks(existing.pid);
-      if (liveTicks !== null && liveTicks !== existing.startTimeTicks) {
-        holderAlive = false;
-      }
-    }
-
-    if (holderAlive) {
-      throw new Error(
-        `Another writer is already active (pid=${existing.pid}, owner=${existing.owner}).`,
-      );
-    }
-
-    // Conservative stale lock recovery: atomically move the stale lock aside before creating a new one.
-    const staleTemp = `${canonicalLock}.stale.${process.pid}.${Date.now()}`;
-    try {
-      await rename(canonicalLock, staleTemp);
-    } catch {
-      throw new Error(
-        `Could not atomically recover stale writer lock at ${canonicalLock}; another process may have intervened.`,
-      );
-    }
-    await unlink(staleTemp).catch(() => undefined);
-    await tryCreate();
+    await handle.close();
+    throw err;
   }
-
   ACTIVE_IN_PROCESS_LOCKS.add(canonicalLock);
   let released = false;
-  let keepLockForManualIntervention = false;
+  let keepLock = false;
 
   return {
     lockPath: canonicalLock,
     pid: process.pid,
     async markUnconfirmedTermination(reason: string): Promise<void> {
-      keepLockForManualIntervention = true;
-      const blockedPayload: WriterLockPayload = {
+      keepLock = true;
+      // Only write through the original descriptor, even if the path has been replaced.
+      const blocked = {
         ...payload,
         unconfirmedTermination: true,
         manualInterventionReason: truncateSafe(reason, 500),
       };
-      const tmp = `${canonicalLock}.blocked.${process.pid}.${Date.now()}`;
-      await writeFile(tmp, `${JSON.stringify(blockedPayload, null, 2)}\n`, "utf8");
-      await rename(tmp, canonicalLock);
+      await handle.write(JSON.stringify(blocked, null, 2) + "\n", 0, "utf8");
     },
     async release(): Promise<void> {
-      if (released) {
-        return;
-      }
+      if (released) return;
       released = true;
-      ACTIVE_IN_PROCESS_LOCKS.delete(canonicalLock);
-      if (!keepLockForManualIntervention) {
-        await unlink(canonicalLock).catch(() => undefined);
+      try {
+        if (keepLock) return;
+        const data = Buffer.alloc(Buffer.byteLength(payloadText) + 1);
+        const { bytesRead } = await handle.read(data, 0, data.length, 0);
+        if (data.toString("utf8", 0, bytesRead) !== payloadText) return;
+        const current = lstatSync(canonicalLock, { throwIfNoEntry: false });
+        if (!current) return;
+        if (identity.dev === current.dev && identity.ino === current.ino) unlinkSync(canonicalLock);
+      } finally {
+        ACTIVE_IN_PROCESS_LOCKS.delete(canonicalLock);
+        await handle.close();
       }
     },
   };

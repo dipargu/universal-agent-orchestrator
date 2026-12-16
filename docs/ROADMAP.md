@@ -86,7 +86,7 @@ Completado en **Fases 0.4-B4 a 0.4-B6 — Remediación de seguridad tras revisi�
 
 **Criterio de salida:** cumplido (`build`, `typecheck` y 129 pruebas en verde). Siguiente fase planificada (requiere autorización explícita): **Fase 0.5**.
 
-> **Nota sobre tooling interno:** `tools/dev-runner/` es una herramienta interna de desarrollo para automatizar colas de tareas previamente autorizadas mediante Antigravity CLI y Codex CLI (endurecida en ADR-026 con 31 pruebas simuladas de regresión para B01–B09). Vive separada de `src/`, no añade dependencias de runtime y **no** constituye una funcionalidad terminada del producto ni un avance de la Fase 0.5 o 0.6.
+> `tools/dev-runner/` sigue siendo una herramienta interna separada del producto, sin dependencias de runtime. ADR-026 recoge B01–B09 y H01–H09. Hay 58 pruebas locales del runner y 129 del núcleo. El piloto supervisado sigue pendiente de revisión independiente, autorización y evidencia de cuota y gasto. El cambio automático de proveedor permanece deshabilitado. Las fases 0.5 y 0.6 siguen sin iniciar.
 
 ### Fase 0.5 — Contexto compartido y detección de trabajo redundante
 

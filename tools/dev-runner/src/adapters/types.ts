@@ -43,7 +43,7 @@ export interface CompactionResult {
   readonly supported: boolean;
   readonly compacted: boolean;
   readonly cancelled?: boolean;
-  readonly terminationConfirmed?: boolean;
+  readonly terminationConfirmed: boolean;
   readonly detail: string;
 }
 
@@ -52,7 +52,7 @@ export interface CliAdapter {
   readonly supportsCompaction: boolean;
   readonly supportsQuotaQuery: boolean;
   execute(request: AdapterExecuteRequest): Promise<AdapterExecuteResult>;
-  checkQuota(cwd: string, lowQuotaThresholdPercent: number): Promise<QuotaReport>;
+  checkQuota(cwd: string, lowQuotaThresholdPercent: number, signal?: AbortSignal): Promise<QuotaReport>;
   compactSession(
     cwd: string,
     sessionId: string,

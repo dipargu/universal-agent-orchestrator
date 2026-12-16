@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Deterministic mock CLI process simulating Antigravity (`agy`) and Codex (`codex`) for tests.
 
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
+import { writeSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 
@@ -44,9 +44,10 @@ function pickStep(list, idx) {
 // Handle Antigravity `usage --json`
 if (provider === "antigravity" && restArgs[0] === "usage") {
   const idx = nextCallIndex("usage");
-  const step = pickStep(scenario.usage ?? [], idx) ?? { exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80 }) };
-  if (step.stdout) process.stdout.write(step.stdout);
-  if (step.stderr) process.stderr.write(step.stderr);
+  const step = pickStep(scenario.usage ?? [], idx) ?? { exitCode: 0, stdout: JSON.stringify({ remainingPercent: 80, paidCreditsUsed: false }) };
+  if (step.hangMs) await new Promise((resolve) => setTimeout(resolve, step.hangMs));
+  if (step.stdout) writeSync(1, step.stdout);
+  if (step.stderr) writeSync(2, step.stderr);
   process.exit(step.exitCode ?? 0);
 }
 
@@ -54,8 +55,9 @@ if (provider === "antigravity" && restArgs[0] === "usage") {
 if (provider === "antigravity" && restArgs[0] === "conversations" && restArgs[1] === "compact") {
   const idx = nextCallIndex("compact");
   const step = pickStep(scenario.compact ?? [], idx) ?? { exitCode: 0, stdout: "Compacted conversation." };
-  if (step.stdout) process.stdout.write(step.stdout);
-  if (step.stderr) process.stderr.write(step.stderr);
+  if (step.hangMs) await new Promise((resolve) => setTimeout(resolve, step.hangMs));
+  if (step.stdout) writeSync(1, step.stdout);
+  if (step.stderr) writeSync(2, step.stderr);
   process.exit(step.exitCode ?? 0);
 }
 
@@ -83,18 +85,19 @@ const finish = () => {
   }
 
   if (step.rawStdout !== undefined) {
-    process.stdout.write(step.rawStdout);
+    writeSync(1, step.rawStdout);
   } else if (provider === "antigravity") {
     if (step.exitCode === 0 || step.exitCode === undefined) {
       const payload = {
+        status: step.error ? "failed" : "completed",
         response: step.output ?? "Completed",
         conversationId: step.sessionId ?? "agy-conv-1",
         usage: step.usage ?? { input_tokens: 500, output_tokens: 120, cached_tokens: 50, reasoning_tokens: 40 },
         ...(step.error ? { is_error: true, error: step.error } : {}),
       };
-      process.stdout.write(`${JSON.stringify(payload)}\n`);
+      writeSync(1, `${JSON.stringify(payload)}\n`);
     } else if (step.error) {
-      process.stdout.write(`${JSON.stringify({ error: step.error })}\n`);
+      writeSync(1, `${JSON.stringify({ error: step.error })}\n`);
     }
   } else if (provider === "codex") {
     const events = [
@@ -110,14 +113,14 @@ const finish = () => {
           ]),
     ];
     for (const ev of events) {
-      process.stdout.write(`${JSON.stringify(ev)}\n`);
+      writeSync(1, `${JSON.stringify(ev)}\n`);
     }
   }
 
   if (step.stderr) {
-    process.stderr.write(step.stderr);
+    writeSync(2, step.stderr);
   }
-  process.exit(step.exitCode ?? 0);
+  process.exitCode = step.exitCode ?? 0;
 };
 
   if (step.spawnDescendantPidFile) {

@@ -10,7 +10,7 @@ import type {
 import { truncateSafe } from "./security.js";
 
 const AUTH_PATTERNS = [
-  /\bunauthorized\b/i,
+  /\bunauthorized\b|auth (failure|error|failed)|unauthenticated/i,
   /\b401\b/,
   /invalid[_ -]?api[_ -]?key/i,
   /authentication\s+(failed|required|error)/i,
@@ -22,11 +22,10 @@ const AUTH_PATTERNS = [
 ];
 
 const SECURITY_DENIAL_PATTERNS = [
-  /permission\s+denied/i,
+  /permission\s+denied|security denial|forbidden|\b403\b/i,
   /sandbox\s+(denied|blocked|violation)/i,
   /blocked\s+by\s+(policy|sandbox|security)/i,
   /access\s+denied/i,
-  /\b403\b.*forbidden/i,
   /read-only\s+file\s+system/i,
   /operation\s+not\s+permitted/i,
   /policy\s+(violation|denied)/i,
@@ -89,7 +88,7 @@ export function classifyStructuredError(input: StructuredErrorInput): FailureCat
   const combined = [code, type, input.errorMessage ?? "", input.stderr ?? ""]
     .map((part) => part.trim())
     .filter(Boolean)
-    .join("\n");
+    .join("\n").replace(/[_-]/g, " ");
 
   if (combined === "") {
     return "execution_error";
@@ -103,7 +102,7 @@ export function classifyStructuredError(input: StructuredErrorInput): FailureCat
   const hasQuotaText = matchesAny(combined, CONFIRMED_QUOTA_PATTERNS);
   const hasRateLimit = matchesAny(combined, RATE_LIMIT_PATTERNS);
 
-  // Security denials and auth failures always take precedence and never trigger provider failover.
+  // A quota signal cannot override a policy or authentication failure.
   if (hasSecurity) {
     return "security_denial";
   }
@@ -111,42 +110,13 @@ export function classifyStructuredError(input: StructuredErrorInput): FailureCat
     return "auth_failure";
   }
 
-  // Context exhaustion is handled via compaction or fresh session, not provider failover.
-  if (hasContext && !hasAuthoritativeQuotaCode) {
-    return "context_exhausted";
-  }
-
-  // Authoritative structured quota code confirms quota exhaustion unless contradicted by security/auth.
+  if (hasRateLimit) return "rate_limited";
+  if (hasContext) return hasAuthoritativeQuotaCode || hasQuotaText ? "malformed_output" : "context_exhausted";
   if (hasAuthoritativeQuotaCode) {
+    if (code && type && ![code, type].every((v) => CONFIRMED_QUOTA_CODES.has(v))) return "malformed_output";
     return "quota_exhausted";
   }
-
-  // Contradictory or ambiguous rate-limit + quota signals are treated conservatively as rate_limited.
-  if (hasRateLimit && hasQuotaText) {
-    // Only treat as confirmed quota_exhausted if no transient retry/rate-limit wording is present.
-    const transientSignal =
-      /retry[- ]after|too\s+many\s+requests|temporarily|rate[_ -]?limit|requests\s+per\s+minute|tokens\s+per\s+minute/i.test(
-        combined,
-      );
-    if (transientSignal) {
-      return "rate_limited";
-    }
-    return "quota_exhausted";
-  }
-
-  if (hasQuotaText) {
-    return "quota_exhausted";
-  }
-
-  if (hasRateLimit) {
-    return "rate_limited";
-  }
-
-  return "execution_error";
-}
-
-export function classifyErrorText(text: string): FailureCategory {
-  return classifyStructuredError({ errorMessage: text });
+  return hasQuotaText ? "malformed_output" : "execution_error";
 }
 
 export function createUnknownQuotaReport(
@@ -156,6 +126,7 @@ export function createUnknownQuotaReport(
 ): QuotaReport {
   return {
     provider,
+    terminationConfirmed: true,
     status: "unknown",
     remainingPercent: null,
     contextWindowTokens: null,
@@ -168,36 +139,25 @@ export function createUnknownQuotaReport(
   };
 }
 
-function readOptionalNumber(obj: Record<string, unknown>, keys: readonly string[]): number | null {
-  for (const key of keys) {
-    const value = obj[key];
-    if (typeof value === "number" && Number.isFinite(value)) {
-      return value;
-    }
+function readPaidCredits(record: Record<string, unknown>): PaidCreditsStatus | "invalid" {
+  let zero = false;
+  let invalid = false;
+  for (const key of ["paidCreditsUsed", "paid_credits_used", "paidCredits", "paid_credits",
+    "paidCreditsSpent", "paid_credits_spent"]) {
+    if (!Object.hasOwn(record, key)) continue;
+    const value = record[key];
+    if (value === true || (typeof value === "number" && value > 0)) return "confirmed_used";
+    const booleanField = key === "paidCreditsUsed" || key === "paid_credits_used";
+    if (booleanField ? value === false : value === 0) zero = true;
+    else invalid = true;
   }
-  return null;
-}
-
-function extractPaidCreditsStatus(record: Record<string, unknown>): PaidCreditsStatus {
-  const boolVal = record["paidCreditsUsed"] ?? record["paid_credits_used"];
-  if (typeof boolVal === "boolean") {
-    return boolVal ? "confirmed_used" : "confirmed_zero";
-  }
-  const numVal = readOptionalNumber(record, [
-    "paidCredits",
-    "paid_credits",
-    "paidCreditsSpent",
-    "paid_credits_spent",
-  ]);
-  if (numVal !== null) {
-    return numVal > 0 ? "confirmed_used" : "confirmed_zero";
-  }
-  return "unknown";
+  return invalid ? "invalid" : zero ? "confirmed_zero" : "unknown";
 }
 
 export function parseAntigravityUsageJson(
   rawStdout: string,
   lowQuotaThresholdPercent: number,
+  stderr = "",
 ): QuotaReport {
   const checkedAt = new Date().toISOString();
   let parsed: unknown;
@@ -220,76 +180,93 @@ export function parseAntigravityUsageJson(
   }
 
   const record = parsed as Record<string, unknown>;
-  const remainingPercent = readOptionalNumber(record, [
-    "remainingPercent",
-    "remaining_percent",
-    "quotaRemainingPercent",
-    "quota_remaining_percent",
-  ]);
-  const usedPercent = readOptionalNumber(record, ["usedPercent", "used_percent"]);
-  const computedRemaining =
-    remainingPercent !== null
-      ? Math.max(0, Math.min(100, remainingPercent))
-      : usedPercent !== null
-        ? Math.max(0, Math.min(100, 100 - usedPercent))
-        : null;
+  const records = [record];
+  let invalid = false;
+  for (const key of ["usage", "billing", "quota"]) {
+    if (!Object.hasOwn(record, key)) continue;
+    const nested = record[key];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      records.push(nested as Record<string, unknown>);
+    } else invalid = true;
+  }
+  const paid = records.map(readPaidCredits);
+  invalid ||= paid.includes("invalid");
+  const paidCreditsUsed = paid.includes("confirmed_used") ? "confirmed_used" :
+    !invalid && paid.includes("confirmed_zero") ? "confirmed_zero" : "unknown";
 
-  const contextWindowTokens = readOptionalNumber(record, [
-    "contextWindowTokens",
-    "context_window_tokens",
-    "contextWindow",
-    "context_window",
-  ]);
-  const usedTokens = readOptionalNumber(record, [
-    "usedTokens",
-    "used_tokens",
-    "totalTokens",
-    "total_tokens",
-  ]);
-  const exhaustedFlag = record["exhausted"] === true || record["quotaExhausted"] === true;
-  const paidCreditsUsed = extractPaidCreditsStatus(record);
+  function numberField(keys: string[], percent = false): number | null {
+    let result: number | null = null;
+    for (const fields of records) for (const key of keys) {
+      if (!Object.hasOwn(fields, key)) continue;
+      const value = fields[key];
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0 ||
+          (percent ? value > 100 : !Number.isSafeInteger(value)) ||
+          (result !== null && result !== value)) {
+        invalid = true;
+        return null;
+      }
+      result = value;
+    }
+    return result;
+  }
 
-  // Detect contradictory payload (e.g. exhausted: true alongside positive remainingPercent).
-  if (exhaustedFlag && computedRemaining !== null && computedRemaining > 0) {
+  const remaining = numberField(["remainingPercent", "remaining_percent",
+    "quotaRemainingPercent", "quota_remaining_percent"], true);
+  const used = numberField(["usedPercent", "used_percent"], true);
+  if (remaining !== null && used !== null && remaining + used !== 100) invalid = true;
+  const remainingPercent = remaining ?? (used === null ? null : 100 - used);
+  const contextWindowTokens = numberField(["contextWindowTokens", "context_window_tokens",
+    "contextWindow", "context_window"]);
+  const usedTokens = numberField(["usedTokens", "used_tokens", "totalTokens", "total_tokens"]);
+  let exhausted: boolean | undefined;
+  for (const fields of records) for (const key of ["exhausted", "quotaExhausted", "quota_exhausted"]) {
+    if (!Object.hasOwn(fields, key)) continue;
+    const value = fields[key];
+    if (typeof value !== "boolean" || (exhausted !== undefined && exhausted !== value)) invalid = true;
+    else exhausted = value;
+  }
+  if (exhausted !== undefined && remainingPercent !== null && exhausted !== (remainingPercent === 0)) {
+    invalid = true;
+  }
+
+  if (stderr.trim() || records.some((item) =>
+    item["is_error"] === true || item["error"] != null || item["error_code"] != null || item["errorCode"] != null ||
+    ["status", "state"].some((key) => Object.hasOwn(item, key) &&
+      !["ok", "success", "completed"].includes(String(item[key]).toLowerCase())))) invalid = true;
+  const error = record["error"];
+  const fields = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  const code = fields["code"] ?? record["error_code"] ?? record["errorCode"];
+  const category = classifyStructuredError({
+    errorCode: typeof code === "string" ? code : null,
+    errorType: typeof fields["type"] === "string" ? fields["type"] : null,
+    errorMessage: [typeof error === "string" ? error : "", fields["message"], fields["detail"],
+      record["error_code"], record["errorCode"], record["status"]].filter((v) => typeof v === "string").join("\n"),
+    stderr,
+  });
+  const denied = category === "security_denial" || category === "auth_failure";
+  if (category !== "execution_error" || invalid) {
+    const failure = denied || category === "rate_limited" || category === "context_exhausted"
+      ? category : "malformed_output";
     return {
-      provider: "antigravity",
-      status: "unknown",
-      remainingPercent: null,
-      contextWindowTokens,
-      usedTokens,
+      ...createUnknownQuotaReport("antigravity", "Invalid, conflicting or failed quota query.", failure),
       paidCreditsUsed,
-      failureCategory: "malformed_output",
-      source: "unavailable",
-      detail: "Contradictory quota payload: exhausted=true with positive remainingPercent.",
-      checkedAt,
     };
   }
 
   let status: QuotaStatus = "unknown";
-  let failureCategory: FailureCategory = "none";
-
-  if (exhaustedFlag || (computedRemaining !== null && computedRemaining <= 0)) {
-    status = "exhausted";
-    failureCategory = "quota_exhausted";
-  } else if (computedRemaining !== null && computedRemaining <= lowQuotaThresholdPercent) {
-    status = "low";
-  } else if (computedRemaining !== null) {
-    status = "ok";
-  }
-
+  if (exhausted || remainingPercent === 0) status = "exhausted";
+  else if (remainingPercent !== null) status = remainingPercent <= lowQuotaThresholdPercent ? "low" : "ok";
   return {
     provider: "antigravity",
+    terminationConfirmed: true,
     status,
-    remainingPercent: computedRemaining,
+    remainingPercent,
     contextWindowTokens,
     usedTokens,
     paidCreditsUsed,
-    failureCategory,
+    failureCategory: status === "exhausted" ? "quota_exhausted" : "none",
     source: status === "unknown" ? "unavailable" : "cli_usage",
-    detail:
-      status === "unknown"
-        ? "Usage JSON did not include verifiable remaining quota fields."
-        : `Observed remaining quota: ${computedRemaining ?? 0}%`,
+    detail: remainingPercent === null ? `Quota status: ${status}` : `Observed remaining quota: ${remainingPercent}%`,
     checkedAt,
   };
 }

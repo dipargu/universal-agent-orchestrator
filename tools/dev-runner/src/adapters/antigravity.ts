@@ -1,7 +1,6 @@
 // Antigravity CLI adapter using verified headless flags (`agy -p --output-format json --sandbox`).
 
 import type {
-  FailureCategory,
   ObservableTokenMetrics,
   QuotaReport,
 } from "../types.js";
@@ -34,17 +33,7 @@ const EMPTY_TOKENS: ObservableTokenMetrics = {
   reasoningTokens: null,
 };
 
-const INCOMPLETE_STATUSES = new Set([
-  "error",
-  "failed",
-  "incomplete",
-  "cancelled",
-  "canceled",
-  "aborted",
-  "timeout",
-  "running",
-  "pending",
-]);
+const SUCCESS_STATUSES = new Set(["completed", "success"]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -59,7 +48,7 @@ function readNum(obj: Record<string, unknown> | null, keys: readonly string[]): 
   }
   for (const key of keys) {
     const val = obj[key];
-    if (typeof val === "number" && Number.isFinite(val)) {
+    if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) {
       return val;
     }
   }
@@ -216,7 +205,7 @@ export class AntigravityCliAdapter implements CliAdapter {
       };
     }
 
-    if (run.stdoutTruncated) {
+    if (run.stdoutTruncated || run.stderrTruncated || !run.terminationConfirmed) {
       return {
         ...baseResult,
         ok: false,
@@ -245,24 +234,28 @@ export class AntigravityCliAdapter implements CliAdapter {
       readStr(errorObj, ["code", "type"]) ?? readStr(parsed, ["error_code", "errorCode"]);
     const errorMessage =
       readStr(parsed, ["error"]) ??
-      readStr(errorObj, ["message", "detail"]) ??
-      readStr(parsed, ["detail"]);
+      readStr(errorObj, ["message", "detail"]);
     const sessionId =
       readStr(parsed, ["conversationId", "conversation_id", "sessionId", "session_id"]) ??
       request.sessionId ??
       null;
 
-    if (run.exitCode !== 0) {
+    const stderrCategory = classifyStructuredError({ stderr: run.stderr });
+    if (run.exitCode !== 0 || stderrCategory === "security_denial" || stderrCategory === "auth_failure" ||
+        parsed?.["is_error"] === true || parsed?.["error"] != null || errorCode !== null) {
       const category = classifyStructuredError({
         errorCode,
         errorType: readStr(errorObj, ["type"]),
-        errorMessage: errorMessage ?? readStr(parsed, ["message"]),
+        errorMessage: [errorMessage, errorObj?.["detail"], parsed?.["error_code"], parsed?.["errorCode"]]
+          .filter((v) => typeof v === "string").join("\n"),
         stderr: run.stderr,
       });
       return {
         ...baseResult,
         ok: false,
-        failureCategory: category,
+        failureCategory: category === "quota_exhausted" &&
+          [parsed?.["status"], parsed?.["state"]].some((v) => SUCCESS_STATUSES.has(String(v).toLowerCase()))
+          ? "malformed_output" : category,
         outputText: "",
         errorMessage: truncateSafe(
           errorMessage ?? (run.stderr.trim() || `Antigravity CLI exited with code ${String(run.exitCode)}`),
@@ -288,40 +281,24 @@ export class AntigravityCliAdapter implements CliAdapter {
       };
     }
 
-    if (parsed["is_error"] === true || errorMessage !== null || errorObj !== null) {
-      const category: FailureCategory = classifyStructuredError({
-        errorCode,
-        errorType: readStr(errorObj, ["type"]),
-        errorMessage: errorMessage ?? "Antigravity CLI reported an error payload.",
-        stderr: run.stderr,
-      });
-      return {
-        ...baseResult,
-        ok: false,
-        failureCategory: category,
-        outputText: "",
-        errorMessage: truncateSafe(errorMessage ?? "Antigravity CLI reported an error payload.", 1000),
-        sessionId,
-        tokens: extractTokens(parsed),
-        contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
-      };
-    }
-
-    const statusField = readStr(parsed, ["status", "state"])?.toLowerCase();
-    if (statusField !== undefined && INCOMPLETE_STATUSES.has(statusField)) {
+    const statuses = ["status", "state"].filter((key) => Object.hasOwn(parsed, key));
+    if (!statuses.length || statuses.some((key) =>
+      typeof parsed[key] !== "string" || !SUCCESS_STATUSES.has(parsed[key].toLowerCase()))) {
       return {
         ...baseResult,
         ok: false,
         failureCategory: "malformed_output",
         outputText: "",
-        errorMessage: `Antigravity CLI returned non-terminal or failed status "${statusField}".`,
+        errorMessage: "Antigravity CLI returned no recognized success status.",
         sessionId,
         tokens: extractTokens(parsed),
         contextWindowTokens: readNum(parsed, ["contextWindowTokens", "context_window_tokens"]),
       };
     }
 
-    const outputText = readStr(parsed, ["response", "result", "output", "text", "content", "message"]);
+    const fields = ["response", "result", "output", "text", "content", "message"];
+    const messages = fields.filter((key) => parsed[key] != null);
+    const outputText = messages.length === 1 ? readStr(parsed, messages) : null;
     if (outputText === null) {
       return {
         ...baseResult,
@@ -340,7 +317,7 @@ export class AntigravityCliAdapter implements CliAdapter {
       ...baseResult,
       ok: true,
       failureCategory: "none",
-      outputText: truncateSafe(outputText, 16_384),
+      outputText,
       errorMessage: null,
       sessionId,
       tokens: extractTokens(parsed),
@@ -348,7 +325,7 @@ export class AntigravityCliAdapter implements CliAdapter {
     };
   }
 
-  async checkQuota(cwd: string, lowQuotaThresholdPercent: number): Promise<QuotaReport> {
+  async checkQuota(cwd: string, lowQuotaThresholdPercent: number, signal?: AbortSignal): Promise<QuotaReport> {
     const args = [...this.#extraPrefixArgs, "usage", "--json"];
     assertNoForbiddenCliArgs(args);
 
@@ -358,54 +335,29 @@ export class AntigravityCliAdapter implements CliAdapter {
       cwd,
       timeoutMs: 15_000,
       killGraceMs: this.#killGraceMs,
+      ...(this.#maxOutputBytes !== undefined ? { maxOutputBytes: this.#maxOutputBytes } : {}),
+      ...(this.#verifyTermination ? { verifyTermination: this.#verifyTermination } : {}),
+      ...(signal ? { signal } : {}),
     });
-
-    if (run.spawnError !== null) {
-      return createUnknownQuotaReport(
-        this.provider,
-        `Could not run \`agy usage --json\`: ${run.spawnError}`,
-        "execution_error",
-      );
+    if (!run.terminationConfirmed || run.cancelled || run.timedOut || run.spawnError !== null ||
+        run.stdoutTruncated || run.stderrTruncated) {
+      const category = run.cancelled ? "cancelled" : run.timedOut ? "timeout" :
+        run.stdoutTruncated || run.stderrTruncated ? "malformed_output" : "execution_error";
+      return {
+        ...createUnknownQuotaReport(this.provider, "Incomplete usage query.", category),
+        terminationConfirmed: run.terminationConfirmed,
+      };
     }
-
-    if (run.stdoutTruncated) {
-      return createUnknownQuotaReport(
-        this.provider,
-        "`agy usage --json` output was truncated.",
-        "malformed_output",
-      );
-    }
-
-    if (run.exitCode !== 0) {
-      const category = classifyStructuredError({
-        stderr: run.stderr,
-        errorMessage: run.stdout.trim(),
-      });
-      if (category === "quota_exhausted") {
-        return {
-          provider: this.provider,
-          status: "exhausted",
-          remainingPercent: 0,
-          contextWindowTokens: null,
-          usedTokens: null,
-          paidCreditsUsed: "unknown",
-          failureCategory: "quota_exhausted",
-          source: "runtime_error",
-          detail: truncateSafe(
-            run.stderr.trim() || "Quota exhausted reported by `agy usage --json`.",
-            500,
-          ),
-          checkedAt: new Date().toISOString(),
-        };
-      }
-      return createUnknownQuotaReport(
-        this.provider,
-        run.stderr.trim() || `agy usage --json exited with code ${String(run.exitCode)}`,
-        category,
-      );
-    }
-
-    return parseAntigravityUsageJson(run.stdout.trim(), lowQuotaThresholdPercent);
+    const report = parseAntigravityUsageJson(run.stdout, lowQuotaThresholdPercent, run.stderr);
+    if (run.exitCode === 0) return report;
+    const stderrCategory = classifyStructuredError({ stderr: run.stderr });
+    const category = stderrCategory === "security_denial" || stderrCategory === "auth_failure"
+      ? stderrCategory : report.failureCategory === "none" || report.failureCategory === "quota_exhausted"
+        ? "execution_error" : report.failureCategory;
+    return {
+      ...createUnknownQuotaReport(this.provider, "Usage query failed.", category),
+      paidCreditsUsed: report.paidCreditsUsed,
+    };
   }
 
   async compactSession(
@@ -422,6 +374,7 @@ export class AntigravityCliAdapter implements CliAdapter {
       args,
       cwd,
       timeoutMs,
+      ...(this.#verifyTermination ? { verifyTermination: this.#verifyTermination } : {}),
       killGraceMs: this.#killGraceMs,
       ...(signal ? { signal } : {}),
     });
@@ -436,7 +389,7 @@ export class AntigravityCliAdapter implements CliAdapter {
       };
     }
 
-    if (run.spawnError !== null || run.exitCode !== 0 || run.timedOut) {
+    if (!run.terminationConfirmed || run.spawnError !== null || run.exitCode !== 0 || run.timedOut) {
       return {
         supported: true,
         compacted: false,

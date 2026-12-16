@@ -12,7 +12,7 @@ import {
   type WorkspaceBaselineSnapshot,
   type WorkspaceFileEntry,
 } from "./types.js";
-import { runProcess } from "./process-runner.js";
+import { requireTermination, runProcess, UnconfirmedTerminationError, type ProcessRunOptions } from "./process-runner.js";
 import {
   assertSafeBranch,
   diffProtectedSnapshots,
@@ -80,7 +80,22 @@ const AUTHORIZED_CHECK_COMMANDS: Readonly<
   },
 };
 
+async function runChecked(options: ProcessRunOptions) {
+  const result = await runProcess(options);
+  requireTermination(result.terminationConfirmed, options.command);
+  options.signal?.throwIfAborted();
+  if (result.stdoutTruncated || result.stderrTruncated) {
+    throw new Error(`Truncated output from ${options.command}.`);
+  }
+  return result;
+}
+
 const MAX_UNTRACKED_SECRET_SCAN_BYTES = 256 * 1024;
+
+function gitPath(path: string): string {
+  if (path.includes("\\") || path.includes("\ufffd")) throw new Error("Ambiguous Git path.");
+  return path;
+}
 
 function parsePorcelainZ(stdout: string): Map<string, string> {
   const result = new Map<string, string>();
@@ -91,13 +106,13 @@ function parsePorcelainZ(stdout: string): Map<string, string> {
       continue;
     }
     const xy = token.slice(0, 2);
-    const primaryPath = token.slice(3).replace(/\\/g, "/");
+    const primaryPath = gitPath(token.slice(3));
     if (primaryPath !== "") {
       result.set(primaryPath, xy);
     }
     // For renames or copies, git porcelain -z emits the original path as the next NUL token.
     if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
-      const origPath = tokens[i + 1]?.replace(/\\/g, "/");
+      const origPath = gitPath(tokens[i + 1] ?? "");
       if (origPath && origPath !== "") {
         result.set(origPath, `${xy}:orig`);
       }
@@ -107,31 +122,24 @@ function parsePorcelainZ(stdout: string): Map<string, string> {
   return result;
 }
 
-function parseLsFilesStageZ(stdout: string): Map<string, string> {
-  const indexOids = new Map<string, string>();
-  const entries = stdout.split("\0");
-  for (const entry of entries) {
-    if (!entry) {
-      continue;
+function parseLsFilesStageZ(stdout: string) {
+  const entries = new Map<string, { mode: string; oid: string }>();
+  for (const entry of stdout.split("\0")) {
+    if (!entry) continue;
+    const match = /^([A-Z]) (\d{6}) ([a-f0-9]+) 0\t(.+)$/s.exec(entry);
+    if (!match || match[1] !== "H") {
+      throw new Error("Unsupported Git index entry or hidden working tree changes.");
     }
-    const tabIdx = entry.indexOf("\t");
-    if (tabIdx < 0) {
-      continue;
-    }
-    const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
-    const path = entry.slice(tabIdx + 1).replace(/\\/g, "/");
-    const oid = meta[1];
-    if (oid && path) {
-      indexOids.set(path, oid);
-    }
+    entries.set(gitPath(match[4]!), { mode: match[2]!, oid: match[3]! });
   }
-  return indexOids;
+  return entries;
 }
 
 async function inspectWorkspaceFile(
   repoRoot: string,
   relPath: string,
   statusXY: string,
+  indexMode: string | null,
   indexOid: string | null,
 ): Promise<WorkspaceFileEntry> {
   const fullPath = resolve(repoRoot, relPath);
@@ -145,6 +153,7 @@ async function inspectWorkspaceFile(
         exists: true,
         kind: "symlink",
         worktreeHash: sha256Hex(`symlink:${target}`),
+        indexMode,
         indexOid,
         linkTarget: target,
       };
@@ -156,7 +165,8 @@ async function inspectWorkspaceFile(
         statusXY,
         exists: true,
         kind: "file",
-        worktreeHash: sha256Hex(content),
+        worktreeHash: `${info.mode}:${sha256Hex(content)}`,
+        indexMode,
         indexOid,
         linkTarget: null,
       };
@@ -168,6 +178,7 @@ async function inspectWorkspaceFile(
         exists: true,
         kind: "directory",
         worktreeHash: null,
+        indexMode,
         indexOid,
         linkTarget: null,
       };
@@ -178,6 +189,7 @@ async function inspectWorkspaceFile(
       exists: true,
       kind: "other",
       worktreeHash: `mode:${info.mode}`,
+      indexMode,
       indexOid,
       linkTarget: null,
     };
@@ -190,6 +202,7 @@ async function inspectWorkspaceFile(
         exists: false,
         kind: "missing",
         worktreeHash: null,
+        indexMode,
         indexOid,
         linkTarget: null,
       };
@@ -203,56 +216,42 @@ export async function inspectGitWorkspace(
   signal?: AbortSignal,
 ): Promise<GitWorkspaceSnapshot> {
   const common = { cwd: repoRoot, timeoutMs: 10_000, ...(signal ? { signal } : {}) };
-  const [branchRun, headRun, statusRun, stageRun] = await Promise.all([
-    runProcess({ ...common, command: "git", args: ["rev-parse", "--abbrev-ref", "HEAD"] }),
-    runProcess({ ...common, command: "git", args: ["rev-parse", "HEAD"] }),
-    runProcess({
-      ...common,
-      command: "git",
-      args: ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    }),
-    runProcess({ ...common, command: "git", args: ["ls-files", "--stage", "-z"] }),
-  ]);
-
-  const checkGitResult = (label: string, res: Awaited<ReturnType<typeof runProcess>>): void => {
-    if (res.cancelled) {
-      throw new Error(`Git inspection cancelled during "${label}".`);
+  const git = async (...args: string[]) => {
+    const res = await runChecked({ ...common, command: "git", args });
+    if (res.spawnError !== null || res.timedOut || res.exitCode !== 0 || res.cancelled) {
+      const detail = res.spawnError ?? (res.stderr.trim() || `exit code ${String(res.exitCode)}`);
+      throw new Error(`Git inspection failed for "${args.join(" ")}": ${truncateSafe(detail, 400)}`);
     }
-    if (res.spawnError !== null || res.timedOut || res.exitCode !== 0 || res.stdoutTruncated) {
-      throw new Error(
-        `Git inspection failed for "${label}": ${truncateSafe(
-          res.spawnError ?? (res.stderr.trim() || `exit code ${String(res.exitCode)}`),
-          400,
-        )}`,
-      );
-    }
+    return res;
   };
-
-  checkGitResult("git rev-parse --abbrev-ref HEAD", branchRun);
-  checkGitResult("git rev-parse HEAD", headRun);
-  checkGitResult("git status --porcelain=v1 -z --untracked-files=all", statusRun);
-  checkGitResult("git ls-files --stage -z", stageRun);
+  const branchRun = await git("rev-parse", "--abbrev-ref", "HEAD");
+  const headRun = await git("rev-parse", "HEAD");
+  const statusRun = await git("status", "--porcelain=v1", "-z", "--untracked-files=all");
+  const stageRun = await git("ls-files", "-v", "--stage", "-z");
 
   const branch = branchRun.stdout.trim();
   const headCommit = headRun.stdout.trim();
   const statusMap = parsePorcelainZ(statusRun.stdout);
   const indexOidMap = parseLsFilesStageZ(stageRun.stdout);
 
-  const sortedPaths = [...statusMap.keys()].sort();
-  const files: Record<string, WorkspaceFileEntry> = {};
+  // Include clean tracked paths so an index-only or mode change cannot disappear.
+  const sortedPaths = [...new Set([...statusMap.keys(), ...indexOidMap.keys()])].sort();
+  const files: Record<string, WorkspaceFileEntry> = Object.create(null);
   for (const relPath of sortedPaths) {
+    signal?.throwIfAborted();
     files[relPath] = await inspectWorkspaceFile(
       repoRoot,
       relPath,
-      statusMap.get(relPath)!,
-      indexOidMap.get(relPath) ?? null,
+      statusMap.get(relPath) ?? "  ",
+      indexOidMap.get(relPath)?.mode ?? null,
+      indexOidMap.get(relPath)?.oid ?? null,
     );
   }
 
   return {
     branch,
     headCommit,
-    dirtyFiles: sortedPaths,
+    dirtyFiles: [...statusMap.keys()].sort(),
     baseline: {
       branch,
       headCommit,
@@ -268,6 +267,7 @@ function entriesEqual(a: WorkspaceFileEntry, b: WorkspaceFileEntry): boolean {
     a.exists === b.exists &&
     a.kind === b.kind &&
     a.worktreeHash === b.worktreeHash &&
+    a.indexMode === b.indexMode &&
     a.indexOid === b.indexOid &&
     a.linkTarget === b.linkTarget
   );
@@ -303,12 +303,9 @@ export function diffWorkspaceSnapshots(
 }
 
 export function parseReviewVerdict(outputText: string): ReviewVerdictParseResult {
-  const lines = outputText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
+  const lines = outputText.split(/\r?\n/);
 
-  if (lines.length === 0) {
+  if (!outputText.trim()) {
     return {
       valid: false,
       approved: false,
@@ -316,7 +313,7 @@ export function parseReviewVerdict(outputText: string): ReviewVerdictParseResult
     };
   }
 
-  const firstLineMatch = lines[0]!.match(/^VERDICT:\s*(APPROVE|REJECT)$/i);
+  const firstLineMatch = lines[0]!.match(/^VERDICT: (APPROVE|REJECT)$/);
   if (!firstLineMatch?.[1]) {
     return {
       valid: false,
@@ -325,15 +322,7 @@ export function parseReviewVerdict(outputText: string): ReviewVerdictParseResult
     };
   }
 
-  const allVerdicts: string[] = [];
-  for (const line of lines) {
-    const m = line.match(/\bVERDICT:\s*(APPROVE|REJECT)\b/gi);
-    if (m) {
-      for (const token of m) {
-        allVerdicts.push(token.toUpperCase());
-      }
-    }
-  }
+  const allVerdicts = outputText.match(/\bVERDICT\s*:/gi) ?? [];
 
   if (allVerdicts.length !== 1) {
     return {
@@ -369,22 +358,9 @@ async function runAuthorizedCheck(
   const spec = AUTHORIZED_CHECK_COMMANDS[check];
 
   if (check === "git_diff_check") {
-    const [unstagedRun, stagedRun] = await Promise.all([
-      runProcess({
-        command: "git",
-        args: ["diff", "--check"],
-        cwd: repoRoot,
-        timeoutMs,
-        ...(signal ? { signal } : {}),
-      }),
-      runProcess({
-        command: "git",
-        args: ["diff", "--cached", "--check"],
-        cwd: repoRoot,
-        timeoutMs,
-        ...(signal ? { signal } : {}),
-      }),
-    ]);
+    const common = { command: "git", cwd: repoRoot, timeoutMs, ...(signal ? { signal } : {}) };
+    const unstagedRun = await runChecked({ ...common, args: ["diff", "--check"] });
+    const stagedRun = await runChecked({ ...common, args: ["diff", "--cached", "--check"] });
 
     const cancelled = unstagedRun.cancelled || stagedRun.cancelled;
     const combined = [
@@ -416,6 +392,7 @@ async function runAuthorizedCheck(
 
     return {
       check,
+      terminationConfirmed: unstagedRun.terminationConfirmed && stagedRun.terminationConfirmed,
       command: "git diff --check && git diff --cached --check",
       passed,
       exitCode,
@@ -426,7 +403,7 @@ async function runAuthorizedCheck(
     };
   }
 
-  const run = await runProcess({
+  const run = await runChecked({
     command: spec.command,
     args: spec.args,
     cwd: repoRoot,
@@ -450,6 +427,7 @@ async function runAuthorizedCheck(
 
   return {
     check,
+    terminationConfirmed: run.terminationConfirmed,
     command: spec.label,
     passed,
     exitCode: run.exitCode,
@@ -487,7 +465,11 @@ export interface ValidateTaskInput {
   readonly task: QueueTaskConfig;
   readonly taskBaseline: WorkspaceBaselineSnapshot;
   readonly protectedHashesBefore: ReadonlyMap<string, string | null>;
-  readonly reviewResult?: { readonly passed: boolean; readonly summary: string } | null;
+  readonly reviewResult?: {
+    readonly passed: boolean;
+    readonly summary: string;
+    readonly snapshot: WorkspaceBaselineSnapshot;
+  } | null;
   readonly signal?: AbortSignal;
 }
 
@@ -505,15 +487,19 @@ export class IndependentValidator {
   async validate(input: ValidateTaskInput): Promise<ValidationReport> {
     const checkedAt = new Date().toISOString();
     const failureReasons: string[] = [];
+    let workspaceStable = true;
 
     // 1. Inspect Git workspace strictly (fail fast if git is unavailable or errors).
     let gitNow: GitWorkspaceSnapshot;
     try {
       gitNow = await inspectGitWorkspace(this.#repoRoot, input.signal);
     } catch (err) {
+      if (err instanceof UnconfirmedTerminationError || input.signal?.aborted) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       return {
         passed: false,
+        validatedBaseline: null,
+        workspaceStable: false,
         checkedAt,
         branchOk: false,
         actualBranch: "",
@@ -553,6 +539,10 @@ export class IndependentValidator {
     }
 
     // 3. Diff workspace against task baseline (detects edits to already-modified files, staged, untracked, deletions, renames).
+    if (input.reviewResult && diffWorkspaceSnapshots(input.reviewResult.snapshot, gitNow.baseline).changedFiles.length) {
+      workspaceStable = false;
+      failureReasons.push("Workspace changed after read-only review.");
+    }
     const workspaceDiff = diffWorkspaceSnapshots(input.taskBaseline, gitNow.baseline);
     const taskChangedFiles = workspaceDiff.changedFiles;
 
@@ -628,24 +618,15 @@ export class IndependentValidator {
 
     // 7. Secret scan on unstaged diff, staged diff, and newly added untracked files.
     const secretFindings: string[] = [];
-    const [unstagedDiff, stagedDiff] = await Promise.all([
-      runProcess({
-        command: "git",
-        args: ["diff", "--unified=0"],
-        cwd: this.#repoRoot,
-        timeoutMs: 15_000,
-        ...(input.signal ? { signal: input.signal } : {}),
-      }),
-      runProcess({
-        command: "git",
-        args: ["diff", "--cached", "--unified=0"],
-        cwd: this.#repoRoot,
-        timeoutMs: 15_000,
-        ...(input.signal ? { signal: input.signal } : {}),
-      }),
-    ]);
+    const diff = (...args: string[]) => runChecked({
+      command: "git", args, cwd: this.#repoRoot, timeoutMs: 15_000,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const unstagedDiff = await diff("diff", "--unified=0");
+    const stagedDiff = await diff("diff", "--cached", "--unified=0");
 
     if (
+      unstagedDiff.timedOut || stagedDiff.timedOut ||
       unstagedDiff.exitCode !== 0 ||
       stagedDiff.exitCode !== 0 ||
       unstagedDiff.spawnError !== null ||
@@ -682,12 +663,12 @@ export class IndependentValidator {
       failureReasons.push(`Potential secrets or scan error detected: ${secretFindings.join("; ")}`);
     }
 
-    // CRITICAL INTEGRITY GATE (B02): Do NOT run npm or check commands if protected files, branch, HEAD, or mandatory checks are compromised.
+    // Avoid executing repository code after an integrity violation.
     const checks: CheckExecutionResult[] = [];
     let observedTestCount: number | null = null;
     let existingTestsOk = true;
 
-    if (!protectedFilesOk || !branchOk || !headCommitOk || !mandatoryChecksOk) {
+    if (!workspaceStable || !protectedFilesOk || !branchOk || !headCommitOk || !mandatoryChecksOk) {
       failureReasons.push(
         "Stopped validation before executing check commands due to integrity or configuration violation.",
       );
@@ -705,6 +686,8 @@ export class IndependentValidator {
             this.#checkTimeoutMs,
             input.signal,
           );
+          requireTermination(result.terminationConfirmed, result.command);
+          input.signal?.throwIfAborted();
           checks.push(result);
           if (checkId === "npm_test") {
             observedTestCount = extractNodeTestPassCount(result.summary);
@@ -720,6 +703,7 @@ export class IndependentValidator {
             input.signal,
           );
           checks.push({
+            terminationConfirmed: result.terminationConfirmed,
             check: result.check,
             command: result.command,
             passed: result.passed,
@@ -751,7 +735,7 @@ export class IndependentValidator {
         }
       }
 
-      // 9. Post-check integrity verification: ensure check commands did not alter protected files, branch, or HEAD.
+      // Only the pre-check snapshot can be promoted, after matching the final state.
       const protectedHashesPostChecks = await snapshotProtectedTree(this.#repoRoot);
       const postCheckViolations = diffProtectedSnapshots(
         input.protectedHashesBefore,
@@ -770,6 +754,11 @@ export class IndependentValidator {
 
       try {
         const gitPostChecks = await inspectGitWorkspace(this.#repoRoot, input.signal);
+        const changed = diffWorkspaceSnapshots(gitNow.baseline, gitPostChecks.baseline).changedFiles;
+        if (changed.length) {
+          workspaceStable = false;
+          failureReasons.push(`Workspace changed during validation checks: ${changed.join(", ")}`);
+        }
         if (gitPostChecks.branch !== input.config.expectedBranch) {
           branchOk = false;
           failureReasons.push(
@@ -783,6 +772,7 @@ export class IndependentValidator {
           );
         }
       } catch (err) {
+        if (err instanceof UnconfirmedTerminationError || input.signal?.aborted) throw err;
         branchOk = false;
         failureReasons.push(
           `Post-check git integrity inspection failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -790,7 +780,7 @@ export class IndependentValidator {
       }
     }
 
-    // 10. Independent read-only review verdict (complementary evidence, never replaces checks).
+    // A reviewer cannot override failed checks.
     let reviewPassed: boolean | null = null;
     let reviewSummary: string | null = null;
     if (input.reviewResult) {
@@ -802,8 +792,9 @@ export class IndependentValidator {
     }
 
     const allChecksRan = checks.length === input.task.requiredChecks.length;
-    const allChecksPassed = allChecksRan && checks.every((c) => c.passed);
+    const allChecksPassed = allChecksRan && checks.every((c) => c.passed && c.exitCode === 0 && c.terminationConfirmed);
     const passed =
+      workspaceStable &&
       branchOk &&
       headCommitOk &&
       scopeOk &&
@@ -813,10 +804,12 @@ export class IndependentValidator {
       secretsOk &&
       existingTestsOk &&
       allChecksPassed &&
-      (reviewPassed === null || reviewPassed);
+      (input.task.independentReview.enabled ? reviewPassed === true : reviewPassed !== false);
 
     return {
       passed,
+      workspaceStable,
+      validatedBaseline: passed ? gitNow.baseline : null,
       checkedAt,
       branchOk,
       actualBranch: gitNow.branch,

@@ -112,6 +112,7 @@ export interface ObservableTokenMetrics {
 }
 
 export interface QuotaReport {
+  readonly terminationConfirmed: boolean;
   readonly provider: ProviderId;
   readonly status: QuotaStatus;
   readonly remainingPercent: number | null;
@@ -139,6 +140,7 @@ export interface WorkspaceFileEntry {
   readonly exists: boolean;
   readonly kind: "file" | "symlink" | "directory" | "missing" | "other";
   readonly worktreeHash: string | null;
+  readonly indexMode: string | null;
   readonly indexOid: string | null;
   readonly linkTarget: string | null;
 }
@@ -175,10 +177,12 @@ export interface Checkpoint {
   readonly branch: string;
   readonly sessionId: string | null;
   readonly validationStatus: CheckpointValidationStatus;
+  readonly pendingSnapshot: WorkspaceBaselineSnapshot;
   readonly baselineSnapshot: WorkspaceBaselineSnapshot;
 }
 
 export interface CheckExecutionResult {
+  readonly terminationConfirmed: boolean;
   readonly check: AuthorizedCheckId;
   readonly command: string;
   readonly passed: boolean;
@@ -188,6 +192,8 @@ export interface CheckExecutionResult {
 }
 
 export interface ValidationReport {
+  readonly validatedBaseline: WorkspaceBaselineSnapshot | null;
+  readonly workspaceStable: boolean;
   readonly passed: boolean;
   readonly checkedAt: string;
   readonly branchOk: boolean;
@@ -241,6 +247,7 @@ export interface TaskRuntimeState {
   readonly compactions: number;
   readonly providerSwitches: number;
   readonly sessionId: string | null;
+  readonly checkpointSha256: string | null;
   readonly lastCheckpointPath: string | null;
   readonly baselineSnapshot: WorkspaceBaselineSnapshot | null;
   readonly lastError: string | null;
@@ -251,6 +258,7 @@ export interface TaskRuntimeState {
 }
 
 export interface PauseRequestPayload {
+  readonly id: string;
   readonly requestedAt: string;
   readonly reason: string;
   readonly requestedByPid: number;
@@ -262,6 +270,7 @@ export interface RunnerState {
   readonly configSha256: string;
   readonly queueStatus: QueueStatus;
   readonly pauseState: PauseState;
+  readonly acknowledgedPauseId: string | null;
   readonly pauseReason: string | null;
   readonly requiresManualDecision: boolean;
   readonly updatedAt: string;

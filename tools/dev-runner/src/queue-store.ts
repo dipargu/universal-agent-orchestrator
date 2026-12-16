@@ -1,6 +1,7 @@
 // Queue configuration validation, SHA-256 authorization fingerprinting, runtime state validation, and atomic persistence.
 
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
   MANDATORY_UAO_CHECKS,
@@ -17,6 +18,9 @@ import {
   type RunnerState,
   type TaskRuntimeState,
   type TaskState,
+  type TaskMetricsRecord,
+  type FailureCategory,
+  type ValidationReport,
 } from "./types.js";
 import { validateWorkspaceBaselineSnapshot } from "./checkpoint.js";
 import {
@@ -510,6 +514,7 @@ export function createInitialRunnerState(
       providerSwitches: 0,
       sessionId: null,
       lastCheckpointPath: null,
+      checkpointSha256: null,
       baselineSnapshot: null,
       lastError: task.authorized ? null : "Task is not marked as authorized.",
       lastFailureCategory: "none",
@@ -525,6 +530,7 @@ export function createInitialRunnerState(
     configSha256: fingerprints.configSha256,
     queueStatus: "idle",
     pauseState: "none",
+    acknowledgedPauseId: null,
     pauseReason: null,
     requiresManualDecision: false,
     updatedAt: now,
@@ -533,6 +539,85 @@ export function createInitialRunnerState(
     tasks,
     metrics: [],
   };
+}
+
+const FAILURES = new Set<FailureCategory>([
+  "none", "quota_exhausted", "rate_limited", "context_exhausted", "execution_error",
+  "security_denial", "auth_failure", "malformed_output", "timeout", "cancelled", "validation_failed",
+]);
+
+function timestamp(value: unknown): string {
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value)) ||
+      new Date(value).toISOString() !== value) throw new Error("Invalid state timestamp.");
+  return value;
+}
+
+function counter(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function category(value: unknown): FailureCategory {
+  if (!FAILURES.has(value as FailureCategory)) throw new Error("Invalid failure category.");
+  return value as FailureCategory;
+}
+
+function validateMetric(value: unknown): TaskMetricsRecord {
+  const m = assertObject(value, "metric");
+  const tokens = assertObject(m["tokens"], "metric.tokens");
+  for (const key of ["inputTokens", "outputTokens", "cachedTokens", "reasoningTokens"]) {
+    if (tokens[key] !== null && !counter(tokens[key])) throw new Error("Invalid token count.");
+  }
+  if ((m["kind"] !== "implementation" && m["kind"] !== "review") ||
+      !counter(m["attempt"]) || !m["attempt"] || !counter(m["durationMs"]) ||
+      !counter(m["compactions"]) || m["compactions"] > 1 || m["providerSwitches"] !== 0 ||
+      (m["validationPassed"] !== null && typeof m["validationPassed"] !== "boolean")) {
+    throw new Error("Invalid task metric.");
+  }
+  assertNonEmptyString(m["taskId"], "metric.taskId");
+  assertNonEmptyString(m["model"], "metric.model");
+  assertProvider(m["provider"], "metric.provider");
+  assertEffort(m["reasoningEffort"], "metric.reasoningEffort");
+  category(m["failureCategory"]);
+  timestamp(m["startedAt"]);
+  timestamp(m["finishedAt"]);
+  return value as TaskMetricsRecord;
+}
+
+function validateReport(value: unknown): ValidationReport | null {
+  if (value === null) return null;
+  const report = assertObject(value, "lastValidation");
+  timestamp(report["checkedAt"]);
+  for (const field of ["passed", "workspaceStable", "branchOk", "headCommitOk", "scopeOk",
+    "protectedFilesOk", "docsOk", "secretsOk", "existingTestsOk"]) {
+    if (typeof report[field] !== "boolean" || (report["passed"] && !report[field])) {
+      throw new Error(`Invalid validation flag ${field}.`);
+    }
+  }
+  for (const field of ["outOfScopeFiles", "violatedProtectedFiles", "missingRequiredDocs",
+    "secretFindings"]) assertStringArray(report[field], field);
+  const reasons = assertStringArray(report["failureReasons"], "failureReasons");
+  if (typeof report["actualBranch"] !== "string" || typeof report["actualHeadCommit"] !== "string" ||
+      (report["reviewPassed"] !== null && typeof report["reviewPassed"] !== "boolean") ||
+      (report["reviewSummary"] !== null && typeof report["reviewSummary"] !== "string") ||
+      (report["observedTestCount"] !== null && !counter(report["observedTestCount"])) ||
+      !Array.isArray(report["checks"])) throw new Error("Invalid validation report.");
+  for (const raw of report["checks"]) {
+    const check = assertObject(raw, "validation check");
+    if (check["terminationConfirmed"] !== true || !VALID_CHECKS.has(check["check"] as AuthorizedCheckId) || typeof check["command"] !== "string" ||
+        typeof check["summary"] !== "string" || !counter(check["durationMs"]) ||
+        (check["exitCode"] !== null && !Number.isInteger(check["exitCode"])) ||
+        typeof check["passed"] !== "boolean" || (report["passed"] && (!check["passed"] || check["exitCode"] !== 0))) {
+      throw new Error("Invalid validation check.");
+    }
+  }
+  if (report["passed"]) {
+    const snapshot = validateWorkspaceBaselineSnapshot(report["validatedBaseline"], "validatedBaseline");
+    if (snapshot.branch !== report["actualBranch"] || snapshot.headCommit !== report["actualHeadCommit"] ||
+        report["reviewPassed"] === false || reasons.length > 0) {
+      throw new Error("Inconsistent validation evidence.");
+    }
+  } else if (report["validatedBaseline"] !== null) throw new Error("Failed checks cannot promote a baseline.");
+  return value as ValidationReport;
 }
 
 function validateTaskRuntimeState(raw: unknown, key: string): TaskRuntimeState {
@@ -577,7 +662,7 @@ function validateTaskRuntimeState(raw: unknown, key: string): TaskRuntimeState {
     "providerSwitches",
   ] as const) {
     const val = obj[numField];
-    if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+    if (!counter(val)) {
       throw new Error(`state.tasks["${key}"].${numField} must be a non-negative integer.`);
     }
   }
@@ -591,8 +676,11 @@ function validateTaskRuntimeState(raw: unknown, key: string): TaskRuntimeState {
   if (obj["lastError"] !== null && typeof obj["lastError"] !== "string") {
     throw new Error(`state.tasks["${key}"].lastError must be string or null.`);
   }
-  if (!Array.isArray(obj["switches"])) {
-    throw new Error(`state.tasks["${key}"].switches must be an array.`);
+  if ((obj["lastCheckpointPath"] === null) !== (obj["checkpointSha256"] === null) ||
+      (obj["checkpointSha256"] !== null && (typeof obj["checkpointSha256"] !== "string" ||
+        !/^[a-f0-9]{64}$/.test(obj["checkpointSha256"])))) throw new Error("Invalid checkpoint binding.");
+  if (!Array.isArray(obj["switches"]) || obj["switches"].length || obj["providerSwitches"] !== 0) {
+    throw new Error(`state.tasks["${key}"].switches must be empty for the supervised pilot.`);
   }
 
   const baselineSnapshot =
@@ -617,16 +705,14 @@ function validateTaskRuntimeState(raw: unknown, key: string): TaskRuntimeState {
     compactions: obj["compactions"] as number,
     providerSwitches: obj["providerSwitches"] as number,
     sessionId: obj["sessionId"] as string | null,
+    checkpointSha256: obj["checkpointSha256"] as string | null,
     lastCheckpointPath: obj["lastCheckpointPath"] as string | null,
     baselineSnapshot,
     lastError: obj["lastError"] as string | null,
-    lastFailureCategory: assertNonEmptyString(
-      obj["lastFailureCategory"],
-      `state.tasks["${key}"].lastFailureCategory`,
-    ) as TaskRuntimeState["lastFailureCategory"],
-    lastValidation: (obj["lastValidation"] ?? null) as TaskRuntimeState["lastValidation"],
-    switches: obj["switches"] as TaskRuntimeState["switches"],
-    updatedAt: assertNonEmptyString(obj["updatedAt"], `state.tasks["${key}"].updatedAt`),
+    lastFailureCategory: category(obj["lastFailureCategory"]),
+    lastValidation: validateReport(obj["lastValidation"]),
+    switches: [],
+    updatedAt: timestamp(obj["updatedAt"]),
   };
 }
 
@@ -651,7 +737,8 @@ export function validateRunnerState(raw: unknown): RunnerState {
   if (typeof obj["requiresManualDecision"] !== "boolean") {
     throw new Error("state.requiresManualDecision must be a boolean.");
   }
-  const updatedAt = assertNonEmptyString(obj["updatedAt"], "state.updatedAt");
+  if (obj["acknowledgedPauseId"] !== null) assertNonEmptyString(obj["acknowledgedPauseId"], "acknowledgedPauseId");
+  const updatedAt = timestamp(obj["updatedAt"]);
   const validatedBaseline =
     obj["validatedBaseline"] === null
       ? null
@@ -680,13 +767,14 @@ export function validateRunnerState(raw: unknown): RunnerState {
     configSha256,
     queueStatus: queueStatus as QueueStatus,
     pauseState: pauseState as PauseState,
+    acknowledgedPauseId: obj["acknowledgedPauseId"] as string | null,
     pauseReason: obj["pauseReason"] as string | null,
     requiresManualDecision: obj["requiresManualDecision"],
     updatedAt,
     validatedBaseline,
     exhaustedProviders,
     tasks,
-    metrics: obj["metrics"] as RunnerState["metrics"],
+    metrics: obj["metrics"].map(validateMetric),
   };
 }
 
@@ -706,6 +794,21 @@ export function verifyStateMatchesConfig(
     );
   }
 
+  const stable = state.queueStatus !== "running";
+  const tasks = Object.values(state.tasks);
+  if (tasks.length !== config.tasks.length || state.metrics.some((m) => !Object.hasOwn(state.tasks, m.taskId)) ||
+      new Set(state.exhaustedProviders).size !== state.exhaustedProviders.length ||
+      (state.queueStatus === "paused") !== (state.pauseState !== "none") ||
+      (state.pauseState === "requested" && !state.requiresManualDecision) ||
+      (stable && tasks.some((t) => t.state === "running" || t.state === "validating")) ||
+      (state.queueStatus === "failed" && !state.requiresManualDecision) ||
+      (stable && (state.queueStatus === "failed") !== tasks.some((t) => t.state === "failed")) ||
+      (state.queueStatus === "completed" && tasks.some((t) => t.state !== "completed")) ||
+      (state.validatedBaseline && state.validatedBaseline.branch !== config.expectedBranch)) {
+    throw new Error("Inconsistent queue state.");
+  }
+
+  let previous: RunnerState["validatedBaseline"] = null;
   for (const task of config.tasks) {
     const persisted = state.tasks[task.id];
     const currentFp = fingerprints.tasks[task.id]!;
@@ -713,6 +816,67 @@ export function verifyStateMatchesConfig(
       throw new Error(
         `Persisted state is missing task "${task.id}"; queue definition changed after initialization.`,
       );
+    }
+    if (persisted.activeProvider !== task.primaryProvider || persisted.activeModel !== task.model ||
+        persisted.activeReasoningEffort !== task.reasoningEffort ||
+        (!task.authorized && persisted.state !== "blocked")) {
+      throw new Error(`Unauthorized active profile or state for ${task.id}.`);
+    }
+    const metrics = state.metrics.filter((m) => m.taskId === task.id);
+    const turns = metrics.filter((m) => m.kind === "implementation").sort((a, b) => a.attempt - b.attempt);
+    const seen = new Set<string>();
+    for (const metric of metrics) {
+      const review = metric.kind === "review";
+      const key = `${metric.kind}:${metric.attempt}`;
+      if (seen.has(key) || metric.attempt > persisted.attempts ||
+          (review && (!task.independentReview.enabled || metric.compactions !== 0)) ||
+          metric.provider !== (review ? task.independentReview.provider : task.primaryProvider) ||
+          metric.model !== (review ? task.independentReview.model : task.model) ||
+          metric.reasoningEffort !== (review ? task.independentReview.reasoningEffort : task.reasoningEffort)) {
+        throw new Error("Inconsistent metric history.");
+      }
+      seen.add(key);
+    }
+    // The final interrupted or failed turn may not have scheduled its retry.
+    const finalFailure = persisted.state === "failed" || (persisted.state === "pending" &&
+      (persisted.lastFailureCategory === "cancelled" || state.requiresManualDecision)) ? 1 : 0;
+    const corrections = turns.filter((m) => ["validation_failed", "execution_error", "timeout"]
+      .includes(m.failureCategory)).length;
+    const recoveries = turns.filter((m) => m.failureCategory === "context_exhausted").length;
+    if (persisted.correctiveAttempts > task.maxCorrectiveAttempts ||
+        persisted.contextRecoveries > Math.max(1, task.maxCorrectiveAttempts) ||
+        turns.some((m, i) => m.attempt !== i + 1) ||
+        (stable && turns.length !== persisted.attempts &&
+          !(state.requiresManualDecision && persisted.state === "pending" && turns.length + 1 === persisted.attempts)) ||
+        (stable && (persisted.correctiveAttempts > corrections || corrections > persisted.correctiveAttempts + finalFailure ||
+          persisted.contextRecoveries > recoveries || recoveries > persisted.contextRecoveries + finalFailure ||
+          persisted.compactions !== turns.reduce((sum, m) => sum + m.compactions, 0)))) {
+      throw new Error(`Inconsistent attempt counters for ${task.id}.`);
+    }
+    const baseline = persisted.baselineSnapshot;
+    const validation = persisted.lastValidation;
+    if (((persisted.attempts || persisted.lastCheckpointPath) && !baseline) ||
+        (persisted.sessionId !== null && (!persisted.attempts || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$/.test(persisted.sessionId))) ||
+        (stable && !state.requiresManualDecision && persisted.state === "pending" &&
+          persisted.attempts > 0 && !persisted.lastCheckpointPath) ||
+        (baseline && (!state.validatedBaseline || baseline.branch !== config.expectedBranch ||
+          baseline.headCommit !== state.validatedBaseline.headCommit ||
+          (previous && computeCanonicalJsonSha256(previous) !== computeCanonicalJsonSha256(baseline)))) ||
+        (persisted.state === "pending" && baseline &&
+          computeCanonicalJsonSha256(baseline) !== computeCanonicalJsonSha256(state.validatedBaseline)) ||
+        (persisted.state === "completed") !== (validation?.passed === true)) {
+      throw new Error(`Inconsistent baseline or validation for ${task.id}.`);
+    }
+    if (validation?.passed) {
+      if (!baseline || turns.at(-1)?.validationPassed !== true ||
+          task.dependencies.some((dep) => state.tasks[dep]?.state !== "completed") ||
+          task.requiredChecks.some((check) => !validation.checks.some((result) => result.check === check)) ||
+          (config.minTestCount > 0 && (validation.observedTestCount ?? 0) < config.minTestCount) ||
+          (task.independentReview.enabled && (validation.reviewPassed !== true ||
+            !metrics.some((m) => m.kind === "review" && m.attempt === persisted.attempts && m.validationPassed)))) {
+        throw new Error("Completed task lacks required validation history.");
+      }
+      previous = validation.validatedBaseline;
     }
     if (persisted.taskSpecSha256 !== currentFp.taskSpecSha256) {
       throw new Error(
@@ -725,11 +889,18 @@ export function verifyStateMatchesConfig(
       );
     }
   }
+  if (!previous && state.validatedBaseline &&
+      Object.values(state.validatedBaseline.files).some((entry) => entry.statusXY !== "  ")) {
+    throw new Error("Initial baseline must be clean.");
+  }
+  if (previous && computeCanonicalJsonSha256(previous) !== computeCanonicalJsonSha256(state.validatedBaseline)) {
+    throw new Error("Queue baseline does not match the last validated task.");
+  }
 }
 
 async function writeFileAtomic(filePath: string, content: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
   await writeFile(tempPath, content, "utf8");
   await rename(tempPath, filePath);
 }
@@ -794,6 +965,7 @@ export class RunnerStateStore {
 
   async writePauseRequest(reason: string): Promise<PauseRequestPayload> {
     const payload: PauseRequestPayload = {
+      id: randomUUID(),
       requestedAt: new Date().toISOString(),
       reason: reason.trim() || "Paused by operator",
       requestedByPid: process.pid,
@@ -816,6 +988,7 @@ export class RunnerStateStore {
     try {
       const obj = assertObject(JSON.parse(raw), "pause-request");
       return {
+        id: assertNonEmptyString(obj["id"], "pause-request.id"),
         requestedAt: assertNonEmptyString(obj["requestedAt"], "pause-request.requestedAt"),
         reason: assertNonEmptyString(obj["reason"], "pause-request.reason"),
         requestedByPid:
@@ -823,15 +996,12 @@ export class RunnerStateStore {
       };
     } catch {
       return {
+        id: randomUUID(),
         requestedAt: new Date().toISOString(),
         reason: "Pause requested (unreadable payload).",
         requestedByPid: -1,
       };
     }
-  }
-
-  async clearPauseRequest(): Promise<void> {
-    await unlink(this.pauseRequestPath).catch(() => undefined);
   }
 
   async saveTaskResultSummary(taskId: string, payload: unknown): Promise<string> {

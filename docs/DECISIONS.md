@@ -463,6 +463,8 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 
 ## ADR-025 — Herramienta interna de cola de desarrollo (`tools/dev-runner/`)
 
+> Registro histórico. ADR-026 sustituye las decisiones de ejecución, bloqueo, recuperación y cuota. Las respuestas de proveedores reales siguen sin verificarse en esta intervención.
+
 - **Fecha:** 2026-12-16
 - **Estado:** aceptada
 
@@ -490,7 +492,7 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - Antes de ejecutar una cola real, el propietario debe verificar los identificadores exactos de modelos instalados (`agy models` y configuración local de Codex) y marcar explícitamente `authorized: true` en cada tarea.
 - Las limitaciones de consulta de cuota de `codex` 0.178.0 y de `agy usage --json` en entornos sin red/escritura quedan explícitamente declaradas como `unknown` en lugar de inventar porcentajes.
 
-## ADR-026 — Endurecimiento del Development Queue Runner (Remediación B01–B09)
+## ADR-026 — Endurecimiento del Development Queue Runner (B01–B09 y H01–H09)
 
 - **Fecha:** 2026-12-16
 - **Estado:** aceptada
@@ -503,14 +505,24 @@ La identidad (`Subject`) debe proceder de una frontera de confianza y se pasa ex
 - **B02 — Integridad pre y post validación:** calcular huellas SHA-256 recursivas sobre `package.json`, `package-lock.json`, `tsconfig*.json` y los directorios protegidos del runner (`src/`, `config/`, `tests/`), detener la validación antes de ejecutar `npm` si cambia algún archivo protegido, rama o `HEAD`, impedir listas de comprobaciones vacías o incompletas (incluyendo `git diff --cached --check`), bloquear contadores de pruebas desconocidos y volver a verificar integridad tras las comprobaciones. Se documenta explícitamente que los scripts y pruebas también ejecutan código y que estas comprobaciones no sustituyen al aislamiento del entorno.
 - **B03 — Escritor único canónico y grupos de procesos (Linux/WSL):** vincular el lockfile atómico a `.git/uao-dev-runner.writer.lock` sobre la raíz canónica (`realpath`) independientemente de `--runtime-dir`, restringir la ejecución real a Linux/WSL, terminar grupos de procesos completos (`detached: true`, `-pgid` con `SIGTERM` -> `SIGKILL`), confirmar la terminación (contemplando estados zombie en `/proc`) y exigir intervención manual ante terminación no confirmada o bloqueos corruptos.
 - **B04 — Pausa cooperativa entre procesos:** usar un archivo de control separado (`pause-request.json`), reservar `state.json` exclusivamente al controlador que posee el bloqueo, distinguir `pauseState: "requested"` vs `"confirmed"`, propagar `AbortSignal` a ejecución, compactación, revisión y comprobaciones, y adquirir el bloqueo canónico antes de modificar estado en `resume`.
-- **B05 — Parada total tras fallo definitivo:** detener toda la cola inmediatamente ante cualquier fallo definitivo (incluyendo tareas posteriores independientes), bloquear dependientes, conservar cambios pendientes sin promoverlos a línea base válida y exigir decisión manual (`--acknowledge-failure`) para reanudar.
+- **B05 — Fallo terminal.** Se detiene toda la cola, se bloquean las dependientes y se conserva el trabajo pendiente junto con el historial. Queda retirada la opción de reconocimiento de fallo. El propietario revisará los cambios y decidirá si autoriza una nueva ejecución separada.
 - **B06 — Clasificación estructurada conservadora y gestión de contexto:** clasificar exclusivamente desde campos estructurados de error y `stderr`, separar `quota_exhausted` de `rate_limited`, `context_exhausted`, `security_denial` y `auth_failure`, tratar señales contradictorias de forma conservadora y gestionar `context_exhausted` sin cambiar de proveedor (compactación oficial en Antigravity o sesión nueva desde checkpoint en Codex).
 - **B07 — Validación estricta de salidas y veredictos:** rastrear truncado (`stdoutTruncated`), rechazar JSON vacío, respuestas incompletas o flujos JSONL de Codex sin evento terminal `turn.completed`, y exigir un único encabezado exacto `VERDICT: APPROVE` o `VERDICT: REJECT` en la primera línea de las revisiones independientes.
 - **B08 — Integridad de estado y checkpoints:** vincular `state.json` y cada checkpoint mediante huellas SHA-256 de configuración y prompts, validar identificadores restrictivamente, validar todos los datos persistidos en runtime (sin aserciones ciegas ni descarte silencioso de checkpoints corruptos) y preservar la línea base original al reanudar.
 - **B09 — Puerta de presupuesto adicional 0 €:** sustituir `paidCreditsUsed: false` por el tri-estado `"unknown" | "confirmed_zero" | "confirmed_used"`, bloquear ejecuciones reales mientras `budgetPolicy.ownerVerifiedBillingSettings !== true` (aclarando que es una precondición manual y no una garantía técnica de gasto cero) y pausar si una CLI reporta créditos de pago confirmados.
 - **Perfiles de modelos y simplificación:** actualizar `tools/dev-runner/config/queue.example.json` con perfiles separados de los modelos verificados (`gemini-4-neon-medium/high`, `gemini-4-carbon-medium/high`, `gpt-6.3-astra` medium/high) manteniendo `authorized: false` y `ownerVerifiedBillingSettings: false`, y reducir duplicación en `controller.ts` mediante helpers comunes de métricas, checkpoints, pausa y revisión.
 
-**Consecuencias:**
+### Revisión localizada del 16 de diciembre de 2026
 
-- El runner interno queda respaldado por **31 pruebas simuladas** (12 base + 19 regresiones B01–B09) sin modificar `src/` ni `tests/` del núcleo de UAO (129 pruebas en 29 suites intactas).
+La revisión posterior a B01–B09 mantuvo el NO-GO. Estas decisiones sustituyen los comportamientos anteriores que resultaban ambiguos.
+
+- **H01 y H04.** Se elimina la recuperación automática de locks. Un PID ausente permite que queden descendientes. Se exige comprobación manual y se verifica la identidad al liberar. Git, npm, cuota, compactación y ambos tipos de ejecución requieren terminación confirmada. La incertidumbre conserva el bloqueo y deja la pausa sin confirmar. Linux/WSL permite gestionar grupos, con la limitación de procesos que crean otra sesión.
+- **H02 y H03.** Se conserva la base original de tarea, se vincula una captura del trabajo pendiente al checkpoint y solo se promueve la instantánea comparada por el validador antes y después de las comprobaciones. Se incluyen rutas, existencia, contenido, modos e índice. Se excluyen artefactos ignorados por Git, con control recursivo adicional de rutas protegidas. La reanudación bajo bloqueo y la siguiente tarea comprueban continuidad.
+- **H05 y H08.** Cada solicitud de pausa tiene identidad propia. El escritor guarda la generación atendida sin borrar solicitudes concurrentes. Se propaga la señal también a cuota e inspecciones. Los perfiles se verifican en conjunto y los contadores se contrastan con métricas y límites. Las escrituras siguen siendo atómicas. Se verifica el contenido exacto del prompt antes de usarlo. Los estados antiguos sin la evidencia requerida se conservan para inspección y no se migran automáticamente.
+- **H06 y H09.** Se retira el cambio automático de proveedor del piloto. Las restricciones y la autenticación prevalecen. El agotamiento requiere señales coherentes. Se detiene la cola ante incertidumbre, errores de consulta o límites de frecuencia. Implementador y revisor necesitan cuota verificable y gasto adicional cero confirmado. Cualquier señal positiva de gasto prevalece y una medida inválida no demuestra gasto cero. La verificación externa de facturación sigue siendo obligatoria y limitada. Codex queda bloqueado al carecer de preflight verificable. Seleccionar otro proveedor en el futuro requiere autorización y cumplimiento de sus condiciones.
+- **H07.** Se exige evidencia terminal positiva del último turno y se comprueba el veredicto completo antes de resumirlo. Se limita la captura a 1 MiB por flujo de forma predeterminada. Se usan fixtures locales. La compatibilidad real queda pendiente.
+
+### Consecuencias
+
+- El runner interno queda respaldado por **58 pruebas locales** (12 base, 19 de B01–B09 y 27 adicionales) sin modificar `src/` ni `tests/` del núcleo de UAO (129 pruebas en 29 suites intactas).
 - La herramienta sigue siendo interna y queda pendiente de revisión independiente de Codex y de una prueba controlada antes de cualquier ejecución real de Fase 0.5.
