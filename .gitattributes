@@ -1,0 +1,3 @@
+# Enforce deterministic LF line endings for dashboard sources and generated demo assets.
+dashboard/** text eol=lf
+demo/** text eol=lf

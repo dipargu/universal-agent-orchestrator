@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 
-import type { IsoTimestamp, TokenUsage } from "../contracts/index.js";
+import type { IsoTimestamp, Provider, TokenUsage } from "../contracts/index.js";
+
+// Adapter identity, independent of user-supplied names, IDs and result fields.
+export const simulatedProviders = new WeakSet<Provider>();
 
 export type Clock = () => IsoTimestamp;
 
@@ -212,7 +215,7 @@ export function assertIdGenerator(
   }
 }
 
-// Call the clock and enforce valid ISO UTC format and monotonic ordering.
+// Check calendar order only. This clock cannot measure elapsed time.
 export function readClock(
   clock: Clock,
   label: string,

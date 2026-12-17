@@ -8,7 +8,7 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 - Objetivo de producto: plataforma universal de orquestación multiagente, agnóstica de proveedor, diferenciada por **maximizar la calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
 - Meta de entrega: **Hack Club Clanker** — MVP funcional, open source y con demo web pública antes del **31 de diciembre de 2026**, con presupuesto adicional de **0 €**.
 - Entornos de trabajo: Windows y Linux (Node.js >= 22, bajo consumo de recursos).
-- Fase actual: **0.4-B completada y validada** (`build`, `typecheck` y 129 pruebas en 29 suites). Siguiente fase planificada: **0.5 — Contexto compartido y detección de trabajo redundante** (pendiente de autorización explícita antes de modificar código del producto).
+- **0.5-A-R recibió GO independiente** tras la remediación. **0.5-B — Telemetría, consumo y eficiencia** aprobada (ADR-032). **0.5-C — Motor de eficiencia consultivo** con GO independiente (ADR-033); remediación **0.5-C-R** pendiente de revisión localizada (ADR-034). No iniciar **0.6** sin autorización expresa. `tools/dev-runner/` permanece temporalmente aparcado.
 
 ## 2. Reglas de alcance
 
@@ -54,10 +54,12 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 - Cero dependencias de runtime salvo autorización expresa.
 - Pruebas con `node:test` y `node:assert/strict`; evitar frameworks añadidos.
 - Código, identificadores, comentarios y mensajes de commit en inglés; documentación en español.
-- Contratos en `src/contracts/`, sin lógica de negocio ni dependencias externas (incluidos los contratos de permisos en `src/contracts/permission.ts`). Núcleo en memoria en `src/core/`.
+- Contratos en `src/contracts/`, sin lógica de negocio ni dependencias externas (incluidos los contratos de permisos en `src/contracts/permission.ts` y contexto compartido en `src/contracts/context.ts`). Núcleo en memoria en `src/core/`.
 - Los permisos se evalúan con `PermissionEngine` de forma determinista, síncrona y sin LLM. La identidad (`Subject`) procede siempre de una frontera de confianza y nunca del contenido de una tarea.
-- Los registros mutables son internos del núcleo; los consumidores usan vistas de solo lectura y métodos autorizados de `TaskEngine`. No crear actores administradores implícitos ni vías alternativas que omitan la autorización.
+- Los registros mutables y el almacén de contexto compartido (`SharedContextStore`) son internos del núcleo; los consumidores usan vistas congeladas de solo lectura (`taskRegistry`, `agentRegistry`, `providerRegistry`, `auditLog`, `contextStore`) y métodos autorizados de `TaskEngine`. No crear actores administradores implícitos ni vías alternativas que omitan la autorización.
+- Los archivos fuente de `dashboard/` y los artefactos generados de `demo/` mantienen finales de línea LF deterministas (`.gitattributes` y `dashboard/scripts/build-demo.mjs`).
 - Timestamps en ISO 8601 UTC; identificadores como `string` opacos en esta fase.
+- Registrar solo hechos internos comprobados. Medir duraciones con reloj monotónico, filtrar antes de agregar y preservar simulación, cobertura y valores desconocidos. No atribuir tiempo humano ni generar heartbeats.
 - Prohibido `any` implícito o explícito sin justificación; usar `unknown` en fronteras y validar.
 - Respetar `readonly` en los contratos: los datos que cruzan fronteras no se mutan.
 - No añadir abstracciones, carpetas ni archivos vacíos sin necesidad demostrable.

@@ -55,6 +55,7 @@ const RESOURCE_TYPES: ReadonlySet<ResourceType> = new Set<ResourceType>([
   "audit",
   "event",
   "system",
+  "context",
 ]);
 
 const ALLOWED_SUBJECT_KEYS: ReadonlySet<string> = new Set([

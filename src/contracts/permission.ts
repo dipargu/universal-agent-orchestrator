@@ -29,7 +29,8 @@ export type ResourceType =
   | "policy"
   | "audit"
   | "event"
-  | "system";
+  | "system"
+  | "context";
 
 export interface Resource {
   readonly type: ResourceType;

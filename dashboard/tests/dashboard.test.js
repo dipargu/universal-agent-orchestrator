@@ -13,7 +13,11 @@ import vm from "node:vm";
 import { DashboardController } from "../src/controller.js";
 import { INITIAL_AGENTS, STORAGE_KEY, loadLocalState } from "../src/model.js";
 import { computeConnectionGeometry } from "../src/geometry.js";
-import { buildDemoAssets } from "../scripts/build-demo.mjs";
+import {
+  assembleDemoAssets,
+  buildDemoAssets,
+  normalizeLineEndings,
+} from "../scripts/build-demo.mjs";
 import {
   FakeScheduler,
   MemoryStorage,
@@ -520,6 +524,9 @@ describe("UAO Dashboard — Safety, responsive CSS, persistence, and standalone 
     assert.equal(demoHtml, expected.demoHtml);
     assert.equal(demoCss, expected.css);
     assert.equal(demoBundle, expected.bundleJs);
+    assert.equal(demoHtml.includes("\r"), false, "demo/index.html must use LF line endings");
+    assert.equal(demoCss.includes("\r"), false, "demo/dashboard.css must use LF line endings");
+    assert.equal(demoBundle.includes("\r"), false, "demo/demo-bundle.js must use LF line endings");
     assert.equal(demoHtml.includes("Design reference"), false);
     assert.equal(/https?:\/\//i.test(demoHtml), false);
     assert.equal(
@@ -559,6 +566,61 @@ describe("UAO Dashboard — Safety, responsive CSS, persistence, and standalone 
     assert.equal(doc.getElementById("nodes").querySelectorAll(".node").length, 5);
     assert.equal(doc.getElementById("edges").querySelectorAll(".edge").length, 9);
     sandbox.window.__UAO_DASHBOARD__.dispose();
+  });
+
+  it("produces byte-identical LF demo outputs for equivalent LF and CRLF inputs while detecting real content changes", () => {
+    const lfModules = [
+      {
+        filename: "dom-utils.js",
+        source: "export function greet(name) {\n  return `hi ${name}`;\n}\n",
+      },
+      {
+        filename: "main.js",
+        source:
+          'import { greet } from "./dom-utils.js";\nexport const message = greet("uao");\n',
+      },
+    ];
+    const lfCss = "body {\n  margin: 0;\n  color: #e9e9e6;\n}\n";
+    const lfHtml =
+      '<!doctype html>\n<link rel="stylesheet" href="./styles/dashboard.css">\n<script type="module" src="./src/main.js"></script>\n';
+
+    const toCrlf = (text) => normalizeLineEndings(text).replace(/\n/g, "\r\n");
+
+    const fromLf = assembleDemoAssets({
+      modules: lfModules,
+      css: lfCss,
+      dashboardHtml: lfHtml,
+    });
+    const fromCrlf = assembleDemoAssets({
+      modules: lfModules.map((m) => ({
+        filename: m.filename,
+        source: toCrlf(m.source),
+      })),
+      css: toCrlf(lfCss),
+      dashboardHtml: toCrlf(lfHtml),
+    });
+
+    assert.equal(fromCrlf.bundleJs, fromLf.bundleJs);
+    assert.equal(fromCrlf.css, fromLf.css);
+    assert.equal(fromCrlf.demoHtml, fromLf.demoHtml);
+    assert.equal(fromCrlf.bundleJs.includes("\r"), false);
+    assert.equal(fromCrlf.css.includes("\r"), false);
+    assert.equal(fromCrlf.demoHtml.includes("\r"), false);
+
+    // Real content differences must still change the output.
+    const modified = assembleDemoAssets({
+      modules: [
+        lfModules[0],
+        {
+          filename: "main.js",
+          source:
+            'import { greet } from "./dom-utils.js";\nexport const message = greet("changed");\n',
+        },
+      ],
+      css: lfCss,
+      dashboardHtml: lfHtml,
+    });
+    assert.notEqual(modified.bundleJs, fromLf.bundleJs);
   });
 });
 

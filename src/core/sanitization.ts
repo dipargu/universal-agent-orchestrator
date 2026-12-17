@@ -111,6 +111,11 @@ export function redactSecrets(text: string): string {
   return result;
 }
 
+/** Returns true if the input matches any known secret or credential pattern. */
+export function containsKnownSecret(text: string): boolean {
+  return redactSecrets(text) !== text;
+}
+
 export function limitTextLength(
   text: string,
   maxLength: number,

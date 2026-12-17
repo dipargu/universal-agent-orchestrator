@@ -18,6 +18,7 @@ import {
   assertValidIdentifier,
   normalizeTokenUsage,
   readClock,
+  simulatedProviders,
   systemClock,
 } from "../core/runtime.js";
 
@@ -228,6 +229,7 @@ export class MockProvider implements Provider {
             options.defaultResponse,
             "MockProvider defaultResponse",
           );
+    simulatedProviders.add(this);
   }
 
   /** Frozen snapshot of recorded invocations in call order. */

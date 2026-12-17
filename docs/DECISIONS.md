@@ -547,3 +547,184 @@ La revisión posterior a B01–B09 mantuvo el NO-GO. Estas decisiones sustituyen
 - La interfaz pública y el futuro dashboard conectado comparten exactamente la misma identidad visual, componentes, mapa SVG, animador concurrente, editor de permisos, matriz e inspector.
 - `src/`, `tests/`, `tools/dev-runner/`, `package.json` y `package-lock.json` permanecen intactos.
 - La Fase 0.7 del roadmap sigue planificada hasta que se autorice e implemente la conexión real con el motor.
+
+## ADR-028 — Contexto compartido versionado (Fase 0.5-A), compatibilidad nativa Windows y planificación de UAO Remote Control
+
+- **Fecha:** 2026-12-17
+- **Estado:** aceptada
+
+**Contexto:** tras migrar definitivamente el desarrollo a Windows nativo (abandonando WSL y aparcando temporalmente `tools/dev-runner/`), se detectó que `dashboard/scripts/build-demo.mjs` producía resultados mixtos LF/CRLF en Windows con `core.autocrlf=true`, provocando el fallo de sincronización de `demo/demo-bundle.js`. Adicionalmente, el propietario aprobó registrar la planificación de **UAO Remote Control** (panel móvil privado para supervisión e intervención humana) sin implementarlo todavía, e iniciar la **Fase 0.5-A**: infraestructura en memoria de contexto compartido entre agentes antes de abordar la detección automática de redundancias en la Fase 0.5-B.
+
+**Decisión:**
+
+- **Compatibilidad determinista LF/CRLF en Windows y Linux:**
+  - Normalizar todas las entradas en `dashboard/scripts/build-demo.mjs` (`normalizeLineEndings`, `\r\n`/`\r` → `\n`) mediante una función pura exportada (`assembleDemoAssets`) para emitir `demo/index.html`, `demo/dashboard.css` y `demo/demo-bundle.js` siempre con LF, con prueba de regresión LF vs. CRLF en `dashboard/tests/dashboard.test.js` sin debilitar la comprobación estricta de sincronización.
+  - Añadir `.gitattributes` acotado exclusivamente a `dashboard/** text eol=lf` y `demo/** text eol=lf` para evitar una renormalización masiva del resto del repositorio.
+- **Contratos y almacén de contexto compartido (`src/contracts/context.ts`, `src/core/shared-context-store.ts`):**
+  - Definir contratos puros `ContextKind` (9 categorías compactas: `requirement`, `technical_decision`, `finding`, `task_result`, `component_contract`, `file_reference`, `progress_summary`, `continuity_summary`, `constraint`), `ContextContent` discriminado (`text` | `structured` | `reference`), `ContextReference`, `ContextProvenance`, `ContextVersionStatus` (`active` | `superseded` | `invalidated`), `ContextRecord` y `TaskContextReferenceStatus`. No almacenar conversaciones completas ni prompts indiscriminados; no introducir bases de datos ni embeddings.
+  - Encapsular `SharedContextStore` como detalle interno de `TaskEngine` (sin exportarlo públicamente, siguiendo ADR-019) y exponer la vista congelada de solo lectura `engine.contextStore` (`ReadonlyContextStore`: `get`, `getVersion`, `getHistory`, `has`, `list`) más los métodos autorizados `publishContext`, `updateContext`, `invalidateContext`, `referenceTaskContext`, `getTaskContextReferences` y `subscribeContext`.
+- **Aislamiento por ámbito y direccionamiento inyectivo:**
+  - Prohibir el carácter `:` en `scopeId` y `contextId` (máximo 60 caracteres) y reservar `"all"` y `"new"`, garantizando un mapeo biyectivo al identificador de recurso `context:<scopeId>:<contextId>` dentro de `PermissionEngine`.
+  - Exigir `scopeId` explícito en toda operación y enumeración (sin almacén global), y rechazar referencias entre contextos o desde una tarea que mezclen ámbitos distintos (`ContextScopeMismatchError`).
+- **Versionado optimista inmutable e invalidación:**
+  - Cada actualización requiere `expectedVersion`, preserva intactas todas las versiones previas, crea una versión inmutable `v+1` con `previousVersionId` y falla atómicamente con `ContextVersionConflictError` o error de validación sin alterar el estado previo.
+  - La invalidación marca el elemento como `invalidated` preservando el historial e impide actualizaciones o nuevas referencias (`ContextInvalidatedError`).
+  - Las referencias de tareas (`referenceTaskContext`) conservan la versión exacta consumida y `getTaskContextReferences` calcula en vivo su obsolescencia (`stale: status !== "active"`) sin alterar retrospectivamente resultados previos de tareas.
+- **Permisos, propiedad, confidencialidad y auditoría:**
+  - Reutilizar `PermissionEngine` añadiendo `ResourceType: "context"` y separando acciones `context.create`, `context.read`, `context.list`, `context.update`, `context.update-any`, `context.invalidate`, `context.invalidate-any`, `context.reference` y `event.subscribe` sobre `event:context`.
+  - Mantener deny-by-default y separación total respecto a permisos de comunicación/tareas (`task.*`/`agent.*` no conceden acceso a contexto). La publicación no concede actualización, y modificar o invalidar contexto de otro sujeto exige `context.update-any`/`context.invalidate-any`.
+  - Aplicar proyección redactada en respuestas de escritura y ocultar `currentVersion` en `ContextVersionConflictError` cuando el sujeto carece de `context.read`; exigir autorización antes de consultar existencia en lecturas y referencias.
+  - Registrar decisiones de contexto en `PermissionAuditLog` anonimizando mediante HMAC por instancia los recursos de entidad y colecciones acotadas por ámbito (`<scopeId>:all`), evitando almacenar `scopeId` o `contextId` en claro.
+- **Protección de contenido, límites y eventos:**
+  - Aplicar clonado profundo inmutable, límites configurables (`maxContextEntries`, `maxContextVersionsPerEntry`, `maxContextContentBytes`, metadatos `8 KiB`, etiquetas y referencias acotadas) y rechazo previo al almacenamiento ante patrones conocidos de secretos o campos de credenciales (`containsKnownSecret` + nombres de campos sensibles). Se documenta explícitamente que la detección por patrones complementa, pero no sustituye, el aislamiento de credenciales en el host y el entorno de ejecución.
+  - Emitir `context.created`, `context.updated`, `context.invalidated` y `context.referenced` mediante `subscribeContext` con metadatos estructurales mínimos (nunca contenido, títulos ni metadatos privados), filtrados por `context.read` y `task.read` con observadores aislados.
+- **Planificación de UAO Remote Control y preparación futura:**
+  - Registrar en `docs/ROADMAP.md` la evolución por fases (0.6 contratos de intervención compatibles con proveedores, 0.7 bandeja local en dashboard, 0.8 panel remoto móvil autenticado y separado de `demo/`) y sus requisitos obligatorios de seguridad, dejando explícito que el acceso remoto no bloquea la publicación del primer MVP y que no se implementa infraestructura de red en esta intervención.
+  - Dejar documentados los puntos de anclaje para la Fase 0.5-B (`scopeId`, `kind`, `tags`, `provenance`, `references`, `TaskContextReferenceStatus`) y para `CoreDataSource` en el dashboard (Fase 0.7).
+
+**Consecuencias:**
+
+- La suite del núcleo pasa a **141 pruebas en 35 suites** (129 originales intactas + 12 pruebas nuevas en 6 suites) y la del dashboard a **17 pruebas en 6 suites** en Windows nativo, manteniendo cero dependencias de runtime.
+- La Fase 0.5 queda parcialmente avanzada (**0.5-A completada**; **0.5-B pendiente de autorización**); `tools/dev-runner/` permanece intacto y aparcado.
+- No se afirman métricas de ahorro de tokens todavía: requerirán mediciones reales en la Fase 0.5-B.
+
+<a id="adr-029"></a>
+
+## ADR-029 — Telemetría antes de la detección de redundancias y revisión de 0.5-A
+
+**17 de diciembre de 2026 · Orden aprobado por el propietario · NO-GO para iniciar 0.5-B**
+
+Esta decisión sustituye la secuencia de ADR-028, que situaba la detección de redundancias en 0.5-B. Primero se medirá la actividad y el consumo en **0.5-B**. Después, **0.5-C** podrá registrar decisiones verificables de reutilización con una base de medición previa. Se conservan las fases posteriores y la planificación de UAO Remote Control.
+
+### Revisión localizada del contexto compartido
+
+Se revisó `78608c9` en Windows nativo. Las 141 pruebas del núcleo (35 suites) y las 17 del dashboard (6 suites) pasaron en un proceso por comando con `--test-isolation=none` tras un error `spawn EPERM` del entorno. Las comprobaciones adicionales se ejecutaron en memoria con la API pública, datos sintéticos y aserciones de Node. No forman parte de esas suites.
+
+Se comprobó la separación entre creación, lectura y actualización, la precedencia de las denegaciones, el filtrado del elemento principal, la redacción de conflictos sin lectura y la auditoría opaca. Las pruebas existentes cubren la inmutabilidad ordinaria, las entradas inválidas y los límites habituales. El reconocimiento de patrones de secretos complementa el aislamiento de credenciales en el host.
+
+| Caso reproducido | Evidencia y ubicación en la revisión | Corrección mínima propuesta |
+|---|---|---|
+| Lectura indirecta de recursos denegados | Un lector de `a:public` con denegaciones explícitas sobre `task:private` y `context:a:hidden` obtiene `private` y `hidden:v1` en `get`, `getVersion`, `getHistory` y `list`. El filtro `sourceTaskId` confirma la asociación. El evento oculta la tarea pero cuenta la referencia. Véanse `registry-views.ts:296–400`, `shared-context-store.ts:646–666,1065–1069` y `task-engine.ts:2216–2223,2297–2323`. | Aplicar una proyección común por lector también a las respuestas de escritura. Omitir orígenes y destinos sin lectura, autorizar el filtro por tarea y omitir el recuento si revela referencias ocultas. |
+| Ámbito oculto en un error | Una tarea legible vinculada a `b` devuelve una lista de referencias vacía a quien solo lee `a`. Al intentar vincularla a `a`, el mensaje y `expectedScopeId` revelan `b` (`shared-context-store.ts:1102–1105`, `errors.ts:199–210`). | Mantener el rechazo y omitir el ámbito interno tanto del mensaje como de las propiedades del error. |
+| Existencia de elementos ajenos | Con permiso de actualización o invalidación propia, sin lectura ni permiso sobre elementos ajenos, un elemento ajeno produce `PermissionDeniedError` y uno ausente produce `ContextNotFoundError` (`task-engine.ts:1235–1249,1369–1383`). | Devolver el mismo error público en ambos casos sin lectura y sin autoridad sobre terceros. Conservar los controles de propiedad y la auditoría. |
+| Historial inconsistente por reentrada | Con límite de dos versiones, un getter en `tags[0]` inicia otra actualización durante la validación. Ambas usan `expectedVersion: 1`. El historial termina en `[1, 2, 2]`, con dos versiones actuales y contenido distinto en `get` y `getVersion(2)` (`shared-context-store.ts:371–393,823–907`). | Rechazar accesores en arrays sin ejecutarlos. Verificar de nuevo versión, vigencia y capacidad justo antes de escribir, sin invocar código externo entre comprobación y escritura. |
+| Referencias nuevas tras invalidación | `referenceTaskContext` rechaza el destino invalidado. `publishContext` y `updateContext` lo aceptan en `references` (`shared-context-store.ts:1093–1096,1189–1219`). | Comprobar `invalidatedAt` al resolver nuevas referencias entre contextos y conservar las históricas. |
+| Escritura confirmada sin evento | Al fallar el generador de ID del evento de actualización, la llamada lanza una excepción, la versión 2 queda guardada y el observador solo recibe la creación (`task-engine.ts:1275–1306,2195–2203`). | Resolver los posibles fallos de reloj e ID antes de confirmar la escritura o usar los mecanismos de respaldo del motor. Verificar la coherencia de escritura, respuesta y evento en las cuatro operaciones. |
+| Eco de entrada inválida | Un marcador sintético de credencial rechazado sin eco en texto reaparece en el error de `content.kind` inválido (`shared-context-store.ts:510`). | Usar mensajes fijos para discriminantes y claves inesperadas sin interpolar datos del llamador. |
+
+Antes de iniciar la telemetría se deben corregir estos casos, añadir regresiones con controles positivos y negativos y repetir la revisión. Los recuentos de pruebas anteriores no acreditan estas garantías.
+
+### Alcance futuro
+
+La telemetría interna se mantendrá independiente de los servicios externos. UAO no genera actividad artificial para alimentar sistemas de seguimiento de tiempo. No se atribuirá actividad autónoma a una persona. Cualquier integración voluntaria con Hackatime o WakaTime requerirá autorización, comprobar la documentación y los mecanismos oficiales, revisar las reglas aplicables de Clanker y evitar duplicar actividad de los complementos oficiales. Esta decisión no habilita exportaciones ni envíos de heartbeats.
+
+<a id="adr-030"></a>
+
+## ADR-030 — Remediación del contexto compartido en 0.5-A-R
+
+**17 de diciembre de 2026 · Implementada, pendiente de revisión independiente**
+
+Se conserva el diagnóstico de ADR-029 y se corrigen sus siete casos en la API existente, sin cambiar contratos públicos ni añadir dependencias.
+
+| Caso | Decisión y cobertura en `tests/shared-context.test.ts` |
+|---|---|
+| A-01 | Proyectar los vínculos por lector antes de filtrar. Verificar las cuatro vistas, la respuesta de invalidación, filtros, historial y eventos incluso cuando otro observador ya cambió la versión. |
+| A-02 | Revelar el ámbito previo únicamente si hay un vínculo previo legible. Comprobar mensaje y propiedades serializadas con dos sujetos. |
+| A-03 | Exigir la misma autoridad sobre terceros ante un destino ajeno o ausente sin lectura. Probar ambas operaciones, denegación explícita y ausencia legible. |
+| A-04 | Capturar datos planos sin ejecutar accesores ni trampas de proxies. Excluir escrituras anidadas al preparar y comprobar de nuevo identidad de entrada y capacidad al confirmar. Contrastar las tres vistas del historial con límite de dos versiones. |
+| A-05 | Resolver los tres tipos de enlace con la misma regla de vigencia. Mantener versiones históricas de destinos activos y referencias anteriores a la invalidación. |
+| A-06 | Preparar respuesta y evento antes de publicar. Inyectar fallos de ID y reloj en las cuatro escrituras y de permisos en proyección y entrega. Comprobar reintento, orden y aislamiento de observadores. |
+| A-07 | Usar errores estructurales para claves y tipos inválidos y rechazar patrones de credenciales en identificadores del contexto y de las tareas vinculadas. Comprobar errores serializados y ausencia de eventos. |
+
+La entrada se reemplaza por una nueva instantánea reutilizando las versiones congeladas. Su identidad permite detectar cambios de versión o invalidación sin volver a ejecutar validadores externos. El punto de compromiso une la publicación del estado y la incorporación del evento a la cola local sin ceder control. Una referencia de tarea ya registrada y válida conserva su resultado sin segundo evento. Los fallos previos pueden dejar auditoría de permisos o consumir identificadores, sin publicar el cambio ni su éxito. La entrega posterior es de mejor esfuerzo. El proceso puede perder eventos al terminar y carece de recuperación persistente.
+
+En Windows nativo pasaron `git diff --check`, compilación y tipado. Las 141 pruebas originales se conservan y se añadieron 25, con 166 en 36 suites del núcleo y 17 en 6 del dashboard. El entorno rechazó la creación de procesos de prueba con `spawn EPERM`. Se usó `--test-isolation=none` temporalmente, sin validar aislamiento entre archivos. Quedan fuera de la garantía los canales temporales, el contenido libre copiado por un publicador, el compromiso del host y los fallos fatales del proceso. 0.5-B requiere revisión independiente y autorización expresa.
+
+<a id="adr-031"></a>
+
+## ADR-031 — Decisiones fiables para el control local y remoto
+
+**17 de diciembre de 2026 · Requisitos futuros, sin implementación de comunicaciones**
+
+Una respuesta puede perderse después de aceptar una orden y una petición puede perderse antes de llegar. En ambos casos la interfaz conservará la identidad original y consultará al servicio. Solo una confirmación vinculada al estado comprometido permite mostrar una decisión definitiva.
+
+En 0.6 la primera decisión válida comprometida resolverá la solicitud de forma atómica. Su consumo será único dentro del estado controlado por UAO. En 0.7 la bandeja local distinguirá confirmación, autorización y ejecución. El panel privado requerirá autenticación y permisos incluso en loopback. En 0.8 el control remoto añadirá transporte seguro, revocación, protección contra replay y reconciliación. Se adelanta como requisito condicionado a los efectos remotos un registro mínimo duradero que impida reutilizar aprobaciones tras reiniciar. Sin él se mantendrán bloqueados esos efectos. La persistencia general seguirá en Post-MVP.
+
+No se promete ejecución exactamente una vez en proveedores externos. La incertidumbre sin evidencia de reconciliación impide el reintento automático. La publicación del primer MVP local seguro puede continuar sin acceso remoto. Véanse el [diseño y los casos de aceptación pendientes](ARCHITECTURE.md#comunicaciones-fiables).
+
+<a id="adr-032"></a>
+
+## ADR-032 — Cierre de 0.5-A-R y telemetría interna de 0.5-B
+
+**17 de diciembre de 2026 · GO independiente de 0.5-A-R · 0.5-B implementada y pendiente de revisión independiente**
+
+Según la revisión independiente de Gemini 4 Carbon High comunicada por el propietario, los siete defectos de ADR-029 se resolvieron dentro del alcance auditado. Carbon validó el aislamiento predeterminado de Node con 166 pruebas del núcleo y 17 del dashboard, sin bloqueantes ni hallazgos importantes pendientes. El GO y la autorización del propietario desbloquearon 0.5-B. Se conserva el NO-GO histórico. En el entorno de esta intervención volvió a aparecer `spawn EPERM` con el aislamiento predeterminado. Se usó temporalmente `NODE_OPTIONS=--test-isolation=none` para las pruebas, sin cambios permanentes.
+
+F-01 (diagnósticos de `clonePlainInput`) queda opcional y F-02 (retención conjunta de tareas, mapas y referencias) queda para la política de persistencia Post-MVP. Ninguna bloquea esta fase. Se mantiene F-03 como requisito de confianza. Los adaptadores futuros construirán `Subject` desde una sesión autenticada y nunca desde JSON del cliente.
+
+### Decisión
+
+1. Capturar en `TaskEngine` las transiciones comprometidas, la invocación, la recuperación y la resolución observada del proveedor. Reutilizar registros, resultados validados y contexto versionado para las demás medidas. Las proyecciones de suscriptores son parciales y el registro de permisos tiene otra finalidad.
+2. Conservar en memoria una identidad por tarea y fase. Ante duplicados conservar el primer hecho, señalar contradicciones y cerrar la admisión al alcanzar el límite. Aislar los fallos de captura y declarar cobertura incompleta. No se garantiza persistencia ni ejecución única fuera de la instancia. Si se admiten varios intentos por tarea hará falta una identidad por intento. Se mantiene la separación de ADR-031 entre solicitud, autorización y efecto.
+3. Medir duración con reloj monotónico y presentar fechas UTC. Distinguir cierre lógico, drenaje y ejecución huérfana. Calcular suma, lapso y unión de ocupación por separado. Sin evidencia, la actividad efectiva sigue desconocida. Las declaraciones de uso proceden del resultado normalizado y las simulaciones conservan su identificación. Se prohíbe inferir horas humanas o alimentar servicios de seguimiento externos.
+4. Autorizar cada consulta, filtrar antes de agregar y exponer únicamente datos estructurales congelados. Las métricas se limitan a la selección visible. Se descartan por ahora una segunda copia del historial de contexto, un bus de consumidores y métricas de ahorro sin evidencia. Véanse [permisos, límites y garantías](ARCHITECTURE.md#62-telemetría-interna-y-cobertura).
+
+### Decisión de planificación del propietario
+
+UAO Skill Manager queda para 1.1 tras publicar el MVP, con adelanto opcional a 0.9.1 solo si el MVP es funcional, estable, completo en lo esencial y hay margen real sin retrasos. El catálogo y la posible CLI requerirán revisión de procedencia, licencias, dependencias, instrucciones y permisos, con selección voluntaria y sin ampliación unilateral de privilegios. Esta decisión no autoriza implementación ni instalación.
+
+
+<a id="adr-033"></a>
+
+## ADR-033 — Motor de eficiencia consultivo y detección de redundancia en 0.5-C
+
+**17 de diciembre de 2026 · 0.5-B aprobada por Gemini 4 Neon High (GO comunicado por el propietario, commit `f2a9456`) · 0.5-C implementada y pendiente de revisión independiente**
+
+### Hallazgos de 0.5-B
+
+- **B-01.** Se mantiene la retención en memoria de hasta 1.000 historiales sin expulsión. Persistencia, rotación y retención conjunta pasan a Post-MVP. El umbral compartido debe reconsiderarse si se introducen fronteras multiusuario independientes.
+- **B-02.** Las tareas ejecutadas, pendientes y canceladas antes de invocar al proveedor se separan en `getEfficiencySummary`. No se inventan ceros: lo no demostrable queda en `unknown`. `executedTaskIds` es la entrada adecuada para `getExecutionMetrics`.
+- **B-03.** La procedencia explícita de adaptadores reales y simulados se aplaza a 0.6.
+- **B-04.** Cuatro regresiones permanentes en `tests/telemetry.test.ts` (fallo transitorio del reloj en `started`, precedencia de `conflict`, desbordamiento de `measureIntervals`, denegación individual de `telemetry.scope` y `context.list`). El comportamiento de producción ya era correcto y no se modificó.
+
+### Decisión
+
+1. **Solo consultivo.** `TaskEngine.evaluateEfficiency` compara una tarea `pending` o `queued` con tareas anteriores y devuelve una decisión congelada con `applied: false`. No cambia estados, no invoca proveedores, no crea resultados y no cancela tareas ajenas. La aplicación automática queda aplazada: exigiría una política confiable, revalidar permisos y vigencia en el punto de compromiso y una evolución de la máquina de estados que 0.5-C no justifica. Una detección no es una autorización permanente.
+2. **Equivalencia exacta declarada, nunca similitud.** Dos tareas son equivalentes solo si coinciden la descripción literal (sin normalizar), `metadata.equivalence` (`taskType`, `parameters`, `constraints`, `scopeId`, comparados en forma canónica y delimitada), el conjunto de versiones de contexto referenciadas y el `providerId`. Una diferencia en cualquiera es `not_equivalent`. Sin `equivalence` válida solo hay coincidencia textual (`potential_duplicate`). Una dimensión no verificable (agente sin asignar, referencias ilegibles) da `insufficient_evidence`. No hay fingerprints expuestos ni modelos, embeddings o consultas externas.
+3. **Reutilización conservadora.** `reusable_result` exige coincidencia exacta, resultado `succeeded` íntegro y legible por el solicitante, ausencia de versiones invalidadas y clasificación `pure_query` de ambas tareas. La clasificación (`classifyTaskEffect`, acción `efficiency.classify`) procede solo de un sujeto autorizado, es inmutable y nunca de metadatos del agente. Una versión histórica `superseded` referenciada explícitamente por ambas tareas sigue siendo compatible y se anota como limitación. Las tareas sin clasificar, con efectos o con estado externo (`reads_external_state`, `mutates_state`, `external_effects`) no se reutilizan. El contexto compartido no prueba el estado del sistema de archivos (`external_state_not_verified`).
+4. **Permisos antes de comparar.** Solo se comparan candidatos cuya tarea, agente, proveedor, referencias de contexto y (si están terminados) resultado sean legibles por el solicitante; el resto se omite sin dejar rastro en identificadores, contadores, motivos ni cobertura. Las acciones nuevas (`efficiency.evaluate`, `efficiency.classify`, `efficiency.aggregate`) son deny-by-default.
+5. **Telemetría.** `getEfficiencySummary` cuenta `evaluated`, `redundancyDetected` (coincidencia exacta en curso o con resultado verificado) y `reuseRecommended` a partir de la última decisión por solicitante y tarea (acotada a 1.000, sin expulsión), revalidando la visibilidad actual. `applied` es `0` y `savings` es `unknown`: el consumo del resultado original no se duplica ni se presenta como ahorro medido. Una estimación futura de ahorro deberá ser explícita y contrafactual.
+6. **Límites.** Búsqueda lineal del más reciente al más antiguo con un máximo de 256 candidatos visibles (`searchComplete: false` y `search_limit_reached` si no cubre todos); el coste en el peor caso es lineal en el historial por las comprobaciones de permiso. Perfil canónico ≤ 8 KiB y profundidad ≤ 8. Sin índices.
+7. **Idempotencia.** Evaluar de nuevo sustituye la decisión registrada y no suma contadores. Dos tareas independientes equivalentes conservan identidades distintas.
+
+### Frontera y aplazamientos
+
+- `reuse_context` no se implementa: no existe aún un vínculo verificable entre un resultado y un contexto publicado. La evidencia incluye las referencias de contexto compartidas (`sharedContext`).
+- Perfiles Economy, Balanced y Quality: sin implementar. Se apoyarán en este motor sin relajar permisos, integridad ni las comprobaciones de reutilización ([BACKLOG](BACKLOG.md), EFF-01).
+- Presupuestos de tokens, reservas y checkpoints (0.6+): fuera de alcance. Los límites estrictos solo serán posibles con proveedores que los verifiquen; el resto serán orientativos. El motor aportará la base de decisiones de reutilización sobre la que se medirá el consumo evitado.
+- Revocación: cada evaluación se calcula con los permisos y el contexto vigentes y la decisión previa no se reutiliza; el resumen revalida la visibilidad. Falta una prueba de revocación en caliente porque `PermissionEngine` es inmutable tras su construcción.
+
+<a id="adr-034"></a>
+
+## ADR-034 — Remediación localizada 0.5-C-R del motor de eficiencia
+
+**Estado:** implementada; pendiente de revisión localizada. ADR-033 se conserva como registro histórico.
+
+**Contexto.** La revisión independiente de Neon (Ponytail Audit) dio GO consultivo a 0.5-C con 0 bloqueantes y seis hallazgos (E-01 a E-06). El propietario decidió corregir los tres importantes antes de 0.6.
+
+| Hallazgo | Corrección |
+| --- | --- |
+| E-01 resumen obsoleto | `getEfficiencySummary` revalida localmente cada decisión conservada. |
+| E-02 clasificación por agentes | `classifyTaskEffect` rechaza sujetos `agent` aunque tengan comodín. |
+| E-03 saturación silenciosa | Nuevo `decisionCoverage`. |
+| E-04 terminología | Delimitada y documentada; sin cambio de contrato. |
+| E-05 saturación de telemetría | Sin cobertura completa, una tarea sin `invoked` es `unknown`. |
+| E-06 regresiones | Seis pruebas nuevas en `tests/efficiency.test.ts`. |
+
+1. **Vigencia.** `evaluated` es histórico: decisiones conservadas (última por solicitante y tarea). `redundancyDetected` y `reuseRecommended` cuentan solo recomendaciones vigentes ahora; `staleRecommendations` cuenta las conservadas que dejaron de serlo. La revalidación es local y no busca redundancias ni registra decisiones: la tarea evaluada sigue `pending`/`queued`; el candidato sigue legible y, según el caso, en curso o `succeeded` con resultado legible; y las referencias compartidas siguen presentes y no invalidadas. Una nueva evaluación sigue siendo la única fuente de una decisión actual.
+2. **Frontera de confianza.** Solo `system` y `operator` con `efficiency.classify` y `task.read` clasifican. Un `agent` se rechaza tras `PermissionEngine`, con denegación auditada (`default-deny`) sin contenido de la tarea. La semántica del comodín no cambia. La clasificación sigue siendo inmutable y `metadata.equivalence` no la establece.
+3. **Cobertura.** `decisionCoverage` es `incomplete` cuando el registro está lleno (1.000) y una tarea visible consultada no tiene decisión conservada para el solicitante. Las entradas existentes se actualizan con el registro lleno. No hay estructuras para decisiones descartadas ni indicador por sujeto. Semántica conservadora: no distingue «nunca evaluada» de «descartada» y revela como mucho que el registro está lleno, solo para tareas que el solicitante ya puede leer.
+4. **Telemetría degradada.** Sin cobertura `complete`, la ausencia de `invoked` no prueba falta de ejecución y la tarea cuenta como `unknown`.
+5. **E-04.** `verified_result` significa coincidencia interna exacta, resultado íntegro y clasificación `pure_query`. No acredita el estado externo (`external_state_not_verified`). La aclaración de nombres se aplaza a 0.6 o a antes de cualquier reutilización automática.
+6. **Pendiente.** Estado externo verificable, identidad de intentos, procedencia del adaptador, revalidación antes del despacho y aplicación autorizada de decisiones. Los casos timeout y draining no tienen prueba específica: el motor solo mira estados terminales y en curso.
+7. **Condiciones para 0.6.** Revisión localizada de esta remediación y autorización expresa del propietario.
