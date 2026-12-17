@@ -144,6 +144,11 @@ export class EfficiencyLog {
     this.#decisions.set(key, decision);
   }
 
+  /** True when a new decision can no longer be retained; existing ones can still be updated. */
+  get full(): boolean {
+    return this.#decisions.size >= MAX_EFFICIENCY_RECORDS;
+  }
+
   recorded(callerId: string, taskId: TaskId): EfficiencyDecision | undefined {
     return this.#decisions.get(JSON.stringify([callerId, taskId]));
   }

@@ -167,7 +167,7 @@ universal-agent-orchestrator/
 
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-033).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-034).
 - [`docs/BACKLOG.md`](docs/BACKLOG.md): ideas futuras sin compromiso de MVP.
 - [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 

@@ -703,3 +703,28 @@ UAO Skill Manager queda para 1.1 tras publicar el MVP, con adelanto opcional a 0
 - Perfiles Economy, Balanced y Quality: sin implementar. Se apoyarán en este motor sin relajar permisos, integridad ni las comprobaciones de reutilización ([BACKLOG](BACKLOG.md), EFF-01).
 - Presupuestos de tokens, reservas y checkpoints (0.6+): fuera de alcance. Los límites estrictos solo serán posibles con proveedores que los verifiquen; el resto serán orientativos. El motor aportará la base de decisiones de reutilización sobre la que se medirá el consumo evitado.
 - Revocación: cada evaluación se calcula con los permisos y el contexto vigentes y la decisión previa no se reutiliza; el resumen revalida la visibilidad. Falta una prueba de revocación en caliente porque `PermissionEngine` es inmutable tras su construcción.
+
+<a id="adr-034"></a>
+
+## ADR-034 — Remediación localizada 0.5-C-R del motor de eficiencia
+
+**Estado:** implementada; pendiente de revisión localizada. ADR-033 se conserva como registro histórico.
+
+**Contexto.** La revisión independiente de Neon (Ponytail Audit) dio GO consultivo a 0.5-C con 0 bloqueantes y seis hallazgos (E-01 a E-06). El propietario decidió corregir los tres importantes antes de 0.6.
+
+| Hallazgo | Corrección |
+| --- | --- |
+| E-01 resumen obsoleto | `getEfficiencySummary` revalida localmente cada decisión conservada. |
+| E-02 clasificación por agentes | `classifyTaskEffect` rechaza sujetos `agent` aunque tengan comodín. |
+| E-03 saturación silenciosa | Nuevo `decisionCoverage`. |
+| E-04 terminología | Delimitada y documentada; sin cambio de contrato. |
+| E-05 saturación de telemetría | Sin cobertura completa, una tarea sin `invoked` es `unknown`. |
+| E-06 regresiones | Seis pruebas nuevas en `tests/efficiency.test.ts`. |
+
+1. **Vigencia.** `evaluated` es histórico: decisiones conservadas (última por solicitante y tarea). `redundancyDetected` y `reuseRecommended` cuentan solo recomendaciones vigentes ahora; `staleRecommendations` cuenta las conservadas que dejaron de serlo. La revalidación es local y no busca redundancias ni registra decisiones: la tarea evaluada sigue `pending`/`queued`; el candidato sigue legible y, según el caso, en curso o `succeeded` con resultado legible; y las referencias compartidas siguen presentes y no invalidadas. Una nueva evaluación sigue siendo la única fuente de una decisión actual.
+2. **Frontera de confianza.** Solo `system` y `operator` con `efficiency.classify` y `task.read` clasifican. Un `agent` se rechaza tras `PermissionEngine`, con denegación auditada (`default-deny`) sin contenido de la tarea. La semántica del comodín no cambia. La clasificación sigue siendo inmutable y `metadata.equivalence` no la establece.
+3. **Cobertura.** `decisionCoverage` es `incomplete` cuando el registro está lleno (1.000) y una tarea visible consultada no tiene decisión conservada para el solicitante. Las entradas existentes se actualizan con el registro lleno. No hay estructuras para decisiones descartadas ni indicador por sujeto. Semántica conservadora: no distingue «nunca evaluada» de «descartada» y revela como mucho que el registro está lleno, solo para tareas que el solicitante ya puede leer.
+4. **Telemetría degradada.** Sin cobertura `complete`, la ausencia de `invoked` no prueba falta de ejecución y la tarea cuenta como `unknown`.
+5. **E-04.** `verified_result` significa coincidencia interna exacta, resultado íntegro y clasificación `pure_query`. No acredita el estado externo (`external_state_not_verified`). La aclaración de nombres se aplaza a 0.6 o a antes de cualquier reutilización automática.
+6. **Pendiente.** Estado externo verificable, identidad de intentos, procedencia del adaptador, revalidación antes del despacho y aplicación autorizada de decisiones. Los casos timeout y draining no tienen prueba específica: el motor solo mira estados terminales y en curso.
+7. **Condiciones para 0.6.** Revisión localizada de esta remediación y autorización expresa del propietario.

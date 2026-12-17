@@ -164,7 +164,7 @@ Detalles de funcionamiento actual:
 - **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
 - **Datos:** sin persistencia; resultados, tareas, auditoría e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-033).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-034).
 
 ### 6.1 Contexto compartido (Fase 0.5-A-R)
 

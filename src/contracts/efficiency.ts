@@ -70,9 +70,16 @@ export interface EfficiencySummary {
   readonly unknown: number;
   /** Tasks whose provider was observably invoked; valid input for `getExecutionMetrics`. */
   readonly executedTaskIds: readonly TaskId[];
+  /** Retained last decisions for these tasks (historical; a lower bound unless `decisionCoverage` is complete). */
   readonly evaluated: number;
+  /** Retained decisions that are still valid now (revalidated on every call). */
   readonly redundancyDetected: number;
+  /** Retained reuse recommendations that are still valid now. */
   readonly reuseRecommended: number;
+  /** Retained redundancy or reuse decisions that are no longer valid. */
+  readonly staleRecommendations: number;
+  /** `incomplete` when the decision log is full and a visible task has no retained decision. */
+  readonly decisionCoverage: "complete" | "incomplete";
   /** Automatic application is not implemented, so nothing was avoided or reused. */
   readonly applied: 0;
   readonly savings: "unknown";

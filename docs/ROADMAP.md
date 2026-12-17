@@ -111,7 +111,7 @@ Completado en **Fases 0.4-B4 a 0.4-B6 — Remediación de seguridad tras revisi�
 - La duración y la ocupación tienen cobertura explícita. El consumo simulado queda identificado. La actividad efectiva, el coste y la cuota siguen sin fuente. El dashboard seguirá simulado hasta 0.7.
 - Los futuros reintentos de transporte y decisiones remotas se distinguirán de las operaciones y del consumo conforme a ADR-031.
 
-**0.5-C — Detección de trabajo redundante**. Implementada como motor consultivo, pendiente de revisión independiente ([ADR-033](DECISIONS.md#adr-033)). La aplicación automática de decisiones queda aplazada. Las ideas futuras viven en [BACKLOG.md](BACKLOG.md).
+**0.5-C — Detección de trabajo redundante**. Motor consultivo con GO independiente de Neon ([ADR-033](DECISIONS.md#adr-033)); remediación 0.5-C-R pendiente de revisión localizada ([ADR-034](DECISIONS.md#adr-034)). La aplicación automática de decisiones queda aplazada. Las ideas futuras viven en [BACKLOG.md](BACKLOG.md).
 
 - Detección determinista de trabajo redundante (tareas equivalentes, contexto duplicado o lecturas/investigaciones repetidas sobre el mismo objetivo) apoyada en `scopeId`, `kind`, `tags`, `provenance` y referencias de versión para reutilizar resultados en lugar de re-ejecutar.
 - Registrar decisiones comprobables de reutilización u omisión sobre la telemetría de 0.5-B. Una operación omitida por sí sola no cuantifica un ahorro de tokens.

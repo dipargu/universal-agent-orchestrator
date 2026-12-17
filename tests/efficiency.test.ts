@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   MockProvider, PermissionDeniedError, TaskEngine,
-  type EfficiencyDecision, type Policy, type TaskEngineOptions,
+  type EfficiencyDecision, type Policy, type Subject, type TaskEngineOptions,
 } from "../src/index.js";
-import { canonicalize, MAX_EFFICIENCY_CANDIDATES } from "../src/core/efficiency.js";
+import { canonicalize, MAX_EFFICIENCY_CANDIDATES, MAX_EFFICIENCY_RECORDS } from "../src/core/efficiency.js";
 import {
   AGENT_SUBJECT as reader, createTestPermissions, HOST_SUBJECT as host, TEST_CLOCK as utc,
 } from "./support/permissions.js";
@@ -253,5 +253,140 @@ describe("Efficiency engine", () => {
     assert.equal(engine.getExecutionMetrics(host, ["ran", "dropped"]).coverage, "incomplete");
     assert.deepEqual([summary.evaluated, summary.redundancyDetected, summary.reuseRecommended], [0, 0, 0]);
     assert.ok(Object.isFrozen(summary) && Object.isFrozen(summary.executedTaskIds));
+  });
+});
+
+describe("Efficiency remediation (0.5-C-R)", () => {
+  const operator: Subject = { id: "operator:ops", kind: "operator" };
+  const grant = (subject: Subject, actions = ["*"]): Policy =>
+    ({ id: `grant-${subject.id}`, effect: "allow", subjects: [subject.id], actions, resources: ["*"] });
+
+  it("lets only trusted system or operator subjects classify effects, even under wildcard grants", () => {
+    const wild = setup(undefined, { permissions: createTestPermissions([grant(reader), grant(operator)]) }).engine;
+    const explicit = setup(undefined, {
+      permissions: createTestPermissions([grant(reader, ["efficiency.classify", "task.read"])]),
+    }).engine;
+    const bare = setup().engine;
+    for (const engine of [wild, explicit, bare]) {
+      add(engine, "t");
+      assert.throws(() => engine.classifyTaskEffect(reader, "t", "pure_query"), PermissionDeniedError);
+    }
+    // A wildcard agent is denied by subject kind, and the denial is audited without task content.
+    const text = JSON.stringify(wild.auditLog.list(host));
+    assert.ok(text.includes("efficiency.classify"));
+    assert.equal(text.includes("analyze module"), false);
+    wild.classifyTaskEffect(operator, "t", "pure_query");
+    wild.classifyTaskEffect(operator, "t", "pure_query");
+    assert.throws(() => wild.classifyTaskEffect(operator, "t", "mutates_state"), /already classified/);
+    wild.classifyTaskEffect(host, "t", "pure_query");
+    // Trusted kinds still need the permission.
+    const noGrant = setup().engine;
+    add(noGrant, "t");
+    assert.throws(() => noGrant.classifyTaskEffect(operator, "t", "pure_query"), PermissionDeniedError);
+  });
+
+  it("keeps summary recommendations current without recording or applying anything", async () => {
+    const content = { kind: "text", text: "data" } as const;
+    const { engine, provider } = setup();
+    engine.publishContext(host, { id: "item", scopeId: "area", kind: "finding", title: "t", content });
+    const ref = { scopeId: "area", contextId: "item", version: 1 };
+    add(engine, "old");
+    engine.referenceTaskContext(host, "old", ref);
+    await engine.startTask(host, "old");
+    engine.classifyTaskEffect(host, "old", "pure_query");
+    const prepare = (id: string) => {
+      add(engine, id);
+      engine.classifyTaskEffect(host, id, "pure_query");
+      engine.referenceTaskContext(host, id, ref);
+      return decide(engine, id);
+    };
+    const counts = (ids: string[]) => {
+      const s = engine.getEfficiencySummary(host, ids);
+      return [s.evaluated, s.redundancyDetected, s.reuseRecommended, s.staleRecommendations, s.applied];
+    };
+    assert.equal(prepare("a").kind, "reusable_result");
+    assert.equal(prepare("b").kind, "reusable_result");
+    assert.deepEqual(counts(["a", "b"]), [2, 2, 2, 0, 0]);
+    // Dispatch of the evaluated task retires only its own recommendation.
+    await engine.startTask(host, "b");
+    assert.deepEqual(counts(["a", "b"]), [2, 1, 1, 1, 0]);
+    // Summaries never record decisions or change results.
+    assert.deepEqual(counts(["a", "b"]), [2, 1, 1, 1, 0]);
+    engine.invalidateContext(host, "area", "item", { expectedVersion: 1 });
+    assert.deepEqual(counts(["a", "b"]), [2, 0, 0, 2, 0]);
+    assert.equal(decide(engine, "a").reason, "context_invalidated");
+    assert.deepEqual(counts(["a"]), [1, 0, 0, 0, 0]);
+    assert.equal(provider.invocations.length, 2);
+    assert.equal(engine.getEfficiencySummary(host, ["a"]).savings, "unknown");
+  });
+
+  it("drops in-flight recommendations when the candidate is cancelled or finishes", async () => {
+    const { engine } = setup();
+    add(engine, "flight");
+    add(engine, "next");
+    assert.equal(decide(engine, "next").reason, "in_flight_equivalent");
+    assert.equal(engine.getEfficiencySummary(host, ["next"]).redundancyDetected, 1);
+    engine.cancelTask(host, "flight");
+    const summary = engine.getEfficiencySummary(host, ["next"]);
+    assert.deepEqual([summary.evaluated, summary.redundancyDetected, summary.staleRecommendations], [1, 0, 1]);
+  });
+
+  it("reports incomplete decision coverage when the log is full without a per-subject signal", () => {
+    const { engine } = setup(undefined, { permissions: restricted(["task:t1000"]) });
+    const names = Array.from({ length: MAX_EFFICIENCY_RECORDS + 1 }, (_, i) => `t${i}`);
+    for (const id of names) engine.createTask(host, { id, description: `d${id}` });
+    const coverage = (who: Subject, ids: string[]) => engine.getEfficiencySummary(who, ids);
+    for (const id of names.slice(0, 5)) decide(engine, id);
+    assert.equal(coverage(host, ["t0", "t1000"]).decisionCoverage, "complete");
+    for (const id of names.slice(5, MAX_EFFICIENCY_RECORDS)) decide(engine, id);
+    // Exactly full: every retained decision is complete and may still be updated.
+    assert.deepEqual([coverage(host, ["t0"]).decisionCoverage, coverage(host, ["t0"]).evaluated], ["complete", 1]);
+    assert.equal(decide(engine, "t0").reason, "no_equivalent_work");
+    assert.equal(coverage(host, ["t0"]).evaluated, 1);
+    // The extra evaluation still answers but is not retained, and the summary says so.
+    assert.equal(decide(engine, "t1000").reason, "no_equivalent_work");
+    const dropped = coverage(host, ["t1000"]);
+    assert.deepEqual([dropped.evaluated, dropped.decisionCoverage], [0, "incomplete"]);
+    assert.deepEqual(coverage(host, ["t0", "t1000"]).evaluated, 1);
+    // Another caller has no decisions of its own; hidden tasks add no signal for it.
+    assert.equal(coverage(reader, ["t1000"]).decisionCoverage, "complete");
+    assert.equal(coverage(reader, ["t5"]).decisionCoverage, "incomplete");
+    assert.equal(engine.getTask(host, "t1000")?.status, "pending");
+  });
+
+  it("counts unobserved work as unknown when telemetry coverage is lost", async () => {
+    const { engine, provider } = setup(undefined, { maxTelemetryTasks: 1 });
+    let release: () => void = () => {};
+    const execute = provider.execute.bind(provider);
+    (provider as { execute: unknown }).execute = (...args: Parameters<typeof execute>) =>
+      new Promise(resolve => { release = () => resolve(execute(...args)); });
+    engine.createTask(host, { id: "tracked", description: "x" });
+    add(engine, "untracked");
+    const running = engine.startTask(host, "untracked");
+    const summary = engine.getEfficiencySummary(host, ["tracked", "untracked"]);
+    assert.deepEqual([summary.pending, summary.unknown, summary.executed], [1, 1, 0]);
+    release();
+    await running;
+  });
+
+  it("ignores more than 256 hidden equivalent candidates and ranks visible alternatives deterministically", async () => {
+    const { engine } = setup(new MockProvider({
+      responses: [{ kind: "success", output: "ok", usage }, { kind: "failure", usage }],
+      defaultResponse: { kind: "success", output: "ok", usage },
+    }), { permissions: restricted(["task:hid*"]) });
+    await done(engine, "good");
+    await done(engine, "bad");
+    add(engine, "flight");
+    add(engine, "text", { equivalence: undefined });
+    add(engine, "new");
+    engine.classifyTaskEffect(host, "new", "pure_query");
+    const before = decide(engine, "new", reader);
+    assert.equal(before.reason, "verified_result");
+    assert.equal(before.candidateTaskId, "good");
+    for (let i = 0; i < MAX_EFFICIENCY_CANDIDATES + 44; i++) add(engine, `hid${i}`);
+    const after = decide(engine, "new", reader);
+    assert.deepEqual(after, { ...before, evaluatedAt: after.evaluatedAt });
+    assert.equal(after.searchComplete, true);
+    assert.equal(after.examined, before.examined);
   });
 });

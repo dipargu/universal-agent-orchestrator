@@ -20,6 +20,7 @@ import type {
   ProviderId,
   Resource,
   ScopeTelemetry,
+  PermissionDecision,
   Subject,
   SubjectId,
   SubjectKind,
@@ -1105,6 +1106,15 @@ export class TaskEngine {
     const resource = { type: "task", id: taskId } as const;
     const caller = this.#authorize(telemetrySubject(subject), "efficiency.classify", resource, "entity");
     this.#authorize(caller, "task.read", resource, "entity");
+    // Only trusted hosts and operators classify; an agent must never shape its own reuse eligibility.
+    if (caller.kind === "agent") {
+      const denied: PermissionDecision = {
+        allowed: false, effect: "deny", reasonCode: "default-deny", reason: "Subject kind is not trusted to classify effects.",
+        subjectId: caller.id, action: "efficiency.classify", resource, evaluatedAt: this.#safeReadClock("1970-01-01T00:00:00.000Z"),
+      };
+      this.#auditLog.record(denied, caller.kind, "entity");
+      throw new PermissionDeniedError(denied);
+    }
     this.#requireTask(taskId);
     this.#efficiency.classify(taskId, effect);
   }
@@ -1218,6 +1228,26 @@ export class TaskEngine {
     return Object.freeze({ ...final, limitations: limits, examined, searchComplete });
   }
 
+  /** Cheap local revalidation of a retained recommendation; it never searches or records anything. */
+  #stillValid(caller: Subject, task: Task, decision: EfficiencyDecision): boolean {
+    const candidateId = decision.candidateTaskId;
+    if (candidateId === undefined || (task.status !== "pending" && task.status !== "queued")) return false;
+    const other = this.#tasks.get(candidateId);
+    if (!other || !this.#canReadTask(caller, candidateId)) return false;
+    if (decision.reason === "in_flight_equivalent") {
+      return other.status === "pending" || other.status === "queued" || other.status === "running";
+    }
+    const result = this.#results.get(candidateId);
+    if (other.status !== "succeeded" || !result || result.status !== "succeeded" || !this.#canReadResult(caller, candidateId)) {
+      return false;
+    }
+    const current = new Map(this.#contextStore.getTaskReferences(task.id).map(ref => [referenceKey(ref), ref.status]));
+    return decision.sharedContext.every(ref => {
+      const status = current.get(referenceKey(ref));
+      return status !== undefined && status !== "invalidated";
+    });
+  }
+
   /** Work breakdown of visible tasks, kept separate so unexecuted work never degrades execution metrics. */
   getEfficiencySummary(subject: Subject, taskIds: readonly TaskId[]): EfficiencySummary {
     const caller = this.#authorize(
@@ -1229,6 +1259,8 @@ export class TaskEngine {
     let evaluated = 0;
     let redundancyDetected = 0;
     let reuseRecommended = 0;
+    let staleRecommendations = 0;
+    let decisionCoverage: EfficiencySummary["decisionCoverage"] = "complete";
     for (const id of this.#readTaskIds(taskIds)) {
       const task = this.#tasks.get(id);
       if (!task || !this.#canReadTask(caller, id) || !this.#canReadResult(caller, id)) continue;
@@ -1236,22 +1268,24 @@ export class TaskEngine {
       if (timing.observations.some(point => point.phase === "invoked")) {
         counts.executed++;
         executedTaskIds.push(id);
-      } else if (task.status === "pending" || task.status === "queued" || task.status === "running") counts.pending++;
-      else if (task.status === "cancelled" && timing.coverage === "complete") counts.cancelledWithoutInvocation++;
+      } else if (timing.coverage !== "complete") counts.unknown++; // absence of observations proves nothing
+      else if (task.status === "pending" || task.status === "queued" || task.status === "running") counts.pending++;
+      else if (task.status === "cancelled") counts.cancelledWithoutInvocation++;
       else counts.unknown++;
       const decision = this.#efficiency.recorded(caller.id, id);
-      if (!decision) continue;
+      if (!decision) {
+        if (this.#efficiency.full) decisionCoverage = "incomplete";
+        continue;
+      }
       evaluated++;
-      const candidate = decision.candidateTaskId;
-      // Revalidate visibility now: a revoked candidate no longer counts.
-      if (candidate === undefined || !this.#canReadTask(caller, candidate)) continue;
-      if (decision.reason === "verified_result" && !this.#canReadResult(caller, candidate)) continue;
-      if (decision.reason === "in_flight_equivalent" || decision.reason === "verified_result") redundancyDetected++;
+      if (decision.reason !== "in_flight_equivalent" && decision.reason !== "verified_result") continue;
+      if (!this.#stillValid(caller, task, decision)) { staleRecommendations++; continue; }
+      redundancyDetected++;
       if (decision.reason === "verified_result") reuseRecommended++;
     }
     return Object.freeze({
       ...counts, executedTaskIds: Object.freeze(executedTaskIds), evaluated, redundancyDetected,
-      reuseRecommended, applied: 0 as const, savings: "unknown" as const,
+      reuseRecommended, staleRecommendations, decisionCoverage, applied: 0 as const, savings: "unknown" as const,
     });
   }
 
