@@ -672,3 +672,34 @@ F-01 (diagnósticos de `clonePlainInput`) queda opcional y F-02 (retención conj
 ### Decisión de planificación del propietario
 
 UAO Skill Manager queda para 1.1 tras publicar el MVP, con adelanto opcional a 0.9.1 solo si el MVP es funcional, estable, completo en lo esencial y hay margen real sin retrasos. El catálogo y la posible CLI requerirán revisión de procedencia, licencias, dependencias, instrucciones y permisos, con selección voluntaria y sin ampliación unilateral de privilegios. Esta decisión no autoriza implementación ni instalación.
+
+
+<a id="adr-033"></a>
+
+## ADR-033 — Motor de eficiencia consultivo y detección de redundancia en 0.5-C
+
+**17 de diciembre de 2026 · 0.5-B aprobada por Gemini 4 Neon High (GO comunicado por el propietario, commit `f2a9456`) · 0.5-C implementada y pendiente de revisión independiente**
+
+### Hallazgos de 0.5-B
+
+- **B-01.** Se mantiene la retención en memoria de hasta 1.000 historiales sin expulsión. Persistencia, rotación y retención conjunta pasan a Post-MVP. El umbral compartido debe reconsiderarse si se introducen fronteras multiusuario independientes.
+- **B-02.** Las tareas ejecutadas, pendientes y canceladas antes de invocar al proveedor se separan en `getEfficiencySummary`. No se inventan ceros: lo no demostrable queda en `unknown`. `executedTaskIds` es la entrada adecuada para `getExecutionMetrics`.
+- **B-03.** La procedencia explícita de adaptadores reales y simulados se aplaza a 0.6.
+- **B-04.** Cuatro regresiones permanentes en `tests/telemetry.test.ts` (fallo transitorio del reloj en `started`, precedencia de `conflict`, desbordamiento de `measureIntervals`, denegación individual de `telemetry.scope` y `context.list`). El comportamiento de producción ya era correcto y no se modificó.
+
+### Decisión
+
+1. **Solo consultivo.** `TaskEngine.evaluateEfficiency` compara una tarea `pending` o `queued` con tareas anteriores y devuelve una decisión congelada con `applied: false`. No cambia estados, no invoca proveedores, no crea resultados y no cancela tareas ajenas. La aplicación automática queda aplazada: exigiría una política confiable, revalidar permisos y vigencia en el punto de compromiso y una evolución de la máquina de estados que 0.5-C no justifica. Una detección no es una autorización permanente.
+2. **Equivalencia exacta declarada, nunca similitud.** Dos tareas son equivalentes solo si coinciden la descripción literal (sin normalizar), `metadata.equivalence` (`taskType`, `parameters`, `constraints`, `scopeId`, comparados en forma canónica y delimitada), el conjunto de versiones de contexto referenciadas y el `providerId`. Una diferencia en cualquiera es `not_equivalent`. Sin `equivalence` válida solo hay coincidencia textual (`potential_duplicate`). Una dimensión no verificable (agente sin asignar, referencias ilegibles) da `insufficient_evidence`. No hay fingerprints expuestos ni modelos, embeddings o consultas externas.
+3. **Reutilización conservadora.** `reusable_result` exige coincidencia exacta, resultado `succeeded` íntegro y legible por el solicitante, ausencia de versiones invalidadas y clasificación `pure_query` de ambas tareas. La clasificación (`classifyTaskEffect`, acción `efficiency.classify`) procede solo de un sujeto autorizado, es inmutable y nunca de metadatos del agente. Una versión histórica `superseded` referenciada explícitamente por ambas tareas sigue siendo compatible y se anota como limitación. Las tareas sin clasificar, con efectos o con estado externo (`reads_external_state`, `mutates_state`, `external_effects`) no se reutilizan. El contexto compartido no prueba el estado del sistema de archivos (`external_state_not_verified`).
+4. **Permisos antes de comparar.** Solo se comparan candidatos cuya tarea, agente, proveedor, referencias de contexto y (si están terminados) resultado sean legibles por el solicitante; el resto se omite sin dejar rastro en identificadores, contadores, motivos ni cobertura. Las acciones nuevas (`efficiency.evaluate`, `efficiency.classify`, `efficiency.aggregate`) son deny-by-default.
+5. **Telemetría.** `getEfficiencySummary` cuenta `evaluated`, `redundancyDetected` (coincidencia exacta en curso o con resultado verificado) y `reuseRecommended` a partir de la última decisión por solicitante y tarea (acotada a 1.000, sin expulsión), revalidando la visibilidad actual. `applied` es `0` y `savings` es `unknown`: el consumo del resultado original no se duplica ni se presenta como ahorro medido. Una estimación futura de ahorro deberá ser explícita y contrafactual.
+6. **Límites.** Búsqueda lineal del más reciente al más antiguo con un máximo de 256 candidatos visibles (`searchComplete: false` y `search_limit_reached` si no cubre todos); el coste en el peor caso es lineal en el historial por las comprobaciones de permiso. Perfil canónico ≤ 8 KiB y profundidad ≤ 8. Sin índices.
+7. **Idempotencia.** Evaluar de nuevo sustituye la decisión registrada y no suma contadores. Dos tareas independientes equivalentes conservan identidades distintas.
+
+### Frontera y aplazamientos
+
+- `reuse_context` no se implementa: no existe aún un vínculo verificable entre un resultado y un contexto publicado. La evidencia incluye las referencias de contexto compartidas (`sharedContext`).
+- Perfiles Economy, Balanced y Quality: sin implementar. Se apoyarán en este motor sin relajar permisos, integridad ni las comprobaciones de reutilización ([BACKLOG](BACKLOG.md), EFF-01).
+- Presupuestos de tokens, reservas y checkpoints (0.6+): fuera de alcance. Los límites estrictos solo serán posibles con proveedores que los verifiquen; el resto serán orientativos. El motor aportará la base de decisiones de reutilización sobre la que se medirá el consumo evitado.
+- Revocación: cada evaluación se calcula con los permisos y el contexto vigentes y la decisión previa no se reutiliza; el resumen revalida la visibilidad. Falta una prueba de revocación en caliente porque `PermissionEngine` es inmutable tras su construcción.

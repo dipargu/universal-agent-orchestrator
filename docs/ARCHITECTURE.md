@@ -24,7 +24,7 @@ Objetivos de diseño:
 
 ## 3. Estado actual de 0.5-B
 
-La revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) cerró los siete casos de ADR-029. La telemetría interna ya está implementada y espera revisión independiente ([ADR-032](DECISIONS.md#adr-032)).
+La revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) cerró los siete casos de ADR-029. La telemetría interna fue aprobada ([ADR-032](DECISIONS.md#adr-032)). El motor de eficiencia consultivo de 0.5-C (`src/core/efficiency.ts`, métodos `evaluateEfficiency`, `classifyTaskEffect` y `getEfficiencySummary` de `TaskEngine`) espera revisión independiente: compara por equivalencia exacta, filtra por permisos antes de comparar y no aplica decisiones ([ADR-033](DECISIONS.md#adr-033)).
 
 ```text
 src/
@@ -88,7 +88,8 @@ Componentes previstos:
 | Motor de tareas | Crear, asignar, ejecutar, cancelar, aplicar timeouts y recuperar turnos atascados. | Implementado (0.4-B3) |
 | Permisos y auditoría | Autorizar mutaciones, lecturas, eventos y recuperación; registrar decisiones en memoria acotada. | Implementado (0.4-A, 0.4-B2 y 0.4-B3) |
 | Contexto compartido | Conservar versiones y referencias por ámbito. | 0.5-A-R aprobada |
-| Telemetría | Medir tiempos y consumo con procedencia y cobertura explícitas. | 0.5-B pendiente de revisión |
+| Telemetría | Medir tiempos y consumo con procedencia y cobertura explícitas. | 0.5-B aprobada |
+| Eficiencia | Detectar redundancia y recomendar reutilización sin aplicarla. | 0.5-C pendiente de revisión |
 | Detector de redundancia | Identificar trabajo equivalente y registrar decisiones de reutilización. | 0.5-C planificada |
 | Adaptadores CLI | Implementar `Provider` para Codex CLI y Antigravity CLI y contratos de intervención humana compatibles. | MVP (Fase 0.6) |
 | Dashboard interactivo | Visualizar agentes, tareas, permisos, contexto, bandeja local de intervención y métricas en tiempo real y en demo pública. | MVP (Fase 0.7; UI simulada en `dashboard/` y `demo/`) |
@@ -163,7 +164,7 @@ Detalles de funcionamiento actual:
 - **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
 - **Datos:** sin persistencia; resultados, tareas, auditoría e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-032).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-033).
 
 ### 6.1 Contexto compartido (Fase 0.5-A-R)
 

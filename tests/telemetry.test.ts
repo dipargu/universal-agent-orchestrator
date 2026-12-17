@@ -5,7 +5,7 @@ import {
   MockProvider, PermissionDeniedError, TaskEngine,
   type Policy, type Provider, type TaskEngineOptions, type TaskResult,
 } from "../src/index.js";
-import { measureIntervals, TelemetryLog } from "../src/core/telemetry.js";
+import { aggregateExecutions, measureIntervals, TelemetryLog } from "../src/core/telemetry.js";
 import {
   AGENT_SUBJECT as reader, createTestPermissions, HOST_SUBJECT as host, TEST_CLOCK as utc,
 } from "./support/permissions.js";
@@ -438,4 +438,64 @@ describe("Trusted telemetry", () => {
       () => engine.getScopeTelemetry(host, secret),
     ]) assert.throws(read, error => error instanceof TypeError && !error.message.includes(secret));
   });
-});
+
+  it("keeps a transient clock failure during started as incomplete without losing later facts", t => {
+    let tick = 0;
+    let fail = false;
+    t.mock.method(performance, "now", () => { if (fail) throw new Error(secret); return tick; });
+    const log = new TelemetryLog();
+    log.observe("a", "created", utc);
+    tick = 2;
+    log.observe("a", "queued", utc);
+    tick = 5;
+    fail = true;
+    log.observe("a", "started", utc);
+    fail = false;
+    tick = 6;
+    log.observe("a", "invoked", utc);
+    tick = 9;
+    log.observe("a", "settled", utc);
+    log.observe("a", "terminal", utc, "system", "completed");
+    const { timing, interval } = log.snapshot("a");
+    assert.equal(timing.coverage, "incomplete");
+    assert.deepEqual(timing.observations.map(p => p.phase), ["created", "queued", "invoked", "settled", "terminal"]);
+    assert.equal(timing.queueMs, "unknown");
+    assert.equal(timing.executionMs, 3);
+    assert.deepEqual(interval, [6, 9]);
+  });
+
+  it("gives conflict precedence over incomplete in aggregates", () => {
+    const row = (coverage: "incomplete" | "conflict" | "complete", interval?: [number, number]) => ({
+      metrics: { agentId: "worker", providerId: "mock", simulated: false, status: "succeeded", coverage, usage: "unknown" },
+      interval,
+    }) as unknown as Parameters<typeof aggregateExecutions>[0][number];
+    for (const rows of [
+      [row("incomplete"), row("conflict", [0, 1])],
+      [row("conflict", [0, 1]), row("incomplete")],
+    ]) {
+      const data = aggregateExecutions(rows);
+      assert.equal(data.coverage, "conflict");
+      assert.equal(data.agents[0]?.coverage, "conflict");
+      assert.equal(data.summedExecutionMs, "unknown");
+    }
+    assert.equal(aggregateExecutions([row("incomplete", [0, 1])]).coverage, "incomplete");
+  });
+
+  it("returns unknown instead of unsafe totals when intervals exceed Number.MAX_SAFE_INTEGER", () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    assert.equal(measureIntervals([[0, max], [0, max]]), undefined);
+    assert.equal(measureIntervals([[0, max + 1]]), undefined);
+    assert.deepEqual(measureIntervals([[0, max]]), { sum: max, union: max, elapsed: max });
+    const row = { metrics: { agentId: "w", providerId: "p", simulated: false, status: "succeeded", coverage: "complete", usage: "unknown" }, interval: [0, max] };
+    const data = aggregateExecutions([row, row] as unknown as Parameters<typeof aggregateExecutions>[0]);
+    assert.equal(data.coverage, "incomplete");
+    assert.deepEqual([data.summedExecutionMs, data.occupiedMs, data.elapsedExecutionMs], ["unknown", "unknown", "unknown"]);
+  });
+
+  it("denies telemetry.scope and context.list independently", () => {
+    const resource = ["context:area:all"];
+    for (const action of ["telemetry.scope", "context.list"]) {
+      assert.throws(() => setup(undefined, { permissions: restricted(resource, [action]) }).getScopeTelemetry(reader, "area"), PermissionDeniedError);
+    }
+    assert.equal(setup(undefined, { permissions: restricted(["context:other:all"]) }).getScopeTelemetry(reader, "area").published, 0);
+  });});

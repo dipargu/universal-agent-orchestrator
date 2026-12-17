@@ -4,7 +4,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual** en `feature/context-sharing` — El GO independiente de 0.5-A-R cerró los siete casos de [ADR-029](docs/DECISIONS.md#adr-029). [0.5-B](docs/DECISIONS.md#adr-032) está implementada y pendiente de revisión independiente.
+> **Estado actual** en `feature/context-sharing` — El GO independiente de 0.5-A-R cerró los siete casos de [ADR-029](docs/DECISIONS.md#adr-029). [0.5-B](docs/DECISIONS.md#adr-032) fue aprobada y [0.5-C](docs/DECISIONS.md#adr-033) está implementada y pendiente de revisión independiente.
 > **Meta actual:** MVP open source con demo web pública para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €).
 
 ---
@@ -24,13 +24,14 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta Fase 0.5-B)
+### Implementado y probado hoy (hasta Fase 0.5-C)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
 - **Núcleo en memoria endurecido (`TaskEngine`):** máquina de estados explícita (`pending → queued → running → succeeded | failed | cancelled`), ejecución de una tarea a la vez, timeouts configurables y cancelación cooperativa con `AbortSignal`, distinción entre finalización lógica y detención efectiva (`draining` + `recoverExecutionSlot`), separación entre permisos de operación y lectura en respuestas/errores, eventos ordenados con observadores aislados y filtrados por permiso, estabilidad ante fallos de reloj/IDs durante la ejecución, redacción centralizada de secretos y límites de tamaño para salidas y errores.
 - **Contexto compartido (0.5-A-R).** El motor ofrece versiones por ámbito, control optimista (`expectedVersion`), invalidación, referencias de tareas con indicador `stale`, eventos estructurales y auditoría opaca. Las vistas filtran los vínculos por lector. Cada escritura prepara la respuesta y el evento antes de cambiar el estado en memoria.
 - **Telemetría interna (0.5-B).** `TaskEngine` ofrece `getTaskTelemetry`, `getExecutionMetrics` y `getScopeTelemetry` con permisos y cobertura por lector. Distingue duración, ocupación y tokens declarados. Identifica las simulaciones y mantiene actividad efectiva, coste y cuota en `unknown`. Sin servicios externos ni envío de heartbeats.
+- **Detección de redundancia (0.5-C).** `evaluateEfficiency` recomienda, sin aplicarlo, si una tarea duplica trabajo en curso o si existe un resultado reutilizable, solo por equivalencia exacta declarada y con permisos. `getEfficiencySummary` separa trabajo ejecutado, pendiente y cancelado sin invocación. No hay ahorro medido: `savings` es `unknown`.
 - **Registros encapsulados y auditoría en memoria:** los registros mutables, el almacén de contexto y el registro acotado de auditoría (`allow`/`deny` minimizado con referencias opacas por instancia) son privados del motor; el exterior solo consume vistas congeladas de solo lectura autorizadas por `Subject`.
 - **`MockProvider` determinista y offline:** simula éxito, fallo controlado, excepciones, latencia, cancelación cooperativa y respuestas tardías, con reloj inyectable y registro congelado de invocaciones.
 - **Frontend oficial y demo pública local (`dashboard/` y `demo/`):** interfaz sin dependencias operando sobre `SimulatedDataSource` con generación determinista LF en Windows y Linux (`node dashboard/scripts/build-demo.mjs`, `.gitattributes` acotado y 17 pruebas funcionales en verde).
@@ -43,7 +44,8 @@ UAO parte de la idea opuesta:
 | **0.4-B** | Endurecimiento de fronteras (0.4-B1), lecturas y auditoría (0.4-B2), timeouts y estabilidad (0.4-B3), remediación post-revisión (0.4-B4 a 0.4-B6) | Completada |
 | **0.5-A** | Contexto compartido versionado y compatibilidad Windows | Implementada |
 | **0.5-A-R** | Integridad del historial, permisos y compromiso de estado y evento | GO independiente |
-| **0.5-B** | Telemetría verificable, consumo y eficiencia | Implementada, pendiente de revisión independiente |
+| **0.5-B** | Telemetría verificable, consumo y eficiencia | Aprobada |
+| **0.5-C** | Detección consultiva de trabajo redundante | Implementada, pendiente de revisión independiente |
 | **0.5-C** | Detección de trabajo redundante y medición de la reutilización | Planificada |
 | **0.6** | Adaptadores intercambiables para **Codex CLI** y **Antigravity CLI** + contratos de intervención humana | Planificada |
 | **0.7** | **Dashboard visual interactivo** conectado al motor, bandeja local de intervención humana y **demo web pública** (coste 0 €) | Planificada (UI simulada lista) |
@@ -165,7 +167,8 @@ universal-agent-orchestrator/
 
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-032).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-033).
+- [`docs/BACKLOG.md`](docs/BACKLOG.md): ideas futuras sin compromiso de MVP.
 - [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 
 ## Licencia

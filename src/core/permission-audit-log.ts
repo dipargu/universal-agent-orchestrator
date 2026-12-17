@@ -81,7 +81,7 @@ type AuditActionSpec =
       readonly category: AuditActionCategory;
       readonly resourceType: ResourceType;
       readonly kind: "singleton";
-      readonly fixedResourceIds: readonly ("task" | "context" | "permissions" | "execution")[];
+      readonly fixedResourceIds: readonly ("task" | "context" | "permissions" | "execution" | "efficiency")[];
     }
   | {
       readonly category: AuditActionCategory;
@@ -154,6 +154,11 @@ const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
   ["telemetry.scope", { category: "list", resourceType: "context", kind: "scoped-collection" }],
   ["telemetry.aggregate", {
     category: "read", resourceType: "system", kind: "singleton", fixedResourceIds: ["execution"],
+  }],
+  ["efficiency.evaluate", { category: "read", resourceType: "task", kind: "entity" }],
+  ["efficiency.classify", { category: "mutate", resourceType: "task", kind: "entity" }],
+  ["efficiency.aggregate", {
+    category: "read", resourceType: "system", kind: "singleton", fixedResourceIds: ["efficiency"],
   }],
   [
     "context.create",

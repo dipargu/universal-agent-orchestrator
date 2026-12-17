@@ -8,7 +8,7 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 - Objetivo de producto: plataforma universal de orquestación multiagente, agnóstica de proveedor, diferenciada por **maximizar la calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
 - Meta de entrega: **Hack Club Clanker** — MVP funcional, open source y con demo web pública antes del **31 de diciembre de 2026**, con presupuesto adicional de **0 €**.
 - Entornos de trabajo: Windows y Linux (Node.js >= 22, bajo consumo de recursos).
-- **0.5-A-R recibió GO independiente** tras la remediación. **0.5-B — Telemetría, consumo y eficiencia** implementada y pendiente de revisión independiente (ADR-032). No iniciar **0.5-C** sin autorización expresa. `tools/dev-runner/` permanece temporalmente aparcado.
+- **0.5-A-R recibió GO independiente** tras la remediación. **0.5-B — Telemetría, consumo y eficiencia** aprobada (ADR-032). **0.5-C — Motor de eficiencia consultivo** implementada y pendiente de revisión independiente (ADR-033). No iniciar **0.6** sin autorización expresa. `tools/dev-runner/` permanece temporalmente aparcado.
 
 ## 2. Reglas de alcance
 

@@ -8,3 +8,4 @@ export type * from "./event.js";
 export type * from "./permission.js";
 export type * from "./context.js";
 export type * from "./telemetry.js";
+export type * from "./efficiency.js";

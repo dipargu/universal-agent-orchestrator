@@ -11,6 +11,8 @@ import type {
   ContextScopeId,
   ContextVersionId,
   ContextVersionStatus,
+  EfficiencyDecision,
+  EfficiencySummary,
   Event,
   ExecutionMetrics,
   IsoTimestamp,
@@ -31,6 +33,7 @@ import type {
   TaskTelemetry,
   TaskTerminationReason,
   TokenUsage,
+  WorkEffect,
 } from "../contracts/index.js";
 import { AgentRegistry } from "./agent-registry.js";
 import {
@@ -109,6 +112,10 @@ import {
 import { TaskRegistry, type TaskTransitionUpdate } from "./task-registry.js";
 import { canTransitionTaskStatus } from "./task-state-machine.js";
 import { aggregateExecutions, TelemetryLog } from "./telemetry.js";
+import {
+  compareWork, decisionRank, EfficiencyLog, MAX_EFFICIENCY_CANDIDATES, readProfile, referenceKey,
+  WORK_EFFECTS, type WorkIdentity,
+} from "./efficiency.js";
 
 export const DEFAULT_EXECUTION_TIMEOUT_MS = 60_000;
 
@@ -406,6 +413,7 @@ export class TaskEngine {
   #permissions: PermissionEngine;
   #auditLog: PermissionAuditLog;
   #telemetry: TelemetryLog;
+  #efficiency = new EfficiencyLog();
   #clock: Clock;
   #idGenerator: IdGenerator;
   #executionTimeoutMs: number;
@@ -1068,19 +1076,183 @@ export class TaskEngine {
     );
     this.#authorize(caller, "task.list", { type: "task", id: "all" }, "collection");
     this.#authorize(caller, "agent.list", { type: "agent", id: "all" }, "collection");
-    if (isProxy(taskIds) || !Array.isArray(taskIds) || taskIds.length > 256) {
-      throw new TypeError("Expected at most 256 task IDs.");
-    }
-    const { ids } = clonePlainInput({ ids: taskIds }, "Telemetry query");
     const rows = [];
-    for (const id of new Set(ids)) {
-      assertTelemetryTaskId(id);
+    for (const id of this.#readTaskIds(taskIds)) {
       if (!this.#isAllowed(caller, "telemetry.task", { type: "task", id }) ||
           !this.#canReadTask(caller, id) || !this.#canReadResult(caller, id)) continue;
       const row = this.#projectTelemetry(caller, id, false);
       if (row?.metrics.agentId !== undefined) rows.push(row);
     }
     return aggregateExecutions(rows);
+  }
+
+  #readTaskIds(taskIds: readonly TaskId[]): Set<TaskId> {
+    if (isProxy(taskIds) || !Array.isArray(taskIds) || taskIds.length > 256) {
+      throw new TypeError("Expected at most 256 task IDs.");
+    }
+    const { ids } = clonePlainInput({ ids: taskIds }, "Telemetry query");
+    for (const id of ids) assertTelemetryTaskId(id);
+    return new Set(ids);
+  }
+
+  /**
+   * Trusted side-effect classification of a task (`efficiency.classify`).
+   * It is immutable once set and is the only evidence that makes a result reusable.
+   */
+  classifyTaskEffect(subject: Subject, taskId: TaskId, effect: WorkEffect): void {
+    assertTelemetryTaskId(taskId);
+    if (typeof effect !== "string" || !WORK_EFFECTS.has(effect)) throw new TypeError("Invalid work effect.");
+    const resource = { type: "task", id: taskId } as const;
+    const caller = this.#authorize(telemetrySubject(subject), "efficiency.classify", resource, "entity");
+    this.#authorize(caller, "task.read", resource, "entity");
+    this.#requireTask(taskId);
+    this.#efficiency.classify(taskId, effect);
+  }
+
+  /**
+   * Advisory redundancy check before dispatch. Compares the task only with earlier tasks
+   * the caller can fully read, by exact declared identity (never by text similarity).
+   * It changes no task state; nothing is skipped, reused or counted as saved.
+   */
+  evaluateEfficiency(subject: Subject, taskId: TaskId): EfficiencyDecision | undefined {
+    assertTelemetryTaskId(taskId);
+    const resource = { type: "task", id: taskId } as const;
+    const caller = this.#authorize(telemetrySubject(subject), "efficiency.evaluate", resource, "entity");
+    this.#authorize(caller, "task.read", resource, "entity");
+    const task = this.#tasks.get(taskId);
+    if (!task) return undefined;
+    const agent = task.assignedAgentId === undefined ? undefined : this.#agents.get(task.assignedAgentId);
+    if (agent) {
+      this.#authorize(caller, "agent.read", { type: "agent", id: agent.id }, "entity");
+      this.#authorize(caller, "provider.read", { type: "provider", id: agent.providerId }, "entity");
+    }
+    const evaluatedAt = this.#safeReadClock(task.createdAt);
+    const make = (
+      kind: EfficiencyDecision["kind"], reason: EfficiencyDecision["reason"], extra: Partial<EfficiencyDecision> = {},
+    ): EfficiencyDecision => Object.freeze({
+      taskId, kind, reason, sharedContext: Object.freeze([]), evidence: Object.freeze([]),
+      limitations: Object.freeze(["advisory_only"]), applied: false as const, evaluatedAt,
+      examined: 0, searchComplete: true, ...extra,
+    });
+    let decision: EfficiencyDecision;
+    if (task.status !== "pending" && task.status !== "queued") {
+      decision = make("not_eligible", "task_already_dispatched");
+    } else {
+      decision = this.#searchRedundancy(caller, task, make);
+    }
+    this.#efficiency.record(caller.id, decision);
+    return decision;
+  }
+
+  #identify(caller: Subject, task: Task): { identity: WorkIdentity; refs: readonly TaskContextReferenceStatus[] } | undefined {
+    const agent = task.assignedAgentId === undefined ? undefined : this.#agents.get(task.assignedAgentId);
+    if (task.assignedAgentId !== undefined && (!agent || !this.#canReadAgent(caller, agent.id) ||
+        !this.#canReadProvider(caller, agent.providerId))) return undefined;
+    const refs = this.#contextStore.getTaskReferences(task.id);
+    const readable = refs.every(ref => this.#canReadContext(caller, ref.scopeId, ref.contextId));
+    return {
+      refs,
+      identity: {
+        description: task.description,
+        profile: readProfile(task.metadata),
+        references: readable ? refs.map(referenceKey).sort() : undefined,
+        providerId: agent?.providerId,
+      },
+    };
+  }
+
+  #searchRedundancy(
+    caller: Subject,
+    task: Task,
+    make: (kind: EfficiencyDecision["kind"], reason: EfficiencyDecision["reason"], extra?: Partial<EfficiencyDecision>) => EfficiencyDecision,
+  ): EfficiencyDecision {
+    const mine = this.#identify(caller, task)!;
+    const all = this.#tasks.list();
+    let examined = 0;
+    let searchComplete = true;
+    let best: EfficiencyDecision | undefined;
+    // Newest first; only tasks fully readable by the caller are ever compared or counted.
+    for (let i = all.length - 1; i >= 0; i--) {
+      const other = all[i]!;
+      if (other.id === task.id || containsKnownSecret(other.id) || !this.#canReadTask(caller, other.id)) continue;
+      const theirs = this.#identify(caller, other);
+      if (!theirs || theirs.identity.references === undefined) continue;
+      const result = this.#results.get(other.id);
+      const done = other.status === "succeeded" || other.status === "failed" || other.status === "cancelled";
+      if (done && (!result || !this.#canReadResult(caller, other.id))) continue;
+      if (examined >= MAX_EFFICIENCY_CANDIDATES) { searchComplete = false; break; }
+      examined++;
+      const { verdict, evidence } = compareWork(mine.identity, theirs.identity);
+      if (verdict === "not_equivalent") continue;
+      const mineKeys = new Set(mine.identity.references ?? []);
+      const shared = theirs.refs.filter(ref => mineKeys.has(referenceKey(ref)));
+      const sharedContext = Object.freeze(shared.map(({ scopeId, contextId, version, versionId }) =>
+        Object.freeze({ scopeId, contextId, version, versionId })));
+      const limitations: string[] = ["advisory_only"];
+      let kind: EfficiencyDecision["kind"];
+      let reason: EfficiencyDecision["reason"];
+      if (verdict === "potential") [kind, reason] = ["potential_duplicate", "textual_match_only"];
+      else if (verdict === "insufficient") [kind, reason] = ["insufficient_evidence", "dimension_unverifiable"];
+      else if (!done) [kind, reason] = ["potential_duplicate", "in_flight_equivalent"];
+      else if (other.status !== "succeeded" || result!.status !== "succeeded" || result!.output === null ||
+          result!.error !== null || result!.taskId !== other.id) [kind, reason] = ["not_eligible", "prior_not_successful"];
+      else {
+        const effects = [this.#efficiency.effectOf(task.id), this.#efficiency.effectOf(other.id)];
+        if (effects.includes(undefined)) [kind, reason] = ["not_eligible", "effect_unclassified"];
+        else if (effects.some(effect => effect !== "pure_query")) [kind, reason] = ["not_eligible", "effect_not_reusable"];
+        else if (shared.some(ref => ref.status === "invalidated")) [kind, reason] = ["not_eligible", "context_invalidated"];
+        else {
+          [kind, reason] = ["reusable_result", "verified_result"];
+          // Shared context says nothing about files or other state outside UAO.
+          limitations.push("external_state_not_verified");
+          if (shared.some(ref => ref.status === "superseded")) limitations.push("superseded_context_version");
+        }
+      }
+      const next = make(kind, reason, {
+        candidateTaskId: other.id, sharedContext, evidence, limitations: Object.freeze(limitations),
+      });
+      if (!best || decisionRank(next) < decisionRank(best)) best = next;
+    }
+    const final = best ?? make("execute", "no_equivalent_work");
+    const limits = searchComplete ? final.limitations : Object.freeze([...final.limitations, "search_limit_reached"]);
+    return Object.freeze({ ...final, limitations: limits, examined, searchComplete });
+  }
+
+  /** Work breakdown of visible tasks, kept separate so unexecuted work never degrades execution metrics. */
+  getEfficiencySummary(subject: Subject, taskIds: readonly TaskId[]): EfficiencySummary {
+    const caller = this.#authorize(
+      telemetrySubject(subject), "efficiency.aggregate", { type: "system", id: "efficiency" }, "singleton",
+    );
+    this.#authorize(caller, "task.list", { type: "task", id: "all" }, "collection");
+    const counts = { executed: 0, pending: 0, cancelledWithoutInvocation: 0, unknown: 0 };
+    const executedTaskIds: TaskId[] = [];
+    let evaluated = 0;
+    let redundancyDetected = 0;
+    let reuseRecommended = 0;
+    for (const id of this.#readTaskIds(taskIds)) {
+      const task = this.#tasks.get(id);
+      if (!task || !this.#canReadTask(caller, id) || !this.#canReadResult(caller, id)) continue;
+      const { timing } = this.#telemetry.snapshot(id);
+      if (timing.observations.some(point => point.phase === "invoked")) {
+        counts.executed++;
+        executedTaskIds.push(id);
+      } else if (task.status === "pending" || task.status === "queued" || task.status === "running") counts.pending++;
+      else if (task.status === "cancelled" && timing.coverage === "complete") counts.cancelledWithoutInvocation++;
+      else counts.unknown++;
+      const decision = this.#efficiency.recorded(caller.id, id);
+      if (!decision) continue;
+      evaluated++;
+      const candidate = decision.candidateTaskId;
+      // Revalidate visibility now: a revoked candidate no longer counts.
+      if (candidate === undefined || !this.#canReadTask(caller, candidate)) continue;
+      if (decision.reason === "verified_result" && !this.#canReadResult(caller, candidate)) continue;
+      if (decision.reason === "in_flight_equivalent" || decision.reason === "verified_result") redundancyDetected++;
+      if (decision.reason === "verified_result") reuseRecommended++;
+    }
+    return Object.freeze({
+      ...counts, executedTaskIds: Object.freeze(executedTaskIds), evaluated, redundancyDetected,
+      reuseRecommended, applied: 0 as const, savings: "unknown" as const,
+    });
   }
 
   getScopeTelemetry(subject: Subject, scopeId: ContextScopeId): ScopeTelemetry {
