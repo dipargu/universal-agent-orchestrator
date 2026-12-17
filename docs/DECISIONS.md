@@ -728,3 +728,43 @@ UAO Skill Manager queda para 1.1 tras publicar el MVP, con adelanto opcional a 0
 5. **E-04.** `verified_result` significa coincidencia interna exacta, resultado íntegro y clasificación `pure_query`. No acredita el estado externo (`external_state_not_verified`). La aclaración de nombres se aplaza a 0.6 o a antes de cualquier reutilización automática.
 6. **Pendiente.** Estado externo verificable, identidad de intentos, procedencia del adaptador, revalidación antes del despacho y aplicación autorizada de decisiones. Los casos timeout y draining no tienen prueba específica: el motor solo mira estados terminales y en curso.
 7. **Condiciones para 0.6.** Revisión localizada de esta remediación y autorización expresa del propietario.
+
+<a id="adr-035"></a>
+
+## ADR-035 — Arquitectura de integración de agentes reales (0.6-A)
+
+**17 de diciembre de 2026 · Arquitectura aprobada para diseño; sin adaptador real ni inferencia todavía**
+
+### Contexto
+
+Con 0.5-C-R cerrada y el defecto residual en `#stillValid` corregido (revalidación exacta de los conjuntos de referencias de contexto de ambas tareas frente a `decision.sharedContext` para `reusable_result` e `in_flight_equivalent`, preservando permisos e invalidación sin revelar referencias ocultas ni re-ejecutar la búsqueda), UAO necesita conectar agentes reales detrás del contrato `Provider` con el menor acoplamiento y riesgo posibles.
+
+### Evidencia documentada frente a verificada localmente
+
+| Proveedor | Interfaz documentada | Fuente oficial | Verificación local (sin inferencia) |
+| --- | --- | --- | --- |
+| Antigravity CLI | `agy acp` (ACP JSON-RPC sobre stdio) | https://antigravity.google/docs/cli/acp/ | Instalado `agy 1.6.0` (`agy.exe` nativo); `agy acp --help` confirma `--stdio`, `--sandbox`, `--disable-telemetry`, `--login`. |
+| OpenCode | `opencode acp` (ACP JSON-RPC sobre stdio) | https://opencode.ai/docs/cli/acp/ | Instalado `opencode 1.19.6` (wrapper `.ps1`); `opencode acp --help` confirma servidor ACP, `--cwd`, `--pure`. |
+| GitHub Copilot CLI | `copilot --acp` (ACP sobre stdio) | https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server | No instalado (solo shim de VS Code). |
+| Codex CLI | `codex app-server` (JSON-RPC propio sobre stdio) | https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md y https://developers.openai.com/blog/codex-as-a-platform | Instalado `codex-cli 0.178.0` (wrapper `.ps1`); `codex app-server --help` lo marca explícitamente `[experimental]`, soporta `--stdio`, `--strict-config`. |
+| ACP Spec / SDK | JSON-RPC 2.0 sobre stdio (`initialize`, `session/new`, `session/prompt`, `session/update`, `session/cancel`, permisos) | https://agentclientprotocol.com/protocol/overview | Documentado; `@agentclientprotocol/sdk` (Apache-2.0) no instalado. |
+
+### Decisión
+
+1. **Dos familias de adaptadores sobre `Provider`:**
+   - **Adaptador ACP compartido (`AcpProvider`)** para agentes compatibles con ACP (`agy acp`, `opencode acp`, futuro `copilot --acp`), parametrizado por configuración mínima del proveedor.
+   - **Adaptador específico `CodexProvider`** sobre `codex app-server --stdio` para hilos, turnos, streaming y aprobaciones bidireccionales de Codex.
+2. **Cliente ACP interno mínimo frente a `@agentclientprotocol/sdk`:** Se elige un cliente ACP interno mínimo sobre `node:child_process` y `node:readline` (~150–250 líneas de TypeScript estricto) en lugar de instalar `@agentclientprotocol/sdk` (Apache-2.0). Motivos: mantiene cero dependencias de runtime, evita dependencias transitivas (p. ej. Zod/utilidades RPC), reduce la superficie de ataque al implementar únicamente el subconjunto cliente necesario y da control total sobre límites de buffer, redacción de secretos y cierre de procesos en Windows. Se reevaluará el SDK oficial solo si ACP v2 o capacidades complejas de IDE lo justifican.
+3. **Sin cambios de contrato en `src/contracts/` en 0.6-A:** El contrato `Provider` (`id`, `name`, `execute(task, agent, options?: { signal }) => Promise<TaskResult>`) es suficiente para el primer hito real. Las sesiones del proveedor (`sessionId`/`threadId`) permanecen internas y efímeras por tarea. Cuando el proveedor no reporte uso verificable, se omite `usage` y el núcleo conserva `usage: "unknown"`, `cost: "unknown"` y `quota: "unknown"`. La procedencia confiable (`simulated` frente a real, B-03) y los contratos de aprobación humana con consumo atómico (ADR-031) se incorporarán de forma localizada en 0.6-B/0.6-C con cargas útiles reales verificadas.
+4. **Primer proveedor recomendado (`agy acp` vía `AcpProvider`):** Priorizado por reutilización inmediata (el mismo cliente sirve para `opencode acp` y futuro `copilot --acp`), estabilidad (no marcado `[experimental]` a diferencia de `codex app-server`), seguridad del ciclo de vida en Windows (`agy.exe` nativo frente a wrappers `.ps1`) y banderas de contención (`--stdio`, `--sandbox`, `--disable-telemetry`). UAO nunca pasará `--dangerously-skip-permissions`.
+5. **Invariantes de seguridad, ciclo de vida y facturación:**
+   - Cancelación y cierre confirmado: al activarse `AbortSignal`, el adaptador envía cancelación de protocolo, termina el árbol de procesos de forma segura en Windows y solo resuelve la promesa tras confirmar la salida del proceso (alineado con `draining`/`settled` de `TaskEngine`).
+   - Aprobaciones fail-closed: toda solicitud de permiso o herramienta recibida del agente se deniega por defecto salvo aprobación explícita vinculada a la solicitud.
+   - Autenticación únicamente mediante mecanismos oficiales del proveedor (`agy acp --login`, sesión oficial de CLI); prohibido extraer credenciales, leer tokens privados o eludir controles.
+   - Autorización explícita del usuario antes de consumir recursos reales. Una suscripción o cuenta configurada nunca demuestra acceso garantizado, coste cero adicional ni cuota ilimitada. Prohibido el fallback automático a modelos o APIs de pago.
+
+### Limitaciones pendientes
+
+- Compatibilidad real de protocolo de las versiones instaladas (`agy 1.6.0`, `codex 0.178.0`, `opencode 1.19.6`) no ejecutada todavía (sin inferencia en 0.6-A).
+- Consumo real de tokens, cuota y coste adicional siguen `unknown` salvo fuente oficial verificable.
+- Identidad de intento/ejecución multi-intento y registro duradero de aprobaciones quedan para 0.6-C y 0.8 respectivamente.

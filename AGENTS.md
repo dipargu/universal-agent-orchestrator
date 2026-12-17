@@ -8,7 +8,7 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 - Objetivo de producto: plataforma universal de orquestación multiagente, agnóstica de proveedor, diferenciada por **maximizar la calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
 - Meta de entrega: **Hack Club Clanker** — MVP funcional, open source y con demo web pública antes del **31 de diciembre de 2026**, con presupuesto adicional de **0 €**.
 - Entornos de trabajo: Windows y Linux (Node.js >= 22, bajo consumo de recursos).
-- **0.5-A-R recibió GO independiente** tras la remediación. **0.5-B — Telemetría, consumo y eficiencia** aprobada (ADR-032). **0.5-C — Motor de eficiencia consultivo** con GO independiente (ADR-033); remediación **0.5-C-R** pendiente de revisión localizada (ADR-034). No iniciar **0.6** sin autorización expresa. `tools/dev-runner/` permanece temporalmente aparcado.
+- **0.5-A-R a 0.5-C-R completadas y aprobadas** (ADR-032 a ADR-034; defecto residual en `#stillValid` corregido en 0.6-A). **0.6-A — Arquitectura de integración real** completada (ADR-035). No iniciar **0.6-B** ni adaptadores reales sin autorización expresa. `tools/dev-runner/` permanece temporalmente aparcado.
 
 ## 2. Reglas de alcance
 
@@ -30,7 +30,10 @@ Mientras no se autorice explícitamente la siguiente fase de `docs/ROADMAP.md`:
 - **Ejecutores intercambiables:** Codex y Antigravity CLI sobre el mismo contrato de trabajo.
 - **Un ejecutor por defecto:** delegar únicamente cuando aporte valor demostrable.
 - **Nivel de razonamiento:** `Medium` de forma habitual; `High` solo para tareas complejas.
-- **Reutilización de contexto y caché:** evitar lecturas e investigaciones duplicadas.
+- **Prompts concisos y contexto reutilizado:** usar instrucciones específicas por tarea, reutilizar contexto verificado y evitar escaneos redundantes del repositorio.
+- **Validación y revisiones proporcionadas:** ejecutar validaciones deterministas (`git diff --check`, `build`, `typecheck`, pruebas) antes de revisiones costosas con IA; dimensionar revisiones independientes según el riesgo.
+- **Prioridad al producto funcional:** priorizar integraciones operativas sobre infraestructura especulativa o innecesaria.
+- **Seguridad no negociable:** preservar todas las comprobaciones obligatorias de seguridad independientemente del perfil de eficiencia.
 - **Eficiencia con calidad:** maximizar la calidad por token consumido sin sacrificar rigor técnico.
 - **Presupuesto adicional:** 0 €.
 

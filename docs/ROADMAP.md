@@ -111,28 +111,25 @@ Completado en **Fases 0.4-B4 a 0.4-B6 — Remediación de seguridad tras revisi�
 - La duración y la ocupación tienen cobertura explícita. El consumo simulado queda identificado. La actividad efectiva, el coste y la cuota siguen sin fuente. El dashboard seguirá simulado hasta 0.7.
 - Los futuros reintentos de transporte y decisiones remotas se distinguirán de las operaciones y del consumo conforme a ADR-031.
 
-**0.5-C — Detección de trabajo redundante**. Motor consultivo con GO independiente de Neon ([ADR-033](DECISIONS.md#adr-033)); remediación 0.5-C-R pendiente de revisión localizada ([ADR-034](DECISIONS.md#adr-034)). La aplicación automática de decisiones queda aplazada. Las ideas futuras viven en [BACKLOG.md](BACKLOG.md).
+**0.5-C — Detección de trabajo redundante**. Motor consultivo con GO independiente de Neon ([ADR-033](DECISIONS.md#adr-033)); remediación **0.5-C-R** aprobada y defecto residual de `#stillValid` corregido con regresiones ([ADR-034](DECISIONS.md#adr-034), [ADR-035](DECISIONS.md#adr-035)). La aplicación automática de decisiones queda aplazada. Las ideas futuras viven en [BACKLOG.md](BACKLOG.md).
 
 - Detección determinista de trabajo redundante (tareas equivalentes, contexto duplicado o lecturas/investigaciones repetidas sobre el mismo objetivo) apoyada en `scopeId`, `kind`, `tags`, `provenance` y referencias de versión para reutilizar resultados en lugar de re-ejecutar.
 - Registrar decisiones comprobables de reutilización u omisión sobre la telemetría de 0.5-B. Una operación omitida por sí sola no cuantifica un ahorro de tokens.
 
 La salida de 0.5 exige verificar el aislamiento y la integridad del contexto, la medición reproducible y la detección de redundancias, en ese orden.
 
-### Fase 0.6 — Integración de Codex y Antigravity CLI e intervención humana
+### Fase 0.6 — Integración de agentes reales e intervención humana
 
-**Objetivo:** conectar dos ejecutores reales intercambiables sin acoplar el núcleo a ninguna CLI concreta.
+**Objetivo:** conectar ejecutores reales intercambiables detrás del contrato `Provider` sin acoplar el núcleo a ninguna CLI concreta ([ADR-035](DECISIONS.md#adr-035)).
 
-Entregables:
+Secuencia propuesta (cada subfase requiere autorización expresa del propietario):
 
-- Adaptador `CodexProvider` implementando `Provider` sobre Codex CLI.
-- Adaptador `AntigravityProvider` implementando `Provider` sobre Antigravity CLI.
-- Reglas de ejecución con un único ejecutor por defecto y delegación explícita solo cuando aporte valor, respetando niveles de razonamiento (`Medium` habitual, `High` para tareas complejas).
-- Manejo de cancelación, timeout, parseo seguro de salida y aislamiento de errores/secretos.
-- Contratos de solicitudes de intervención humana e integración con mecanismos de aprobación oficialmente compatibles de cada proveedor (base para **UAO Remote Control**, sin abrir acceso remoto ni servidores de red todavía).
-- Dar identidad estable a cada operación, vincular y consumir autorizaciones de forma atómica y gestionar resultados inciertos sin reejecución automática. Aplicar [ADR-031](DECISIONS.md#adr-031) también a mensajes entre agentes con efectos.
-- Pruebas unitarias e integración sin coste mediante dobles de proceso, más guía de verificación local en Windows/Linux.
+- **0.6-A — Arquitectura de integración real y cierre del defecto residual de eficiencia *(completada — ADR-035)***: corrección en `#stillValid`, matriz de compatibilidad documentada/local, comparación SDK frente a cliente ACP mínimo y confirmación de suficiencia del contrato `Provider` sin cambios. Sin inferencia real ni nuevas dependencias.
+- **0.6-B — Primer adaptador real (`AcpProvider` mínimo + hito `agy acp`)**: cliente ACP stdio mínimo sin dependencias externas, manejo fail-closed de permisos, cancelación con cierre confirmado de procesos en Windows, pruebas offline con dobles de proceso y una prueba de humo local opcional y expresamente autorizada sobre una tarea inofensiva de solo lectura.
+- **0.6-C — `CodexProvider` (`codex app-server`) y contratos de intervención humana**: adaptador específico sobre `codex app-server --stdio`, procedencia explícita de adaptadores (B-03) y contratos de solicitudes de aprobación con identidad estable y consumo atómico ([ADR-031](DECISIONS.md#adr-031), base para **UAO Remote Control** sin abrir acceso remoto ni servidores de red todavía).
+- **0.6-D — Compatibilidad ACP adicional (opcional en 0.6+)**: validar configuraciones de `opencode acp` y, cuando esté instalado, `copilot --acp` sobre el mismo `AcpProvider`, más guía de verificación local en Windows/Linux.
 
-**Criterio de salida:** ambos adaptadores pasan la suite de pruebas de contrato de `Provider` y permiten ejecutar el mismo flujo de tareas intercambiando ejecutor sin tocar el núcleo.
+**Criterio de salida:** los adaptadores reales pasan la suite de pruebas de contrato de `Provider` con dobles de proceso y permiten ejecutar el mismo flujo de tareas intercambiando ejecutor sin tocar el núcleo.
 
 ### Fase 0.7 — Dashboard visual interactivo y demo web pública
 

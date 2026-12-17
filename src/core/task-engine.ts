@@ -1234,18 +1234,29 @@ export class TaskEngine {
     if (candidateId === undefined || (task.status !== "pending" && task.status !== "queued")) return false;
     const other = this.#tasks.get(candidateId);
     if (!other || !this.#canReadTask(caller, candidateId)) return false;
-    if (decision.reason === "in_flight_equivalent") {
-      return other.status === "pending" || other.status === "queued" || other.status === "running";
+    const isInFlight = decision.reason === "in_flight_equivalent";
+    if (isInFlight) {
+      if (other.status !== "pending" && other.status !== "queued" && other.status !== "running") return false;
+    } else {
+      const result = this.#results.get(candidateId);
+      if (other.status !== "succeeded" || !result || result.status !== "succeeded" || !this.#canReadResult(caller, candidateId)) {
+        return false;
+      }
     }
-    const result = this.#results.get(candidateId);
-    if (other.status !== "succeeded" || !result || result.status !== "succeeded" || !this.#canReadResult(caller, candidateId)) {
+    const taskRefs = this.#contextStore.getTaskReferences(task.id);
+    const candidateRefs = this.#contextStore.getTaskReferences(candidateId);
+    if (taskRefs.length !== decision.sharedContext.length || candidateRefs.length !== decision.sharedContext.length) {
       return false;
     }
-    const current = new Map(this.#contextStore.getTaskReferences(task.id).map(ref => [referenceKey(ref), ref.status]));
-    return decision.sharedContext.every(ref => {
-      const status = current.get(referenceKey(ref));
-      return status !== undefined && status !== "invalidated";
-    });
+    if (!taskRefs.every(ref => this.#canReadContext(caller, ref.scopeId, ref.contextId)) ||
+        !candidateRefs.every(ref => this.#canReadContext(caller, ref.scopeId, ref.contextId))) {
+      return false;
+    }
+    const expected = decision.sharedContext.map(referenceKey).sort();
+    const mine = taskRefs.map(referenceKey).sort();
+    const theirs = candidateRefs.map(referenceKey).sort();
+    if (!expected.every((key, i) => mine[i] === key && theirs[i] === key)) return false;
+    return isInFlight || taskRefs.every(ref => ref.status !== "invalidated");
   }
 
   /** Work breakdown of visible tasks, kept separate so unexecuted work never degrades execution metrics. */

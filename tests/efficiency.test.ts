@@ -389,4 +389,57 @@ describe("Efficiency remediation (0.5-C-R)", () => {
     assert.equal(after.searchComplete, true);
     assert.equal(after.examined, before.examined);
   });
+
+  it("marks reusable_result and in_flight_equivalent stale when context references are added after evaluation", async () => {
+    const content = { kind: "text", text: "data" } as const;
+    const refA = { scopeId: "area", contextId: "a", version: 1 };
+    const refB = { scopeId: "area", contextId: "b", version: 1 };
+    const check = (engine: Engine, id: string, who = host) => {
+      const s = engine.getEfficiencySummary(who, [id]);
+      return [s.evaluated, s.redundancyDetected, s.reuseRecommended, s.staleRecommendations];
+    };
+
+    for (const target of ["evaluated", "candidate", "both"] as const) {
+      // reusable_result
+      const { engine } = setup();
+      engine.publishContext(host, { id: "a", scopeId: "area", kind: "finding", title: "a", content });
+      engine.publishContext(host, { id: "b", scopeId: "area", kind: "finding", title: "b", content });
+      add(engine, "old");
+      engine.referenceTaskContext(host, "old", refA);
+      await engine.startTask(host, "old");
+      engine.classifyTaskEffect(host, "old", "pure_query");
+      add(engine, "new");
+      engine.referenceTaskContext(host, "new", refA);
+      engine.classifyTaskEffect(host, "new", "pure_query");
+      assert.equal(decide(engine, "new").kind, "reusable_result");
+      assert.deepEqual(check(engine, "new"), [1, 1, 1, 0], `reusable before (${target})`);
+      if (target !== "candidate") engine.referenceTaskContext(host, "new", refB);
+      if (target !== "evaluated") engine.referenceTaskContext(host, "old", refB);
+      assert.deepEqual(check(engine, "new"), [1, 0, 0, 1], `reusable after (${target})`);
+
+      // in_flight_equivalent
+      const inf = setup().engine;
+      inf.publishContext(host, { id: "a", scopeId: "area", kind: "finding", title: "a", content });
+      inf.publishContext(host, { id: "b", scopeId: "area", kind: "finding", title: "b", content });
+      add(inf, "flight");
+      inf.referenceTaskContext(host, "flight", refA);
+      add(inf, "next");
+      inf.referenceTaskContext(host, "next", refA);
+      assert.equal(decide(inf, "next").reason, "in_flight_equivalent");
+      assert.deepEqual(check(inf, "next"), [1, 1, 0, 0], `in_flight before (${target})`);
+      if (target !== "candidate") inf.referenceTaskContext(host, "next", refB);
+      if (target !== "evaluated") inf.referenceTaskContext(host, "flight", refB);
+      assert.deepEqual(check(inf, "next"), [1, 0, 0, 1], `in_flight after (${target})`);
+    }
+
+    // Adding a reference hidden from the reader marks the recommendation stale without exposing it.
+    const { engine } = setup(undefined, { permissions: restricted(["context:area:secret"]) });
+    engine.publishContext(host, { id: "secret", scopeId: "area", kind: "finding", title: "s", content });
+    add(engine, "flight");
+    add(engine, "next");
+    assert.equal(decide(engine, "next", reader).reason, "in_flight_equivalent");
+    assert.deepEqual(check(engine, "next", reader), [1, 1, 0, 0]);
+    engine.referenceTaskContext(host, "flight", { scopeId: "area", contextId: "secret", version: 1 });
+    assert.deepEqual(check(engine, "next", reader), [1, 0, 0, 1]);
+  });
 });
