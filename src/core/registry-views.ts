@@ -3,6 +3,9 @@ import type {
   Agent,
   AgentId,
   AuditResourceScope,
+  ContextId,
+  ContextRecord,
+  ContextScopeId,
   PermissionAuditEntry,
   PermissionAuditSnapshot,
   ProviderId,
@@ -16,9 +19,18 @@ import type { AgentRegistry } from "./agent-registry.js";
 import type { PermissionAuditLog } from "./permission-audit-log.js";
 import type { ProviderRegistry, ProviderSummary } from "./provider-registry.js";
 import { assertValidIdentifier } from "./runtime.js";
+import {
+  assertValidContextId,
+  assertValidContextScopeId,
+  assertValidContextVersion,
+  normalizeContextListFilter,
+  toContextResourceId,
+  type ContextListFilter,
+  type SharedContextStore,
+} from "./shared-context-store.js";
 import type { TaskRegistry } from "./task-registry.js";
 
-export type { ProviderSummary };
+export type { ContextListFilter, ProviderSummary };
 
 /** Internal authorization boundary used by read-only registry views. */
 export interface ReadAuthorizer {
@@ -57,6 +69,35 @@ export interface ReadonlyProviderRegistry {
 export interface ReadonlyPermissionAuditLog {
   list(subject: Subject): readonly PermissionAuditEntry[];
   snapshot(subject: Subject): PermissionAuditSnapshot;
+}
+
+export interface ReadonlyContextStore {
+  get(
+    subject: Subject,
+    scopeId: ContextScopeId,
+    contextId: ContextId,
+  ): ContextRecord | undefined;
+  getVersion(
+    subject: Subject,
+    scopeId: ContextScopeId,
+    contextId: ContextId,
+    version: number,
+  ): ContextRecord | undefined;
+  getHistory(
+    subject: Subject,
+    scopeId: ContextScopeId,
+    contextId: ContextId,
+  ): readonly ContextRecord[] | undefined;
+  has(
+    subject: Subject,
+    scopeId: ContextScopeId,
+    contextId: ContextId,
+  ): boolean;
+  list(
+    subject: Subject,
+    scopeId: ContextScopeId,
+    filter?: ContextListFilter,
+  ): readonly ContextRecord[];
 }
 
 // Wrap internal registries in frozen read-only views so callers cannot mutate or bypass checks.
@@ -247,6 +288,116 @@ export function toReadonlyPermissionAuditLog(
         "singleton",
       );
       return auditLog.snapshot();
+    },
+  });
+}
+
+// Exposes read-only, scope-bound, permission-filtered access to shared context.
+export function toReadonlyContextStore(
+  store: SharedContextStore,
+  authorizer: ReadAuthorizer,
+): ReadonlyContextStore {
+  return Object.freeze({
+    get: (
+      subject: Subject,
+      scopeId: ContextScopeId,
+      contextId: ContextId,
+    ): ContextRecord | undefined => {
+      assertValidContextScopeId(scopeId, "Context scopeId");
+      assertValidContextId(contextId, "Context id");
+      authorizer.authorize(
+        subject,
+        "context.read",
+        {
+          type: "context",
+          id: toContextResourceId(scopeId, contextId),
+        },
+        "entity",
+      );
+      return store.get(scopeId, contextId);
+    },
+    getVersion: (
+      subject: Subject,
+      scopeId: ContextScopeId,
+      contextId: ContextId,
+      version: number,
+    ): ContextRecord | undefined => {
+      assertValidContextScopeId(scopeId, "Context scopeId");
+      assertValidContextId(contextId, "Context id");
+      assertValidContextVersion(version, "Context version");
+      authorizer.authorize(
+        subject,
+        "context.read",
+        {
+          type: "context",
+          id: toContextResourceId(scopeId, contextId),
+        },
+        "entity",
+      );
+      return store.getVersion(scopeId, contextId, version);
+    },
+    getHistory: (
+      subject: Subject,
+      scopeId: ContextScopeId,
+      contextId: ContextId,
+    ): readonly ContextRecord[] | undefined => {
+      assertValidContextScopeId(scopeId, "Context scopeId");
+      assertValidContextId(contextId, "Context id");
+      authorizer.authorize(
+        subject,
+        "context.read",
+        {
+          type: "context",
+          id: toContextResourceId(scopeId, contextId),
+        },
+        "entity",
+      );
+      return store.getHistory(scopeId, contextId);
+    },
+    has: (
+      subject: Subject,
+      scopeId: ContextScopeId,
+      contextId: ContextId,
+    ): boolean => {
+      assertValidContextScopeId(scopeId, "Context scopeId");
+      assertValidContextId(contextId, "Context id");
+      authorizer.authorize(
+        subject,
+        "context.read",
+        {
+          type: "context",
+          id: toContextResourceId(scopeId, contextId),
+        },
+        "entity",
+      );
+      return store.has(scopeId, contextId);
+    },
+    list: (
+      subject: Subject,
+      scopeId: ContextScopeId,
+      filter?: ContextListFilter,
+    ): readonly ContextRecord[] => {
+      assertValidContextScopeId(scopeId, "Context scopeId");
+      const normalizedFilter = normalizeContextListFilter(filter);
+      const caller = authorizer.authorize(
+        subject,
+        "context.list",
+        {
+          type: "context",
+          id: `${scopeId}:all`,
+        },
+        "collection",
+      );
+      return Object.freeze(
+        store
+          .listByScope(scopeId, normalizedFilter)
+          .filter((record) =>
+            authorizer.isAllowed(caller, "context.read", {
+              type: "context",
+              id: toContextResourceId(scopeId, record.id),
+            }),
+          ),
+      );
     },
   });
 }

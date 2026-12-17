@@ -547,3 +547,43 @@ La revisión posterior a B01–B09 mantuvo el NO-GO. Estas decisiones sustituyen
 - La interfaz pública y el futuro dashboard conectado comparten exactamente la misma identidad visual, componentes, mapa SVG, animador concurrente, editor de permisos, matriz e inspector.
 - `src/`, `tests/`, `tools/dev-runner/`, `package.json` y `package-lock.json` permanecen intactos.
 - La Fase 0.7 del roadmap sigue planificada hasta que se autorice e implemente la conexión real con el motor.
+
+## ADR-028 — Contexto compartido versionado (Fase 0.5-A), compatibilidad nativa Windows y planificación de UAO Remote Control
+
+- **Fecha:** 2026-12-17
+- **Estado:** aceptada
+
+**Contexto:** tras migrar definitivamente el desarrollo a Windows nativo (abandonando WSL y aparcando temporalmente `tools/dev-runner/`), se detectó que `dashboard/scripts/build-demo.mjs` producía resultados mixtos LF/CRLF en Windows con `core.autocrlf=true`, provocando el fallo de sincronización de `demo/demo-bundle.js`. Adicionalmente, el propietario aprobó registrar la planificación de **UAO Remote Control** (panel móvil privado para supervisión e intervención humana) sin implementarlo todavía, e iniciar la **Fase 0.5-A**: infraestructura en memoria de contexto compartido entre agentes antes de abordar la detección automática de redundancias en la Fase 0.5-B.
+
+**Decisión:**
+
+- **Compatibilidad determinista LF/CRLF en Windows y Linux:**
+  - Normalizar todas las entradas en `dashboard/scripts/build-demo.mjs` (`normalizeLineEndings`, `\r\n`/`\r` → `\n`) mediante una función pura exportada (`assembleDemoAssets`) para emitir `demo/index.html`, `demo/dashboard.css` y `demo/demo-bundle.js` siempre con LF, con prueba de regresión LF vs. CRLF en `dashboard/tests/dashboard.test.js` sin debilitar la comprobación estricta de sincronización.
+  - Añadir `.gitattributes` acotado exclusivamente a `dashboard/** text eol=lf` y `demo/** text eol=lf` para evitar una renormalización masiva del resto del repositorio.
+- **Contratos y almacén de contexto compartido (`src/contracts/context.ts`, `src/core/shared-context-store.ts`):**
+  - Definir contratos puros `ContextKind` (9 categorías compactas: `requirement`, `technical_decision`, `finding`, `task_result`, `component_contract`, `file_reference`, `progress_summary`, `continuity_summary`, `constraint`), `ContextContent` discriminado (`text` | `structured` | `reference`), `ContextReference`, `ContextProvenance`, `ContextVersionStatus` (`active` | `superseded` | `invalidated`), `ContextRecord` y `TaskContextReferenceStatus`. No almacenar conversaciones completas ni prompts indiscriminados; no introducir bases de datos ni embeddings.
+  - Encapsular `SharedContextStore` como detalle interno de `TaskEngine` (sin exportarlo públicamente, siguiendo ADR-019) y exponer la vista congelada de solo lectura `engine.contextStore` (`ReadonlyContextStore`: `get`, `getVersion`, `getHistory`, `has`, `list`) más los métodos autorizados `publishContext`, `updateContext`, `invalidateContext`, `referenceTaskContext`, `getTaskContextReferences` y `subscribeContext`.
+- **Aislamiento por ámbito y direccionamiento inyectivo:**
+  - Prohibir el carácter `:` en `scopeId` y `contextId` (máximo 60 caracteres) y reservar `"all"` y `"new"`, garantizando un mapeo biyectivo al identificador de recurso `context:<scopeId>:<contextId>` dentro de `PermissionEngine`.
+  - Exigir `scopeId` explícito en toda operación y enumeración (sin almacén global), y rechazar referencias entre contextos o desde una tarea que mezclen ámbitos distintos (`ContextScopeMismatchError`).
+- **Versionado optimista inmutable e invalidación:**
+  - Cada actualización requiere `expectedVersion`, preserva intactas todas las versiones previas, crea una versión inmutable `v+1` con `previousVersionId` y falla atómicamente con `ContextVersionConflictError` o error de validación sin alterar el estado previo.
+  - La invalidación marca el elemento como `invalidated` preservando el historial e impide actualizaciones o nuevas referencias (`ContextInvalidatedError`).
+  - Las referencias de tareas (`referenceTaskContext`) conservan la versión exacta consumida y `getTaskContextReferences` calcula en vivo su obsolescencia (`stale: status !== "active"`) sin alterar retrospectivamente resultados previos de tareas.
+- **Permisos, propiedad, confidencialidad y auditoría:**
+  - Reutilizar `PermissionEngine` añadiendo `ResourceType: "context"` y separando acciones `context.create`, `context.read`, `context.list`, `context.update`, `context.update-any`, `context.invalidate`, `context.invalidate-any`, `context.reference` y `event.subscribe` sobre `event:context`.
+  - Mantener deny-by-default y separación total respecto a permisos de comunicación/tareas (`task.*`/`agent.*` no conceden acceso a contexto). La publicación no concede actualización, y modificar o invalidar contexto de otro sujeto exige `context.update-any`/`context.invalidate-any`.
+  - Aplicar proyección redactada en respuestas de escritura y ocultar `currentVersion` en `ContextVersionConflictError` cuando el sujeto carece de `context.read`; exigir autorización antes de consultar existencia en lecturas y referencias.
+  - Registrar decisiones de contexto en `PermissionAuditLog` anonimizando mediante HMAC por instancia los recursos de entidad y colecciones acotadas por ámbito (`<scopeId>:all`), evitando almacenar `scopeId` o `contextId` en claro.
+- **Protección de contenido, límites y eventos:**
+  - Aplicar clonado profundo inmutable, límites configurables (`maxContextEntries`, `maxContextVersionsPerEntry`, `maxContextContentBytes`, metadatos `8 KiB`, etiquetas y referencias acotadas) y rechazo previo al almacenamiento ante patrones conocidos de secretos o campos de credenciales (`containsKnownSecret` + nombres de campos sensibles). Se documenta explícitamente que la detección por patrones complementa, pero no sustituye, el aislamiento de credenciales en el host y el entorno de ejecución.
+  - Emitir `context.created`, `context.updated`, `context.invalidated` y `context.referenced` mediante `subscribeContext` con metadatos estructurales mínimos (nunca contenido, títulos ni metadatos privados), filtrados por `context.read` y `task.read` con observadores aislados.
+- **Planificación de UAO Remote Control y preparación futura:**
+  - Registrar en `docs/ROADMAP.md` la evolución por fases (0.6 contratos de intervención compatibles con proveedores, 0.7 bandeja local en dashboard, 0.8 panel remoto móvil autenticado y separado de `demo/`) y sus requisitos obligatorios de seguridad, dejando explícito que el acceso remoto no bloquea la publicación del primer MVP y que no se implementa infraestructura de red en esta intervención.
+  - Dejar documentados los puntos de anclaje para la Fase 0.5-B (`scopeId`, `kind`, `tags`, `provenance`, `references`, `TaskContextReferenceStatus`) y para `CoreDataSource` en el dashboard (Fase 0.7).
+
+**Consecuencias:**
+
+- La suite del núcleo pasa a **141 pruebas en 35 suites** (129 originales intactas + 12 pruebas nuevas en 6 suites) y la del dashboard a **17 pruebas en 6 suites** en Windows nativo, manteniendo cero dependencias de runtime.
+- La Fase 0.5 queda parcialmente avanzada (**0.5-A completada**; **0.5-B pendiente de autorización**); `tools/dev-runner/` permanece intacto y aparcado.
+- No se afirman métricas de ahorro de tokens todavía: requerirán mediciones reales en la Fase 0.5-B.

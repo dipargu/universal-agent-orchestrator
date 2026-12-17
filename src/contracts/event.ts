@@ -8,7 +8,11 @@ export type EventType =
   | "task.failed"
   | "task.cancelled"
   | "agent.connected"
-  | "agent.disconnected";
+  | "agent.disconnected"
+  | "context.created"
+  | "context.updated"
+  | "context.invalidated"
+  | "context.referenced";
 
 /** Consumers must validate `payload` according to `type` before using it. */
 export interface Event<TPayload = unknown> {

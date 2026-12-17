@@ -45,6 +45,7 @@ const AUDIT_RESOURCE_TYPES: ReadonlySet<ResourceType> = new Set<ResourceType>([
   "audit",
   "event",
   "system",
+  "context",
 ]);
 
 const AUDIT_EFFECTS: ReadonlySet<Effect> = new Set<Effect>(["allow", "deny"]);
@@ -73,9 +74,14 @@ type AuditActionSpec =
     }
   | {
       readonly category: AuditActionCategory;
+      readonly resourceType: "context";
+      readonly kind: "scoped-collection";
+    }
+  | {
+      readonly category: AuditActionCategory;
       readonly resourceType: ResourceType;
       readonly kind: "singleton";
-      readonly fixedResourceId: "task" | "permissions" | "execution";
+      readonly fixedResourceIds: readonly ("task" | "context" | "permissions" | "execution")[];
     }
   | {
       readonly category: AuditActionCategory;
@@ -143,12 +149,48 @@ const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
   ],
   ["result.read", { category: "read", resourceType: "result", kind: "entity" }],
   [
+    "context.create",
+    { category: "mutate", resourceType: "context", kind: "entity" },
+  ],
+  [
+    "context.read",
+    { category: "read", resourceType: "context", kind: "entity" },
+  ],
+  [
+    "context.list",
+    {
+      category: "list",
+      resourceType: "context",
+      kind: "scoped-collection",
+    },
+  ],
+  [
+    "context.update",
+    { category: "mutate", resourceType: "context", kind: "entity" },
+  ],
+  [
+    "context.update-any",
+    { category: "mutate", resourceType: "context", kind: "entity" },
+  ],
+  [
+    "context.invalidate",
+    { category: "mutate", resourceType: "context", kind: "entity" },
+  ],
+  [
+    "context.invalidate-any",
+    { category: "mutate", resourceType: "context", kind: "entity" },
+  ],
+  [
+    "context.reference",
+    { category: "mutate", resourceType: "context", kind: "entity" },
+  ],
+  [
     "event.subscribe",
     {
       category: "event",
       resourceType: "event",
       kind: "singleton",
-      fixedResourceId: "task",
+      fixedResourceIds: ["task", "context"],
     },
   ],
   [
@@ -157,7 +199,7 @@ const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
       category: "audit",
       resourceType: "audit",
       kind: "singleton",
-      fixedResourceId: "permissions",
+      fixedResourceIds: ["permissions"],
     },
   ],
   [
@@ -166,7 +208,7 @@ const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
       category: "system",
       resourceType: "system",
       kind: "singleton",
-      fixedResourceId: "execution",
+      fixedResourceIds: ["execution"],
     },
   ],
   [
@@ -175,7 +217,7 @@ const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
       category: "system",
       resourceType: "system",
       kind: "singleton",
-      fixedResourceId: "execution",
+      fixedResourceIds: ["execution"],
     },
   ],
 ]);
@@ -247,8 +289,24 @@ function resolveResourceScope(
         );
       }
       return "collection";
+    case "scoped-collection":
+      if (!rawResourceId.endsWith(":all") || rawResourceId.length <= ":all".length) {
+        throw new TypeError(
+          "PermissionAuditLog scoped collection action requires <scope>:all resource.",
+        );
+      }
+      if (explicitScope !== undefined && explicitScope !== "collection") {
+        throw new TypeError(
+          "PermissionAuditLog scoped collection action requires collection resourceScope.",
+        );
+      }
+      return "collection";
     case "singleton":
-      if (rawResourceId !== spec.fixedResourceId) {
+      if (
+        !spec.fixedResourceIds.includes(
+          rawResourceId as "task" | "context" | "permissions" | "execution",
+        )
+      ) {
         throw new TypeError(
           "PermissionAuditLog singleton action requires predefined singleton resource.",
         );
@@ -400,7 +458,7 @@ export class PermissionAuditLog {
       explicitResourceScope,
     );
     const resourceId =
-      resourceScope === "entity"
+      resourceScope === "entity" || actionSpec.kind === "scoped-collection"
         ? this.#toOpaqueRef("entity", rawResourceId)
         : rawResourceId;
 

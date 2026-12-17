@@ -86,19 +86,26 @@ Completado en **Fases 0.4-B4 a 0.4-B6 — Remediación de seguridad tras revisi�
 
 **Criterio de salida:** cumplido (`build`, `typecheck` y 129 pruebas en verde). Siguiente fase planificada (requiere autorización explícita): **Fase 0.5**.
 
-> `tools/dev-runner/` sigue siendo una herramienta interna separada del producto, sin dependencias de runtime. ADR-026 recoge B01–B09 y H01–H09. Hay 58 pruebas locales del runner y 129 del núcleo. El piloto supervisado sigue pendiente de revisión independiente, autorización y evidencia de cuota y gasto. El cambio automático de proveedor permanece deshabilitado. Las fases 0.5 y 0.6 siguen sin iniciar.
+> `tools/dev-runner/` permanece temporalmente aparcado y separado del producto, sin dependencias de runtime. ADR-026 recoge B01–B09 y H01–H09. Conserva 58 pruebas históricas locales, que no constituyen validación nativa en Windows. Su ejecución real no está aprobada.
 
-### Fase 0.5 — Contexto compartido y detección de trabajo redundante
+### Fase 0.5 — Contexto compartido y detección de trabajo redundante *(en curso: 0.5-A completada; 0.5-B pendiente)*
 
 **Objetivo:** materializar la propuesta de valor de UAO (calidad por token consumido) dentro del núcleo.
 
-Entregables:
+Completado en **Fase 0.5-A — Infraestructura de contexto compartido y compatibilidad nativa con Windows** (ADR-028):
 
-- Contexto compartido en sesión entre tareas y agentes: artefactos, resúmenes y caché inmutable de resultados/lecturas con límites explícitos.
-- Detección determinista de trabajo redundante (tareas equivalentes o lecturas/investigaciones repetidas sobre el mismo objetivo) para reutilizar resultados en lugar de re-ejecutar.
-- Recolección de métricas reales por tarea y agente a partir de `TokenUsage` y eventos del motor (duración, tokens reportados, aciertos de caché y ejecuciones evitadas), sin métricas simuladas ni inventadas.
+- Compatibilidad nativa con Windows verificada (`npm run build`, `npm run typecheck`, `npm test`, `node dashboard/scripts/build-demo.mjs` y `node --test dashboard/tests/dashboard.test.js` en verde) con normalización determinista LF en `build-demo.mjs` y `.gitattributes` acotado a `dashboard/**` y `demo/**` (17 pruebas del dashboard en 6 suites).
+- Contratos puros de contexto compartido en `src/contracts/context.ts` (`ContextKind` con 9 categorías compactas, `ContextContent` discriminado `text`/`structured`/`reference`, `ContextReference`, `ContextProvenance`, `ContextRecord` y `TaskContextReferenceStatus`).
+- Almacén versionado en memoria encapsulado (`SharedContextStore`) expuesto solo como vista congelada y autorizada (`TaskEngine.contextStore`), con aislamiento estricto por ámbito (`scopeId`), versionado inmutable incremental con detección de conflictos (`expectedVersion`), invalidación explícita sin pérdida de historial, rechazo de secretos conocidos y límites explícitos de memoria/tamaño.
+- Integración con `PermissionEngine`, `PermissionAuditLog` (referencias opacas por instancia para `scopeId`/`contextId`) y eventos estructurales filtrados (`context.created`, `context.updated`, `context.invalidated`, `context.referenced`), más vinculación determinista de tareas a versiones concretas (`referenceTaskContext`, `getTaskContextReferences`) con detección de obsolescencia (`stale`).
+- Validado en Windows con **141 pruebas del núcleo** en 35 suites (preservando las 129 previas + 12 pruebas nuevas en 6 suites).
 
-**Criterio de salida:** pruebas que verifiquen reutilización de contexto, detección de redundancia y cálculo determinista de métricas reales.
+Pendiente en **Fase 0.5-B — Detección de trabajo redundante y métricas reales** *(requiere autorización explícita)*:
+
+- Detección determinista de trabajo redundante (tareas equivalentes, contexto duplicado o lecturas/investigaciones repetidas sobre el mismo objetivo) apoyada en `scopeId`, `kind`, `tags`, `provenance` y referencias de versión para reutilizar resultados en lugar de re-ejecutar.
+- Recolección de métricas reales por tarea y agente a partir de `TokenUsage` y eventos del motor (duración, tokens reportados, aciertos de reutilización y ejecuciones evitadas), sin métricas simuladas ni inventadas.
+
+**Criterio de salida de Fase 0.5 completa:** pruebas que verifiquen reutilización de contexto (0.5-A cumplida), detección de redundancia y cálculo determinista de métricas reales (0.5-B pendiente). La Fase 0.5 **no está completada** hasta autorizar y validar 0.5-B.
 
 ### Fase 0.6 — Integración de Codex y Antigravity CLI
 
@@ -110,6 +117,7 @@ Entregables:
 - Adaptador `AntigravityProvider` implementando `Provider` sobre Antigravity CLI.
 - Reglas de ejecución con un único ejecutor por defecto y delegación explícita solo cuando aporte valor, respetando niveles de razonamiento (`Medium` habitual, `High` para tareas complejas).
 - Manejo de cancelación, timeout, parseo seguro de salida y aislamiento de errores/secretos.
+- Contratos de solicitudes de intervención humana e integración con mecanismos de aprobación oficialmente compatibles de cada proveedor (base para **UAO Remote Control**, sin abrir acceso remoto ni servidores de red todavía).
 - Pruebas unitarias e integración sin coste mediante dobles de proceso, más guía de verificación local en Windows/Linux.
 
 **Criterio de salida:** ambos adaptadores pasan la suite de pruebas de contrato de `Provider` y permiten ejecutar el mismo flujo de tareas intercambiando ejecutor sin tocar el núcleo.
@@ -121,6 +129,7 @@ Entregables:
 Entregables:
 
 - Dashboard web interactivo conectado al flujo de eventos del motor: grafo de agentes y tareas, estado en tiempo real, decisiones de permiso, contexto compartido y métricas de consumo/ahorro de tokens.
+- Bandeja local de solicitudes de intervención humana en el dashboard para consultar propósito/alcance, responder preguntas y registrar decisiones de aprobación o rechazo desde la interfaz local (preparación de **UAO Remote Control**, manteniendo el panel operativo separado de la demo pública).
 - Demo web pública operativa y reproducible con 0 € de infraestructura (escenarios interactivos en vivo sobre `MockProvider` y trazas reales exportadas, sin exponer claves ni requerir backend de pago).
 - Identidad visual ligera y coherente (marca/icono, paleta, tipografía y capturas reales de la demo).
 
@@ -128,17 +137,35 @@ Entregables:
 
 > **Avance parcial en rama `feature/dashboard-design` (Fase 0.7 sigue planificada):** se ha implementado la interfaz oficial reutilizable (`dashboard/`), la demostración local autónoma (`demo/`) y su especificación (`docs/DASHBOARD.md`, ADR-027) operando sobre `SimulatedDataSource`. La Fase 0.7 **no está completada** hasta conectar el dashboard al motor real (`TaskEngine` / `PermissionEngine`), incorporar métricas reales de Fase 0.5 y publicar la demo verificada.
 
-### Fase 0.8 / 1.0-MVP — Lanzamiento Open Source para Hack Club Clanker
+### Fase 0.8 / 1.0-MVP — Lanzamiento Open Source para Hack Club Clanker y UAO Remote Control (planificado)
 
-**Objetivo:** dejar el repositorio listo para evaluación pública y uso externo antes del 31 de diciembre de 2026.
+**Objetivo:** dejar el repositorio listo para evaluación pública y uso externo antes del 31 de diciembre de 2026, y planificar la incorporación progresiva de **UAO Remote Control** sin que el acceso remoto bloquee la publicación del primer MVP funcional.
 
-Entregables:
+Entregables de lanzamiento del MVP (obligatorios para 1.0-MVP):
 
 - Selección de licencia open source (cerrar ADR-007) y limpieza de metadatos del paquete.
 - Revisión final de `README.md` con enlace a la demo pública, capturas reales y guía de inicio rápido.
 - Guía breve de instalación local y operación segura para Codex y Antigravity CLI.
 
-**Criterio de salida:** repositorio público con licencia definida, demo web en línea, documentación alineada con el código y `build`/`typecheck`/`test` en verde.
+Entregables planificados de **UAO Remote Control** en Fase 0.8 (opcionales para la primera publicación del MVP; no bloquean 1.0-MVP):
+
+- Acceso remoto autenticado al panel privado (completamente separado del dashboard público de demostración).
+- Interfaz móvil para consultar agentes activos y en espera, inspeccionar propósito/alcance de solicitudes, responder preguntas (con agrupación opcional sin alterar significado ni fusionar autorizaciones independientes), autorizar o rechazar operaciones concretas, pausar/reanudar/detener agentes y consultar progreso y resultados.
+- Notificaciones cuando sea necesaria intervención humana.
+- Gestión segura de sesiones y revocación.
+
+**Principios de seguridad obligatorios para UAO Remote Control (pendiente de diseño detallado e implementación futura):**
+
+- Autenticación explícita del propietario y conexiones cifradas de extremo a extremo en tránsito.
+- Autorizaciones vinculadas a una solicitud concreta con identidad, vigencia temporal y alcance acotado.
+- Protección contra reutilización (replay) de autorizaciones y rechazo determinista de solicitudes obsoletas.
+- Registro auditable de decisiones y validación obligatoria de permisos en el backend (`PermissionEngine`).
+- Revocación de sesiones y conservación segura de estados pendientes ante desconexiones.
+- Ausencia de acceso directo a comandos arbitrarios y ausencia de exposición innecesaria del ordenador a Internet.
+- La aprobación humana nunca permite eludir restricciones del proveedor, del sandbox ni del sistema de permisos de UAO, y utiliza únicamente mecanismos de integración oficialmente compatibles con cada proveedor.
+- Separación estricta entre el dashboard público de demostración (`demo/`) y el panel remoto privado.
+
+**Criterio de salida del MVP:** repositorio público con licencia definida, demo web en línea, documentación alineada con el código y `build`/`typecheck`/`test` en verde. La disponibilidad del acceso remoto no es bloqueante para publicar el primer MVP funcional.
 
 ---
 

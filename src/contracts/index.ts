@@ -6,3 +6,4 @@ export type * from "./provider.js";
 export type * from "./task-result.js";
 export type * from "./event.js";
 export type * from "./permission.js";
+export type * from "./context.js";

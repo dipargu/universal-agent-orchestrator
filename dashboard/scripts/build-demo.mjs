@@ -34,9 +34,13 @@ const MODULE_ORDER = [
   "main.js",
 ];
 
+export function normalizeLineEndings(source) {
+  return source.replace(/\r\n?/g, "\n");
+}
+
 function stripModuleSyntax(source) {
   // Remove relative import blocks (single-line or multi-line) and leading `export ` keywords.
-  let out = source.replace(
+  let out = normalizeLineEndings(source).replace(
     /^\s*import\s+[\s\S]*?\s+from\s+["']\.\/[^"']+["'];?\s*$/gm,
     ""
   );
@@ -44,7 +48,7 @@ function stripModuleSyntax(source) {
   return out.trim();
 }
 
-export function buildDemoAssets() {
+export function assembleDemoAssets({ modules, css, dashboardHtml }) {
   const chunks = [
     "// Generated from dashboard/src/ by dashboard/scripts/build-demo.mjs.",
     "// Do not edit directly; update dashboard/src/ and re-run the generator.",
@@ -52,9 +56,8 @@ export function buildDemoAssets() {
     '  "use strict";',
   ];
 
-  for (const filename of MODULE_ORDER) {
-    const raw = readFileSync(resolve(dashboardDir, "src", filename), "utf8");
-    const body = stripModuleSyntax(raw);
+  for (const { filename, source } of modules) {
+    const body = stripModuleSyntax(source);
     chunks.push(`\n  // --- ${filename} ---\n`);
     chunks.push(body);
   }
@@ -62,6 +65,24 @@ export function buildDemoAssets() {
   chunks.push("\n})();\n");
 
   const bundleJs = chunks.join("\n");
+  const normalizedCss = normalizeLineEndings(css);
+  const normalizedDashboardHtml = normalizeLineEndings(dashboardHtml);
+
+  const demoHtml = normalizedDashboardHtml
+    .replace('href="./styles/dashboard.css"', 'href="./dashboard.css"')
+    .replace(
+      '<script type="module" src="./src/main.js"></script>',
+      '<script defer src="./demo-bundle.js"></script>'
+    );
+
+  return { bundleJs, css: normalizedCss, demoHtml };
+}
+
+export function buildDemoAssets() {
+  const modules = MODULE_ORDER.map((filename) => ({
+    filename,
+    source: readFileSync(resolve(dashboardDir, "src", filename), "utf8"),
+  }));
   const css = readFileSync(
     resolve(dashboardDir, "styles", "dashboard.css"),
     "utf8"
@@ -71,14 +92,7 @@ export function buildDemoAssets() {
     "utf8"
   );
 
-  const demoHtml = dashboardHtml
-    .replace('href="./styles/dashboard.css"', 'href="./dashboard.css"')
-    .replace(
-      '<script type="module" src="./src/main.js"></script>',
-      '<script defer src="./demo-bundle.js"></script>'
-    );
-
-  return { bundleJs, css, demoHtml };
+  return assembleDemoAssets({ modules, css, dashboardHtml });
 }
 
 const isMain =

@@ -22,32 +22,34 @@ Objetivos de diseño:
 5. **Seguridad explícita.** Permisos, secretos y acciones externas se autorizan de forma deliberada.
 6. **Portabilidad.** Node.js y npm, sin scripts dependientes de shell.
 
-## 3. Estado actual (Fase 0.4-B completada — seguridad, lecturas, auditoría y timeouts)
+## 3. Estado actual (Fase 0.5-A completada — contexto compartido y compatibilidad Windows)
 
-La fundación de contratos, el núcleo en memoria, el `MockProvider`, el motor determinista de permisos, el endurecimiento de fronteras (0.4-B1), la autorización de lecturas con auditoría acotada (0.4-B2) y los timeouts con recuperación segura y redacción centralizada (0.4-B3) están implementados y probados. No hay persistencia, proveedores reales ni dependencias nuevas:
+La fundación de contratos, el núcleo en memoria, el `MockProvider`, el motor determinista de permisos, el endurecimiento de Fase 0.4-B y la infraestructura de contexto compartido versionado de **Fase 0.5-A** están implementados y probados en Windows nativo (141 pruebas del núcleo y 17 pruebas del dashboard). Siguen sin implementarse la detección de trabajo redundante y métricas reales (Fase 0.5-B), los adaptadores CLI reales (Fase 0.6), la conexión real del dashboard (Fase 0.7) y el acceso remoto privado (**UAO Remote Control**, Fase 0.8):
 
 ```text
 src/
 ├── contracts/
-│   ├── common.ts          IDs e instantes ISO 8601
+│   ├── common.ts          IDs (incluye ContextId, ContextScopeId, ContextVersionId) e instantes ISO 8601
 │   ├── task.ts            Task, TaskStatus, TaskPriority
 │   ├── agent.ts           Agent, AgentRole, AgentTier
 │   ├── provider.ts        Provider y ProviderExecuteOptions
 │   ├── task-result.ts     TaskResult, TaskError, TokenUsage
-│   ├── event.ts           Event, EventType
-│   ├── permission.ts      Subject, Action, Resource, Policy, PermissionDecision y auditoría
+│   ├── event.ts           Event, EventType (incluye context.created/updated/invalidated/referenced)
+│   ├── permission.ts      Subject, Action, Resource (incluye "context"), Policy, PermissionDecision y auditoría
+│   ├── context.ts         ContextKind, ContextContent, ContextReference, ContextProvenance, ContextRecord, TaskContextReferenceStatus
 │   └── index.ts           Re-exportación type-only
 ├── core/
 │   ├── task-registry.ts        Registro interno de tareas (no exportado públicamente)
 │   ├── task-state-machine.ts   Transiciones validadas
 │   ├── agent-registry.ts       Registro interno de agentes (no exportado públicamente)
 │   ├── provider-registry.ts    Registro interno de proveedores (no exportado públicamente)
+│   ├── shared-context-store.ts Almacén interno versionado de contexto compartido (no exportado públicamente)
 │   ├── permission-audit-log.ts Registro acotado interno de auditoría (no exportado públicamente)
-│   ├── registry-views.ts       Vistas de solo lectura autorizadas (incluye ProviderSummary y auditLog)
+│   ├── registry-views.ts       Vistas de solo lectura autorizadas (incluye ProviderSummary, auditLog y ReadonlyContextStore)
 │   ├── permission-engine.ts    Motor determinista de permisos
-│   ├── sanitization.ts         Redacción centralizada de secretos y límites de tamaño
-│   ├── task-engine.ts          Ejecución, timeouts, cancelación, recuperación, autorización y eventos
-│   ├── errors.ts               Errores de dominio del núcleo
+│   ├── sanitization.ts         Redacción centralizada de secretos, detección de patrones conocidos y límites de tamaño
+│   ├── task-engine.ts          Ejecución, timeouts, cancelación, recuperación, autorización, contexto compartido y eventos
+│   ├── errors.ts               Errores de dominio del núcleo (incluye errores de contexto compartido)
 │   ├── immutable.ts            Clonado/congelado endurecido de datos planos
 │   ├── runtime.ts              Reloj, IDs y validaciones de frontera en runtime
 │   └── index.ts                Exportación pública del núcleo
@@ -83,11 +85,12 @@ Componentes previstos:
 |---|---|---|
 | Motor de tareas | Crear, asignar, ejecutar, cancelar, aplicar timeouts y recuperar turnos atascados. | Implementado (0.4-B3) |
 | Permisos y auditoría | Autorizar mutaciones, lecturas, eventos y recuperación; registrar decisiones en memoria acotada. | Implementado (0.4-A, 0.4-B2 y 0.4-B3) |
-| Contexto compartido | Compartir artefactos, resúmenes y caché de sesión entre tareas/agentes. | MVP (Fase 0.5) |
-| Detector de redundancia | Identificar lecturas o tareas equivalentes para reutilizar resultados y ahorrar tokens. | MVP (Fase 0.5) |
-| Métricas | Registrar duración, tokens reales reportados, aciertos de caché y trabajo evitado. | MVP (Fase 0.5) |
-| Adaptadores CLI | Implementar `Provider` para Codex CLI y Antigravity CLI como ejecutores intercambiables. | MVP (Fase 0.6) |
-| Dashboard interactivo | Visualizar agentes, tareas, permisos, contexto y consumo en tiempo real y en demo pública. | MVP (Fase 0.7) |
+| Contexto compartido | Compartir información compacta, versionada, aislada por ámbito y autorizada entre agentes y tareas. | Implementado (Fase 0.5-A) |
+| Detector de redundancia | Identificar lecturas, contexto duplicado o tareas equivalentes para reutilizar resultados. | MVP (Fase 0.5-B) |
+| Métricas | Registrar duración, tokens reales reportados, aciertos de reutilización y trabajo evitado. | MVP (Fase 0.5-B) |
+| Adaptadores CLI | Implementar `Provider` para Codex CLI y Antigravity CLI y contratos de intervención humana compatibles. | MVP (Fase 0.6) |
+| Dashboard interactivo | Visualizar agentes, tareas, permisos, contexto, bandeja local de intervención y métricas en tiempo real y en demo pública. | MVP (Fase 0.7; UI simulada en `dashboard/` y `demo/`) |
+| UAO Remote Control | Panel privado remoto autenticado y móvil para aprobar/rechazar solicitudes y supervisar agentes fuera de casa (separado de `demo/`). | Planificado (Fases 0.6–0.8; no bloqueante para 1.0-MVP) |
 | Persistencia / SQLite | Persistir tareas, resultados, contexto y auditoría entre reinicios. | Post-MVP |
 | Orquestador automático / MCP | Selección adaptativa de ejecutor y exposición mediante servidor MCP. | Post-MVP |
 
@@ -99,10 +102,12 @@ Componentes previstos:
 | `Agent` | `id`, `name`, `providerId`, `role`, `tier`, `enabled` | `role`: orchestrator/worker; `tier`: free/premium. |
 | `Provider` | `id`, `name`, `execute(task, agent, options?)` | Frontera única con APIs/CLIs externas; `options.signal` es un `AbortSignal` cooperativo opcional. |
 | `TaskResult` | `taskId`, `agentId`, `status`, `output`, `error`, `startedAt`, `finishedAt`, `usage?` | Resultado normalizado; `output`/`error` según estado. |
-| `Event` | `id`, `type`, `timestamp`, `taskId?`, `agentId?`, `payload` | Inmutable; `EventType` incluye `task.queued`; el éxito se emite como `task.succeeded`. |
+| `Event` | `id`, `type`, `timestamp`, `taskId?`, `agentId?`, `payload` | Inmutable; `EventType` incluye `task.queued` y eventos de contexto (`context.created`, `context.updated`, `context.invalidated`, `context.referenced`). |
 | `Subject` | `id`, `kind`, `agentId?`, `taskId?` | Identidad procedente de una frontera de confianza; nunca derivada del contenido de una tarea. |
-| `Action` | `string` validado | Acción solicitada, por ejemplo `task.create`, `task.read`, `task.list`, `result.read`, `agent.read`, `provider.read`, `event.subscribe`, `audit.read`. |
-| `Resource` | `type`, `id` | Recurso protegido (`task`, `agent`, `provider`, `result`, `policy`, `audit`, `event`, `system`). |
+| `Action` | `string` validado | Acción solicitada, por ejemplo `task.*`, `result.read`, `agent.*`, `provider.*`, `context.create/read/list/update/update-any/invalidate/invalidate-any/reference`, `event.subscribe`, `audit.read`. |
+| `Resource` | `type`, `id` | Recurso protegido (`task`, `agent`, `provider`, `result`, `policy`, `audit`, `event`, `system`, `context`). |
+| `ContextRecord` | `id`, `scopeId`, `kind`, `title`, `content`, `version`, `versionId`, `createdAt`, `ownerSubjectId`, `provenance`, `status`, `isCurrent`, `latestVersion`, `latestVersionId`, `previousVersionId?`, `references?`, `invalidatedAt?`, `invalidationReason?` | Instantánea congelada de una versión de contexto (`ContextKind` de 9 categorías y `ContextContent` discriminado `text`/`structured`/`reference`). |
+| `TaskContextReferenceStatus` | `taskId`, `scopeId`, `contextId`, `version`, `versionId`, `referencedAt`, `referencedBySubjectId`, `status`, `stale`, `latestVersion`, `latestVersionId` | Referencia inmutable de una tarea a una versión de contexto con estado de vigencia en vivo (`active`/`superseded`/`invalidated`). |
 | `Effect` | `"allow"` o `"deny"` | Efecto de política o decisión. |
 | `Policy` | `id`, `effect`, `subjects`, `actions`, `resources`, `description?` | Patrones con `*`; listas no vacías; identificadores únicos. |
 | `PermissionDecision` | `allowed`, `effect`, `reasonCode`, `reason`, `policyId?`, `subjectId`, `action`, `resource`, `evaluatedAt` | Decisión congelada y verificable; motivos `explicit-deny`, `explicit-allow` y `default-deny`. |
@@ -156,7 +161,16 @@ Detalles de funcionamiento actual:
 - **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
 - **Datos:** sin persistencia; resultados, tareas, auditoría e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-023).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-028).
+
+### 6.1 Contexto compartido (Fase 0.5-A)
+
+- **Encapsulación y API:** `SharedContextStore` es interno de `TaskEngine`. Las escrituras e integración pasan por métodos autorizados (`publishContext`, `updateContext`, `invalidateContext`, `referenceTaskContext`, `getTaskContextReferences`, `subscribeContext`) y las lecturas por la vista congelada `engine.contextStore` (`get`, `getVersion`, `getHistory`, `has`, `list`).
+- **Ámbitos estrictos:** todo elemento exige `scopeId` y `contextId` sin el carácter `:` (máximo 60 caracteres, excluyendo `"all"` y `"new"` como `contextId`), de modo que el identificador de recurso `context:<scopeId>:<contextId>` es inyectivo y las políticas por ámbito (`context:run-001:*`) no pueden cruzarse. No existe enumeración global entre ámbitos. Las referencias entre contextos y las referencias asociadas a una tarea exigen pertenecer al mismo `scopeId` (`ContextScopeMismatchError`).
+- **Versionado inmutable y vigencia:** las actualizaciones exigen `expectedVersion` (`ContextVersionConflictError` si no coincide), crean una nueva versión `v+1` con `previousVersionId` y nunca mutan versiones anteriores. La invalidación marca el elemento como `invalidated` conservando el historial e impidiendo actualizaciones o nuevas referencias posteriores (`ContextInvalidatedError`). Los fallos de validación son atómicos y no alteran el estado previo.
+- **Permisos y confidencialidad:** política deny-by-default sobre `PermissionEngine` separada de tareas y agentes. Se distinguen `context.create`, `context.read`, `context.list`, `context.update` (propietario), `context.update-any` (otros sujetos), `context.invalidate` (propietario), `context.invalidate-any` (otros sujetos), `context.reference` y `event.subscribe` sobre `event:context`. Sin `context.read`, las respuestas de escritura se proyectan redactadas y `ContextVersionConflictError` oculta `currentVersion`. En `PermissionAuditLog`, tanto `scopeId` como `contextId` se anonimizan mediante referencias opacas HMAC por instancia.
+- **Protección de datos y límites:** validación estricta de objetos planos sin accessors/claves prohibidas, clonado profundo inmutable, límites configurables (`maxContextEntries: 1000`, `maxContextVersionsPerEntry: 50`, `maxContextContentBytes: 32 KiB`, metadatos `8 KiB`) y rechazo previo al almacenamiento ante patrones conocidos de secretos o campos de credenciales (`apiKey`, `token`, `password`, etc.). Como límite conocido, la detección por patrones no sustituye el aislamiento de credenciales en el host ni detecta secretos opacos sin formato reconocible.
+- **Eventos estructurales y preparación para Dashboard / Fase 0.5-B:** `subscribeContext` emite `context.created`, `context.updated`, `context.invalidated` y `context.referenced` con metadatos estructurales (sin contenido, títulos ni metadatos privados), filtrados por `context.read` y `task.read`. Para la **Fase 0.5-B**, los campos `scopeId`, `kind`, `tags`, `provenance.sourceTaskId`, `references` y `TaskContextReferenceStatus` ofrecen los puntos de anclaje deterministas para detectar lecturas repetidas, trabajo equivalente y referencias obsoletas sin heurísticas prematuras. Para el **Dashboard (Fase 0.7)**, el futuro `CoreDataSource` (sobre `DashboardDataSource` en un host Node.js local) proyectará estos eventos y vistas sin modificar la interfaz visual actual ni debilitar `PermissionEngine`.
 
 ## 7. Evolución
 
@@ -167,6 +181,6 @@ Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008
 - **Dashboard y demo:** consumidor de eventos y frontera controlada sobre el núcleo, nunca fuente de verdad; la demo pública funcionará a coste 0 € sin secretos en cliente.
 - **Post-MVP:** persistencia SQLite, servidor MCP, concurrencia avanzada y proveedores adicionales (OpenCode, FreeLLMAPI y otros) quedan para fases posteriores al 31 de diciembre de 2026.
 
-## 8. Fuera de alcance actual (estado tras Fase 0.4-B)
+## 8. Fuera de alcance actual (estado tras Fase 0.5-A)
 
-A día de hoy siguen sin implementarse: contexto compartido, detección de trabajo redundante, métricas agregadas, adaptadores reales (Codex CLI, Antigravity CLI u otros), dashboard, demo web, persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).
+A día de hoy siguen sin implementarse: detección de trabajo redundante y métricas agregadas reales (Fase 0.5-B), adaptadores reales de Codex CLI y Antigravity CLI y contratos de intervención humana (Fase 0.6), conexión real del dashboard con `TaskEngine` y bandeja local de solicitudes (Fase 0.7), acceso remoto privado autenticado (**UAO Remote Control**, Fase 0.8), persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. El `dev-runner` interno (`tools/dev-runner/`) permanece temporalmente aparcado. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).
