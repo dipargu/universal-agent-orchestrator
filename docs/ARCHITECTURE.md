@@ -22,9 +22,9 @@ Objetivos de diseño:
 5. **Seguridad explícita.** Permisos, secretos y acciones externas se autorizan de forma deliberada.
 6. **Portabilidad.** Node.js y npm, sin scripts dependientes de shell.
 
-## 3. Estado actual de 0.5-A-R
+## 3. Estado actual de 0.5-B
 
-El núcleo en memoria, `MockProvider`, los permisos y el contexto compartido están implementados. En Windows pasan 166 pruebas del núcleo y 17 del dashboard en un proceso por comando. Los siete casos de [ADR-029](DECISIONS.md#adr-029) tienen regresiones permanentes. Falta revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) antes de autorizar 0.5-B.
+La revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) cerró los siete casos de ADR-029. La telemetría interna ya está implementada y espera revisión independiente ([ADR-032](DECISIONS.md#adr-032)).
 
 ```text
 src/
@@ -37,6 +37,7 @@ src/
 │   ├── event.ts           Event, EventType (incluye context.created/updated/invalidated/referenced)
 │   ├── permission.ts      Subject, Action, Resource (incluye "context"), Policy, PermissionDecision y auditoría
 │   ├── context.ts         ContextKind, ContextContent, ContextReference, ContextProvenance, ContextRecord, TaskContextReferenceStatus
+│   ├── telemetry.ts       RuntimeObservation, TaskTelemetry, AgentMetrics, ExecutionMetrics y ScopeTelemetry
 │   └── index.ts           Re-exportación type-only
 ├── core/
 │   ├── task-registry.ts        Registro interno de tareas (no exportado públicamente)
@@ -44,6 +45,7 @@ src/
 │   ├── agent-registry.ts       Registro interno de agentes (no exportado públicamente)
 │   ├── provider-registry.ts    Registro interno de proveedores (no exportado públicamente)
 │   ├── shared-context-store.ts Almacén interno versionado de contexto compartido (no exportado públicamente)
+│   ├── telemetry.ts            Hitos temporales acotados y agregación de ejecuciones autorizadas
 │   ├── permission-audit-log.ts Registro acotado interno de auditoría (no exportado públicamente)
 │   ├── registry-views.ts       Vistas de solo lectura autorizadas (incluye ProviderSummary, auditLog y ReadonlyContextStore)
 │   ├── permission-engine.ts    Motor determinista de permisos
@@ -59,7 +61,7 @@ src/
 └── index.ts               Punto de entrada público
 ```
 
-Regla de dependencias actual: `contracts` no importa nada fuera de `contracts`; `core` depende solo de `contracts`; `adapters` depende solo de `contracts`; `src/index.ts` re-exporta contratos, núcleo y adaptadores. Los registros mutables son internos del núcleo y no se re-exportan; el consumo externo usa las vistas de solo lectura y los métodos autorizados de `TaskEngine`.
+`contracts` solo importa tipos de contratos. El núcleo usa esos contratos y la biblioteca estándar. `MockProvider` comparte las validaciones y la identificación de simulaciones de `core/runtime.ts`. El punto de entrada público oculta los registros mutables y expone vistas de solo lectura y métodos autorizados de `TaskEngine`.
 
 ## 4. Arquitectura prevista
 
@@ -85,8 +87,8 @@ Componentes previstos:
 |---|---|---|
 | Motor de tareas | Crear, asignar, ejecutar, cancelar, aplicar timeouts y recuperar turnos atascados. | Implementado (0.4-B3) |
 | Permisos y auditoría | Autorizar mutaciones, lecturas, eventos y recuperación; registrar decisiones en memoria acotada. | Implementado (0.4-A, 0.4-B2 y 0.4-B3) |
-| Contexto compartido | Conservar versiones y referencias por ámbito. | 0.5-A-R pendiente de revisión |
-| Telemetría | Medir tiempos y consumo con procedencia y cobertura explícitas. | 0.5-B bloqueada |
+| Contexto compartido | Conservar versiones y referencias por ámbito. | 0.5-A-R aprobada |
+| Telemetría | Medir tiempos y consumo con procedencia y cobertura explícitas. | 0.5-B pendiente de revisión |
 | Detector de redundancia | Identificar trabajo equivalente y registrar decisiones de reutilización. | 0.5-C planificada |
 | Adaptadores CLI | Implementar `Provider` para Codex CLI y Antigravity CLI y contratos de intervención humana compatibles. | MVP (Fase 0.6) |
 | Dashboard interactivo | Visualizar agentes, tareas, permisos, contexto, bandeja local de intervención y métricas en tiempo real y en demo pública. | MVP (Fase 0.7; UI simulada en `dashboard/` y `demo/`) |
@@ -161,7 +163,7 @@ Detalles de funcionamiento actual:
 - **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
 - **Datos:** sin persistencia; resultados, tareas, auditoría e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-031).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-032).
 
 ### 6.1 Contexto compartido (Fase 0.5-A-R)
 
@@ -175,13 +177,33 @@ Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008
 - **Errores.** Sin lectura ni permiso sobre terceros, actualizar o invalidar un elemento ajeno o ausente produce la misma denegación para la acción `-any`, con el recurso solicitado y la decisión de política. Se protegen tipo, mensaje y propiedades observables frente a ese oráculo. Las marcas de evaluación varían y no se garantiza tiempo constante.
 - **Compromiso.** Se clonan y congelan datos planos, rechazando proxies y accesores antes de consultar colaboradores. El motor excluye escrituras de contexto anidadas durante la preparación. Tras validar permisos, respuesta, reloj e ID del evento, el almacén revalida la instantánea base y los límites. El cambio y el encolado se realizan en un tramo síncrono sin llamadas externas. Se libera la exclusión antes de entregar en orden. Un observador puede iniciar otra escritura. Una comprobación de entrega fallida o una excepción del observador solo afecta a esa entrega.
 
-### 6.2 Medición prevista y dependencias
+### 6.2 Telemetría interna y cobertura
 
-Actualmente, `TaskResult.usage?` admite `TokenUsage` con `inputTokens` y `outputTokens` enteros seguros no negativos. El motor valida los resultados y usa un reloj UTC inyectable. Una tarea cancelada puede seguir ocupando el turno mientras el proveedor termina. Estos datos no permiten inferir tiempo activo ni coste.
+**Fuentes.** Tras cada transición comprometida, `TaskEngine` registra el hito antes de entregar eventos. La invocación se mide después de los observadores de inicio, pues estos pueden cancelar la tarea. Se registra por separado la resolución o el rechazo de la promesa, incluso tras liberar manualmente una ejecución huérfana. Una respuesta tardía no vuelve a abrir el resultado ni le añade consumo. Los suscriptores reciben proyecciones y nunca alimentan el registro.
 
-En 0.5-B se prevé validar observaciones del motor, conservarlas en memoria con identidad y retención acotadas y calcular métricas solo sobre datos autorizados. Se distinguirán las observaciones, las declaraciones de proveedores, los cálculos, las simulaciones y los valores desconocidos. La suma de duraciones por agente y la unión de intervalos se calcularán por separado. Un intervalo sin evidencia de actividad seguirá siendo desconocido.
+**Consultas.** Las tres devuelven instantáneas congeladas. Se conserva la denegación predeterminada y prevalece cualquier denegación explícita de los permisos requeridos. `PermissionAuditLog` registra las comprobaciones de entrada con sus referencias opacas habituales. Los filtros internos se evalúan sin crear una entrada por elemento descartado.
 
-En 0.5-C, las versiones, la procedencia y `TaskContextReferenceStatus` permitirán fundamentar decisiones de reutilización. Los adaptadores reales de 0.6 deberán documentar la semántica de tokens, cuotas y costes. En 0.7, `CoreDataSource` consumirá vistas autorizadas con su procedencia y cobertura. La demo actual usa `SimulatedDataSource`.
+| Método de TaskEngine | Datos y permisos |
+|---|---|
+| `getTaskTelemetry(subject, taskId)` | Exige `telemetry.task` y `task.read` sobre la tarea y `result.read` sobre el resultado. Una tarea ausente o con asignación inaccesible devuelve `undefined`. Si hay asignación exige `telemetry.agent`, `agent.read` y `provider.read` en los recursos correspondientes. Solo incluye referencias con `context.read` y `telemetry.context` en el destino. |
+| `getExecutionMetrics(subject, taskIds)` | Exige `telemetry.aggregate` sobre `system:execution`, `task.list` y `agent.list` sobre sus colecciones. Acepta hasta 256 IDs, elimina duplicados y aplica las mismas restricciones de tarea, resultado, agente y proveedor antes de agrupar tareas asignadas. Omite las ausentes y restringidas incluso al calcular cobertura. `completed` cuenta tareas terminales, incluidas fallidas y canceladas. |
+| `getScopeTelemetry(subject, scopeId)` | Exige `telemetry.scope` y `context.list` sobre `context:<scopeId>:all`. Cuenta una publicación por elemento visible, una actualización por versión posterior y una invalidación por elemento invalidado. Cada elemento requiere `context.read` y `telemetry.context`. El límite es el de entradas del contexto. |
+
+El almacén de contexto comprometido conserva los hechos necesarios. Las referencias únicas se proyectan por tarea (hasta 64) con ámbito, elemento, versión y fecha. No se copian orígenes, texto, metadatos ni identidad personal. La consulta en un observador ve el cambio ya confirmado. Se evita añadir colaboradores o escrituras al compromiso de ADR-030.
+
+**Identidad y límites.** Hay una ejecución como máximo por tarea. La clave es el par tarea y fase (`created`, `queued`, `started`, `invoked`, `terminal`, `orphaned`, `settled`). Cada hito contiene fecha UTC, clase de actor y, si corresponde, motivo terminal cerrado. El orden de inserción prevalece sobre el de calendario. Una repetición idéntica no cambia nada. Ante contradicción se conserva el primer dato y se marca `conflict`. Los identificadores estructurales se validan y se excluyen patrones conocidos de credenciales.
+
+`maxTelemetryTasks` admite 1–10 000 tareas, 1 000 por defecto. Hasta siete hitos e identidades por tarea y un intervalo derivado por ejecución. Los intervalos de consulta son temporales. Se conservan las primeras tareas sin expulsión hasta destruir el motor. Al saturarse, las siguientes conservan estado y resultados canónicos y carecen de historial temporal. No se publican contadores globales de descartes. Un error de captura no revierte el estado ni bloquea la entrega. `coverage` indica la integridad de los hitos retenidos. La falta de registro, un fallo o una invocación sin resolución dan `incomplete`. Los totales temporales requieren intervalos completos para toda la selección visible. Una selección vacía o con tareas sin intervalo da tiempos desconocidos. La disponibilidad de cada recurso se expresa por separado.
+
+**Duraciones calculadas.** Los hitos de tarea usan el calendario UTC inyectable del registro, sujeto a las reglas de orden y respaldo del motor. Invocación, recuperación y resolución toman UTC del sistema. Solo se restan lecturas de `performance.now()` del mismo proceso, sustituibles en pruebas. Lecturas no finitas, negativas, regresivas o fuera del rango seguro invalidan la captura. No se corrige la suspensión de Windows ni se presupone que todo tiempo suspendido aparezca en el reloj. Los valores miden intervalos observados por el proceso.
+
+- `lifetimeMs` va desde la creación al cierre lógico. `queueMs` mide desde el encolado al inicio o cancelación en cola. `executionMs` va de la invocación a la resolución observada, incluido el drenaje. La espera de una promesa no prueba el estado físico de un proceso externo.
+- `summedExecutionMs` suma las ejecuciones, `elapsedExecutionMs` abarca del primer inicio al último fin e `occupiedMs` une los intervalos sin contar solapamientos ni huecos. Con intervalos sintéticos [0,10] y [5,15] dan 20, 15 y 15 respectivamente.
+- `activityMs` permanece en `unknown`. Tampoco se deducen pausas, inactividad ni espera distinta de la cola. Una acción `operator` solo identifica la clase del actor. Las pruebas usan datos locales sintéticos. Ningún intervalo acredita trabajo humano.
+
+**Recursos.** La asociación proviene de la tarea, el agente registrado y el proveedor seleccionado. Se valida la identidad de tarea y agente del resultado y se rechaza un `providerId` adicional contradictorio. `TaskResult.usage` admite solo `inputTokens` y `outputTokens` enteros seguros no negativos. Se suman por agente, con su único proveedor. El cero es válido. Ausencia o desbordamiento dan `unknown`. La instancia de `MockProvider` se reconoce por referencia débil interna, incluso con ID personalizado. `simulated` e `includesSimulations` señalan simulaciones. El resto del consumo es declarado, sin certificación externa. Los adaptadores de 0.6 deberán justificar la semántica de caché y razonamiento antes de sumar categorías, aportar fuentes para coste adicional confirmado (incluido cero) o estimado y distinguir cuota conocida, agotada y fecha de restablecimiento. Hoy coste y cuota siempre son `unknown`.
+
+**Extensiones.** En 0.5-C una referencia podrá vincularse con una decisión real de reutilización, equivalencia, omisión de lectura o no delegación. Cada decisión necesitará evidencia propia para distinguir trabajo evitado y ahorro estimado o medido. En 0.7 `CoreDataSource` podrá consumir `TaskTelemetry`, `ExecutionMetrics` y `ScopeTelemetry` preservando cobertura y procedencia. La demo sigue con `SimulatedDataSource`. Las consultas bastan por ahora, sin exportador ni interfaz de suscripción adicional.
 
 <a id="comunicaciones-fiables"></a>
 
@@ -246,7 +268,7 @@ Al perder conexión, marcar la copia local como antigua. Al volver, autenticar, 
 | Agente detenido, autorización tardía, sesión revocada o parámetros modificados | Rechazar la decisión sin generar efectos. |
 | Aceptación desde el móvil y rechazo desde el ordenador | Una decisión comprometida, un único consumo posible y respuesta coherente al segundo dispositivo. |
 
-En 0.5-B se reservará la distinción entre mensaje enviado, recibido, solicitud validada, decisión comprometida, retransmisión, duplicado descartado, operación iniciada, completada y resultado incierto. Solo se registrarán hechos observables cuando existan sus fuentes. Una retransmisión no suma trabajo ni vuelve a contabilizar tokens. UAO no genera actividad ni heartbeats artificiales.
+El transporte futuro distinguirá mensaje enviado, recibido, solicitud validada, decisión comprometida, retransmisión, duplicado descartado, operación iniciada, completada y resultado incierto. Solo se registrarán hechos observables cuando existan sus fuentes. Una retransmisión no suma trabajo ni vuelve a contabilizar tokens. UAO no genera actividad ni heartbeats artificiales.
 
 ## 7. Evolución
 
@@ -257,6 +279,6 @@ En 0.5-B se reservará la distinción entre mensaje enviado, recibido, solicitud
 - **Dashboard y demo:** consumidor de eventos y frontera controlada sobre el núcleo, nunca fuente de verdad; la demo pública funcionará a coste 0 € sin secretos en cliente.
 - **Post-MVP:** persistencia SQLite, servidor MCP, concurrencia avanzada y proveedores adicionales (OpenCode, FreeLLMAPI y otros) quedan para fases posteriores al 31 de diciembre de 2026.
 
-## 8. Fuera de alcance actual (estado tras Fase 0.5-A-R)
+## 8. Fuera de alcance actual (estado tras Fase 0.5-B)
 
-A día de hoy siguen sin implementarse: telemetría verificable (0.5-B), detección de trabajo redundante (0.5-C), adaptadores reales de Codex CLI y Antigravity CLI y contratos de intervención humana (Fase 0.6), conexión real del dashboard con `TaskEngine` y bandeja local de solicitudes (Fase 0.7), acceso remoto privado autenticado (**UAO Remote Control**, Fase 0.8), persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. El `dev-runner` interno (`tools/dev-runner/`) permanece temporalmente aparcado. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).
+Siguen pendientes la detección de trabajo redundante (0.5-C), los adaptadores reales de Codex CLI y Antigravity CLI y los contratos de intervención humana (0.6), la conexión real del dashboard y su bandeja local (0.7), UAO Remote Control (0.8), la estabilización y publicación, Skill Manager, persistencia/SQLite, MCP y scheduler avanzado. El `dev-runner` interno permanece aparcado. Véase la [hoja de ruta](ROADMAP.md).

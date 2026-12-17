@@ -100,16 +100,16 @@ Completado en **Fases 0.4-B4 a 0.4-B6 — Remediación de seguridad tras revisi�
 - Integración con `PermissionEngine`, `PermissionAuditLog` (referencias opacas por instancia para `scopeId`/`contextId`) y eventos estructurales filtrados (`context.created`, `context.updated`, `context.invalidated`, `context.referenced`), más vinculación determinista de tareas a versiones concretas (`referenceTaskContext`, `getTaskContextReferences`) con detección de obsolescencia (`stale`).
 - Validado en Windows con **141 pruebas del núcleo** en 35 suites (preservando las 129 previas + 12 pruebas nuevas en 6 suites).
 
-**0.5-A-R — Remediación del contexto compartido**. Implementada y pendiente de revisión independiente ([ADR-030](DECISIONS.md#adr-030)).
+**0.5-A-R — Remediación del contexto compartido**. La revisión independiente de Carbon aprobó las correcciones de [ADR-030](DECISIONS.md#adr-030) y desbloqueó 0.5-B. El cierre y los hallazgos aplazados constan en [ADR-032](DECISIONS.md#adr-032).
 
 - Filtrar procedencia, vínculos y errores. Impedir reentrada durante la preparación, conservar versiones únicas y rechazar enlaces nuevos a destinos invalidados.
 - Comprometer el cambio y su evento en memoria antes de notificar. Las 25 regresiones añadidas elevan el total a 166 pruebas del núcleo en 36 suites. Las 17 del dashboard se conservan.
 
-**0.5-B — Telemetría, consumo y eficiencia**. Bloqueada hasta revisar 0.5-A-R y recibir autorización expresa.
+**0.5-B — Telemetría, consumo y eficiencia**. Implementada en memoria, pendiente de revisión independiente.
 
-- Medir operaciones observables y consumo por tarea, agente y ámbito con procedencia, permisos, deduplicación y cobertura explícita. Distinguir duración de ejecución y actividad comprobada.
-- Separar declaraciones de proveedores, simulaciones y datos desconocidos. La interfaz seguirá usando datos simulados hasta 0.7.
-- Separar reintentos de transporte, decisiones comprometidas, operaciones y resultados inciertos. Contabilizar una sola vez cada consumo verificable.
+- Duraciones y consumo declarado por tarea y agente. Publicaciones, actualizaciones e invalidaciones por ámbito y referencias por tarea. La proyección aplica permisos antes de agregar.
+- La duración y la ocupación tienen cobertura explícita. El consumo simulado queda identificado. La actividad efectiva, el coste y la cuota siguen sin fuente. El dashboard seguirá simulado hasta 0.7.
+- Los futuros reintentos de transporte y decisiones remotas se distinguirán de las operaciones y del consumo conforme a ADR-031.
 
 **0.5-C — Detección de trabajo redundante**. Pendiente de autorización.
 
@@ -150,15 +150,7 @@ Entregables:
 
 > **Avance parcial en rama `feature/dashboard-design` (Fase 0.7 sigue planificada):** se ha implementado la interfaz oficial reutilizable (`dashboard/`), la demostración local autónoma (`demo/`) y su especificación (`docs/DASHBOARD.md`, ADR-027) operando sobre `SimulatedDataSource`. La Fase 0.7 **no está completada** hasta conectar el dashboard al motor real (`TaskEngine` / `PermissionEngine`), incorporar métricas reales de Fase 0.5 y publicar la demo verificada.
 
-### Fase 0.8 — Preparación del MVP y UAO Remote Control
-
-**Objetivo:** dejar el repositorio listo para evaluación pública y uso externo antes del 31 de diciembre de 2026, y planificar la incorporación progresiva de **UAO Remote Control** sin que el acceso remoto bloquee la publicación del primer MVP funcional.
-
-Entregables de lanzamiento del MVP (obligatorios para 1.0-MVP):
-
-- Selección de licencia open source (cerrar ADR-007) y limpieza de metadatos del paquete.
-- Revisión final de `README.md` con enlace a la demo pública, capturas reales y guía de inicio rápido.
-- Guía breve de instalación local y operación segura para Codex y Antigravity CLI.
+### Fase 0.8 — Acceso remoto seguro y recuperación
 
 Entregables planificados de **UAO Remote Control** en Fase 0.8 (opcionales para la primera publicación del MVP; no bloquean 1.0-MVP):
 
@@ -179,6 +171,17 @@ Entregables planificados de **UAO Remote Control** en Fase 0.8 (opcionales para 
 - La aprobación humana nunca permite eludir restricciones del proveedor, del sandbox ni del sistema de permisos de UAO, y utiliza únicamente mecanismos de integración oficialmente compatibles con cada proveedor.
 - Separación estricta entre el dashboard público de demostración (`demo/`) y el panel remoto privado.
 
+### Fase 0.9 — Estabilización y preparación del lanzamiento
+
+- Validación de estabilidad del MVP local y revisión final de seguridad.
+- Selección de licencia open source (cerrar ADR-007) y limpieza de metadatos del paquete.
+- Revisión final de `README.md` con enlace a la demo pública, capturas reales y guía de inicio rápido.
+- Guía breve de instalación local y operación segura para Codex y Antigravity CLI.
+
+### Fase 0.9.1 — Adelanto opcional de UAO Skill Manager
+
+Solo si el MVP ya funciona, están terminadas las capacidades esenciales, hay estabilidad suficiente y existe margen real sin retrasar la publicación. En otro caso se mantiene 1.1.
+
 ### Fase 1.0-MVP — Publicación open source para Hack Club Clanker
 
 **Criterio de salida del MVP:** repositorio público con licencia definida, demo web en línea, documentación alineada con el código y `build`/`typecheck`/`test` en verde. La disponibilidad del acceso remoto no es bloqueante para publicar el primer MVP funcional.
@@ -186,6 +189,10 @@ Entregables planificados de **UAO Remote Control** en Fase 0.8 (opcionales para 
 ---
 
 ## Futuro (Post-MVP — fuera del alcance del 31 de diciembre de 2026)
+
+**1.1 — UAO Skill Manager** (salvo adelanto a 0.9.1). Catálogo mantenido en el repositorio y posible asistente CLI, sin exigir interfaz gráfica. Recomendaciones por herramientas, proveedor y perfil de proyecto (programación general, frontend, backend, ciberseguridad defensiva, UI/UX, videojuegos, datos o automatización).
+
+La selección, instalación asistida y activación serán voluntarias y selectivas. Se prevén actualización controlada y desinstalación segura, con revisión de procedencia, versiones, licencias, scripts, dependencias, instrucciones maliciosas y cambios de permisos. Ninguna skill podrá ampliar autorizaciones por sí misma. Se podrá estudiar más adelante la recomendación dinámica según la tarea.
 
 Funcionalidades valiosas que se postergan deliberadamente para no poner en riesgo el MVP:
 

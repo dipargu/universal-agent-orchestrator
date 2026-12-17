@@ -1,3 +1,4 @@
+import { isProxy } from "node:util/types";
 import type {
   Action,
   Agent,
@@ -11,10 +12,12 @@ import type {
   ContextVersionId,
   ContextVersionStatus,
   Event,
+  ExecutionMetrics,
   IsoTimestamp,
   Provider,
   ProviderId,
   Resource,
+  ScopeTelemetry,
   Subject,
   SubjectId,
   SubjectKind,
@@ -25,6 +28,8 @@ import type {
   TaskResult,
   TaskResultStatus,
   TaskStatus,
+  TaskTelemetry,
+  TaskTerminationReason,
   TokenUsage,
 } from "../contracts/index.js";
 import { AgentRegistry } from "./agent-registry.js";
@@ -40,7 +45,7 @@ import {
   UnknownAgentError,
   UnknownProviderError,
 } from "./errors.js";
-import { cloneImmutable } from "./immutable.js";
+import { cloneImmutable, clonePlainInput } from "./immutable.js";
 import {
   PermissionAuditLog,
   assertValidMaxAuditEntries,
@@ -72,6 +77,7 @@ import {
   readClock,
   readOwnDataProperty,
   readSafeDataProperty,
+  simulatedProviders,
   systemClock,
   type Clock,
   type IdGenerator,
@@ -82,6 +88,7 @@ import {
   REDACTED_PLACEHOLDER,
   assertValidMaxErrorMessageLength,
   assertValidMaxOutputLength,
+  containsKnownSecret,
   createSanitizedTaskError,
   sanitizeOutput,
 } from "./sanitization.js";
@@ -101,6 +108,7 @@ import {
 } from "./shared-context-store.js";
 import { TaskRegistry, type TaskTransitionUpdate } from "./task-registry.js";
 import { canTransitionTaskStatus } from "./task-state-machine.js";
+import { aggregateExecutions, TelemetryLog } from "./telemetry.js";
 
 export const DEFAULT_EXECUTION_TIMEOUT_MS = 60_000;
 
@@ -127,14 +135,7 @@ export type TaskLifecycleEventType =
   | "task.failed"
   | "task.cancelled";
 
-export type TaskTerminationReason =
-  | "completed"
-  | "cancelled"
-  | "timeout"
-  | "provider_failure"
-  | "provider_error"
-  | "invalid_result"
-  | "internal_error";
+export type { TaskTerminationReason } from "../contracts/index.js";
 
 export interface TaskLifecycleEventPayload {
   readonly status: TaskStatus;
@@ -246,6 +247,7 @@ export interface TaskEngineOptions {
   readonly clock?: Clock;
   readonly idGenerator?: IdGenerator;
   readonly maxAuditEntries?: number;
+  readonly maxTelemetryTasks?: number;
   readonly executionTimeoutMs?: number;
   readonly maxOutputLength?: number;
   readonly maxErrorMessageLength?: number;
@@ -255,6 +257,7 @@ export interface TaskEngineOptions {
 }
 
 interface ActiveExecution {
+  readonly providerId: ProviderId;
   readonly taskId: TaskId;
   readonly agentId: AgentId;
   readonly startedAt: IsoTimestamp;
@@ -338,6 +341,19 @@ export function assertValidExecutionTimeoutMs(
   }
 }
 
+function telemetrySubject(subject: Subject): Subject {
+  try {
+    return normalizeSubject(clonePlainInput(subject, "Subject"));
+  } catch {
+    throw new TypeError("Invalid telemetry subject.");
+  }
+}
+
+function assertTelemetryTaskId(id: unknown): asserts id is TaskId {
+  assertValidIdentifier(id, "Task id");
+  if (containsKnownSecret(id)) throw new TypeError("Invalid telemetry task id.");
+}
+
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
     (typeof value === "object" || typeof value === "function") &&
@@ -389,6 +405,7 @@ export class TaskEngine {
 
   #permissions: PermissionEngine;
   #auditLog: PermissionAuditLog;
+  #telemetry: TelemetryLog;
   #clock: Clock;
   #idGenerator: IdGenerator;
   #executionTimeoutMs: number;
@@ -468,6 +485,7 @@ export class TaskEngine {
       );
     }
     this.#permissions = options.permissions;
+    this.#telemetry = new TelemetryLog(options.maxTelemetryTasks);
     this.#auditLog = new PermissionAuditLog(
       options.maxAuditEntries !== undefined
         ? { maxEntries: options.maxAuditEntries }
@@ -621,7 +639,7 @@ export class TaskEngine {
       metadataProp.present && metadataProp.valid
         ? metadataProp.value
         : undefined;
-    this.#authorize(
+    const caller = this.#authorize(
       subject,
       "task.create",
       {
@@ -639,6 +657,7 @@ export class TaskEngine {
         ? { metadata: metadata as Readonly<Record<string, unknown>> }
         : {}),
     });
+    this.#telemetry.observe(task.id, "created", task.createdAt, caller.kind);
     this.#emitTaskEvent("task.created", task, { status: "pending" });
     return task;
   }
@@ -689,6 +708,7 @@ export class TaskEngine {
     const queued = this.#applyTransition(taskId, "queued", {
       assignedAgentId: agent.id,
     });
+    this.#telemetry.observe(taskId, "queued", this.#tasks.getLastTimestamp(taskId), caller.kind);
     this.#emitTaskEvent("task.queued", queued, {
       status: "queued",
       previousStatus: "pending",
@@ -785,6 +805,7 @@ export class TaskEngine {
 
     const abortController = new AbortController();
     const execution: ActiveExecution = {
+      providerId: agent.providerId,
       taskId,
       agentId,
       startedAt,
@@ -798,6 +819,7 @@ export class TaskEngine {
       resolveLogical: undefined,
     };
     this.#activeExecution = execution;
+    this.#telemetry.observe(taskId, "started", this.#tasks.getLastTimestamp(taskId), caller.kind);
 
     try {
       this.#emitTaskEventSafe("task.started", runningTask, {
@@ -837,6 +859,7 @@ export class TaskEngine {
         execution.resolveLogical = resolve;
       });
 
+      this.#telemetry.observe(taskId, "invoked");
       const providerPromise = this.#invokeProvider(
         provider,
         runningTask,
@@ -899,6 +922,7 @@ export class TaskEngine {
     const cancelled = isRunningActive
       ? this.#applyTransitionSafe(taskId, "cancelled")
       : this.#applyTransition(taskId, "cancelled");
+    this.#telemetry.observe(taskId, "terminal", this.#tasks.getLastTimestamp(taskId), caller.kind, "cancelled");
 
     if (isRunningActive && this.#activeExecution !== undefined) {
       const execution = this.#activeExecution;
@@ -1004,6 +1028,7 @@ export class TaskEngine {
     this.#activeExecution = undefined;
     if (!execution.providerSettled) {
       this.#orphanedExecutions.add(execution);
+      this.#telemetry.observe(execution.taskId, "orphaned", undefined, caller.kind);
     }
 
     if (execution.logicalTermination === "cancelled") {
@@ -1026,6 +1051,95 @@ export class TaskEngine {
         : {}),
       orphanedExecutions: this.#orphanedExecutions.size,
     });
+  }
+
+  getTaskTelemetry(subject: Subject, taskId: TaskId): TaskTelemetry | undefined {
+    assertTelemetryTaskId(taskId);
+    const resource = { type: "task", id: taskId } as const;
+    const caller = this.#authorize(telemetrySubject(subject), "telemetry.task", resource, "entity");
+    this.#authorize(caller, "task.read", resource, "entity");
+    this.#authorize(caller, "result.read", { type: "result", id: taskId }, "entity");
+    return this.#projectTelemetry(caller, taskId, true)?.metrics;
+  }
+
+  getExecutionMetrics(subject: Subject, taskIds: readonly TaskId[]): ExecutionMetrics {
+    const caller = this.#authorize(
+      telemetrySubject(subject), "telemetry.aggregate", { type: "system", id: "execution" }, "singleton",
+    );
+    this.#authorize(caller, "task.list", { type: "task", id: "all" }, "collection");
+    this.#authorize(caller, "agent.list", { type: "agent", id: "all" }, "collection");
+    if (isProxy(taskIds) || !Array.isArray(taskIds) || taskIds.length > 256) {
+      throw new TypeError("Expected at most 256 task IDs.");
+    }
+    const { ids } = clonePlainInput({ ids: taskIds }, "Telemetry query");
+    const rows = [];
+    for (const id of new Set(ids)) {
+      assertTelemetryTaskId(id);
+      if (!this.#isAllowed(caller, "telemetry.task", { type: "task", id }) ||
+          !this.#canReadTask(caller, id) || !this.#canReadResult(caller, id)) continue;
+      const row = this.#projectTelemetry(caller, id, false);
+      if (row?.metrics.agentId !== undefined) rows.push(row);
+    }
+    return aggregateExecutions(rows);
+  }
+
+  getScopeTelemetry(subject: Subject, scopeId: ContextScopeId): ScopeTelemetry {
+    assertValidContextScopeId(scopeId);
+    const resource = { type: "context", id: `${scopeId}:all` } as const;
+    const caller = this.#authorize(telemetrySubject(subject), "telemetry.scope", resource, "collection");
+    this.#authorize(caller, "context.list", resource, "collection");
+    let published = 0;
+    let updated = 0;
+    let invalidated = 0;
+    // Each committed version after the first represents one update.
+    for (const record of this.#contextStore.listByScope(scopeId)) {
+      if (!this.#canMeasureContext(caller, scopeId, record.id)) continue;
+      published++;
+      updated += record.latestVersion - 1;
+      if (record.invalidatedAt !== undefined) invalidated++;
+    }
+    return Object.freeze({ scopeId, published, updated, invalidated });
+  }
+
+  #canMeasureContext(caller: Subject, scopeId: ContextScopeId, contextId: ContextId): boolean {
+    return this.#canReadContext(caller, scopeId, contextId) &&
+      this.#isAllowed(caller, "telemetry.context", {
+        type: "context", id: toContextResourceId(scopeId, contextId),
+      });
+  }
+
+  #projectTelemetry(caller: Subject, taskId: TaskId, includeReferences: boolean) {
+    const task = this.#tasks.get(taskId);
+    if (!task) return undefined;
+    const agentId = task.assignedAgentId;
+    const agent = agentId === undefined ? undefined : this.#agents.get(agentId);
+    if (agentId !== undefined && (!agent || containsKnownSecret(agentId) ||
+        containsKnownSecret(agent.providerId) || !this.#canReadAgent(caller, agentId) ||
+        !this.#isAllowed(caller, "telemetry.agent", { type: "agent", id: agentId }) ||
+        !this.#canReadProvider(caller, agent.providerId))) return undefined;
+
+    const references = includeReferences ? this.#contextStore.getTaskReferences(taskId)
+      .filter(ref => this.#canMeasureContext(caller, ref.scopeId, ref.contextId))
+      .map(({ scopeId, contextId, version, versionId, referencedAt }) =>
+        Object.freeze({ scopeId, contextId, version, versionId, referencedAt })) : [];
+    if (task !== this.#tasks.get(taskId)) return undefined;
+    const provider = agent && this.#providers.get(agent.providerId);
+    const simulated = provider !== undefined && simulatedProviders.has(provider);
+    const usage = this.#results.get(taskId)?.usage;
+    const { timing, interval } = this.#telemetry.snapshot(taskId);
+    const metrics: TaskTelemetry = Object.freeze({
+      taskId, status: task.status,
+      ...(agent ? { agentId: agent.id, providerId: agent.providerId } : {}),
+      simulated,
+      ...timing,
+      references: Object.freeze(references),
+      activityMs: "unknown",
+      usage: usage ?? "unknown",
+      usageSource: !usage ? "unknown" : simulated ? "simulated" : "declared",
+      cost: "unknown",
+      quota: "unknown",
+    });
+    return { metrics, interval };
   }
 
   getTask(subject: Subject, taskId: TaskId): Task | undefined {
@@ -1492,6 +1606,7 @@ export class TaskEngine {
   ): void {
     this.#clearExecutionTimers(execution);
     execution.providerSettled = true;
+    this.#telemetry.observe(execution.taskId, "settled");
     this.#orphanedExecutions.delete(execution);
     this.#releaseSlotIfActive(execution);
 
@@ -1543,6 +1658,7 @@ export class TaskEngine {
             outcome.value,
             execution.taskId,
             execution.agentId,
+            execution.providerId,
             execution.startedAt,
           );
 
@@ -1692,6 +1808,7 @@ export class TaskEngine {
     );
     this.#results.set(taskId, result);
 
+    this.#telemetry.observe(taskId, "terminal", this.#tasks.getLastTimestamp(taskId), "system", reason);
     const payload: TaskLifecycleEventPayload = {
       status: result.status,
       previousStatus: "running",
@@ -1781,6 +1898,7 @@ export class TaskEngine {
     raw: unknown,
     taskId: TaskId,
     agentId: AgentId,
+    providerId: ProviderId,
     startedAt: IsoTimestamp,
   ): NormalizedProviderOutcome {
     const invalid = (): NormalizedProviderOutcome => ({
@@ -1800,7 +1918,9 @@ export class TaskEngine {
 
       const rawTaskId = readOwnDataProperty(raw, "taskId");
       const rawAgentId = readOwnDataProperty(raw, "agentId");
+      const rawProviderId = readOwnDataProperty(raw, "providerId");
       if (
+        (rawProviderId.present && (!rawProviderId.valid || rawProviderId.value !== providerId)) ||
         !rawTaskId.present ||
         !rawTaskId.valid ||
         rawTaskId.value !== taskId ||

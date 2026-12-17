@@ -651,3 +651,24 @@ Una respuesta puede perderse después de aceptar una orden y una petición puede
 En 0.6 la primera decisión válida comprometida resolverá la solicitud de forma atómica. Su consumo será único dentro del estado controlado por UAO. En 0.7 la bandeja local distinguirá confirmación, autorización y ejecución. El panel privado requerirá autenticación y permisos incluso en loopback. En 0.8 el control remoto añadirá transporte seguro, revocación, protección contra replay y reconciliación. Se adelanta como requisito condicionado a los efectos remotos un registro mínimo duradero que impida reutilizar aprobaciones tras reiniciar. Sin él se mantendrán bloqueados esos efectos. La persistencia general seguirá en Post-MVP.
 
 No se promete ejecución exactamente una vez en proveedores externos. La incertidumbre sin evidencia de reconciliación impide el reintento automático. La publicación del primer MVP local seguro puede continuar sin acceso remoto. Véanse el [diseño y los casos de aceptación pendientes](ARCHITECTURE.md#comunicaciones-fiables).
+
+<a id="adr-032"></a>
+
+## ADR-032 — Cierre de 0.5-A-R y telemetría interna de 0.5-B
+
+**17 de diciembre de 2026 · GO independiente de 0.5-A-R · 0.5-B implementada y pendiente de revisión independiente**
+
+Según la revisión independiente de Gemini 4 Carbon High comunicada por el propietario, los siete defectos de ADR-029 se resolvieron dentro del alcance auditado. Carbon validó el aislamiento predeterminado de Node con 166 pruebas del núcleo y 17 del dashboard, sin bloqueantes ni hallazgos importantes pendientes. El GO y la autorización del propietario desbloquearon 0.5-B. Se conserva el NO-GO histórico. En el entorno de esta intervención volvió a aparecer `spawn EPERM` con el aislamiento predeterminado. Se usó temporalmente `NODE_OPTIONS=--test-isolation=none` para las pruebas, sin cambios permanentes.
+
+F-01 (diagnósticos de `clonePlainInput`) queda opcional y F-02 (retención conjunta de tareas, mapas y referencias) queda para la política de persistencia Post-MVP. Ninguna bloquea esta fase. Se mantiene F-03 como requisito de confianza. Los adaptadores futuros construirán `Subject` desde una sesión autenticada y nunca desde JSON del cliente.
+
+### Decisión
+
+1. Capturar en `TaskEngine` las transiciones comprometidas, la invocación, la recuperación y la resolución observada del proveedor. Reutilizar registros, resultados validados y contexto versionado para las demás medidas. Las proyecciones de suscriptores son parciales y el registro de permisos tiene otra finalidad.
+2. Conservar en memoria una identidad por tarea y fase. Ante duplicados conservar el primer hecho, señalar contradicciones y cerrar la admisión al alcanzar el límite. Aislar los fallos de captura y declarar cobertura incompleta. No se garantiza persistencia ni ejecución única fuera de la instancia. Si se admiten varios intentos por tarea hará falta una identidad por intento. Se mantiene la separación de ADR-031 entre solicitud, autorización y efecto.
+3. Medir duración con reloj monotónico y presentar fechas UTC. Distinguir cierre lógico, drenaje y ejecución huérfana. Calcular suma, lapso y unión de ocupación por separado. Sin evidencia, la actividad efectiva sigue desconocida. Las declaraciones de uso proceden del resultado normalizado y las simulaciones conservan su identificación. Se prohíbe inferir horas humanas o alimentar servicios de seguimiento externos.
+4. Autorizar cada consulta, filtrar antes de agregar y exponer únicamente datos estructurales congelados. Las métricas se limitan a la selección visible. Se descartan por ahora una segunda copia del historial de contexto, un bus de consumidores y métricas de ahorro sin evidencia. Véanse [permisos, límites y garantías](ARCHITECTURE.md#62-telemetría-interna-y-cobertura).
+
+### Decisión de planificación del propietario
+
+UAO Skill Manager queda para 1.1 tras publicar el MVP, con adelanto opcional a 0.9.1 solo si el MVP es funcional, estable, completo en lo esencial y hay margen real sin retrasos. El catálogo y la posible CLI requerirán revisión de procedencia, licencias, dependencias, instrucciones y permisos, con selección voluntaria y sin ampliación unilateral de privilegios. Esta decisión no autoriza implementación ni instalación.

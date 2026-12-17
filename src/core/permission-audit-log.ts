@@ -148,6 +148,13 @@ const AUDIT_ACTION_SPECS: ReadonlyMap<Action, AuditActionSpec> = new Map<
     },
   ],
   ["result.read", { category: "read", resourceType: "result", kind: "entity" }],
+  ["telemetry.task", { category: "read", resourceType: "task", kind: "entity" }],
+  ["telemetry.agent", { category: "read", resourceType: "agent", kind: "entity" }],
+  ["telemetry.context", { category: "read", resourceType: "context", kind: "entity" }],
+  ["telemetry.scope", { category: "list", resourceType: "context", kind: "scoped-collection" }],
+  ["telemetry.aggregate", {
+    category: "read", resourceType: "system", kind: "singleton", fixedResourceIds: ["execution"],
+  }],
   [
     "context.create",
     { category: "mutate", resourceType: "context", kind: "entity" },
