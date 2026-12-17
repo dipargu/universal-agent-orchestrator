@@ -1,3 +1,5 @@
+import { isProxy } from "node:util/types";
+
 import { assertPlainObject, isForbiddenKey } from "./runtime.js";
 
 export const MAX_IMMUTABLE_DEPTH = 32;
@@ -6,6 +8,7 @@ const MAX_IMMUTABLE_NODES = 10_000;
 
 interface CloneBudget {
   nodes: number;
+  readonly strict?: boolean;
 }
 
 // Deep-clone and freeze plain data while rejecting accessors, symbols, cycles, and forbidden keys.
@@ -37,6 +40,9 @@ function cloneValue(
     );
   }
 
+  if (budget.strict && isProxy(value)) {
+    throw new TypeError("Proxies are not plain data.");
+  }
   if (ancestors.has(value)) {
     throw new TypeError("Circular reference detected in immutable data.");
   }
@@ -60,15 +66,21 @@ function cloneValue(
       if (Object.getOwnPropertySymbols(value).length > 0) {
         throw new TypeError("Symbol keys are not allowed in immutable data.");
       }
-      for (const key of Object.getOwnPropertyNames(value)) {
+      const keys = Object.getOwnPropertyNames(value);
+      if (
+        budget.strict &&
+        (Object.getPrototypeOf(value) !== Array.prototype ||
+          keys.length !== value.length + 1 ||
+          keys.some((key, index) => index < value.length && key !== String(index)))
+      ) {
+        throw new TypeError("Expected a dense plain array.");
+      }
+      for (const key of keys) {
         if (isForbiddenKey(key)) {
           throw new TypeError(`Forbidden key in immutable data: ${key}`);
         }
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
-        if (
-          descriptor !== undefined &&
-          (descriptor.get !== undefined || descriptor.set !== undefined)
-        ) {
+        if (descriptor !== undefined && !("value" in descriptor)) {
           throw new TypeError(
             `Accessor property is not allowed in immutable data: ${key}`,
           );
@@ -113,12 +125,13 @@ function cloneValue(
       if (descriptor === undefined) {
         continue;
       }
-      if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      if (!("value" in descriptor)) {
         throw new TypeError(
           `Accessor property is not allowed in immutable data: ${key}`,
         );
       }
       if (!descriptor.enumerable) {
+        if (budget.strict) throw new TypeError("Expected enumerable data.");
         continue;
       }
       Object.defineProperty(copy, key, {
@@ -138,6 +151,17 @@ function cloneValue(
 /** Returns a deeply frozen copy of validated plain data. */
 export function cloneImmutable<T>(value: T): T {
   return cloneValue(value, new Set<object>(), 0, { nodes: 0 }) as T;
+}
+
+// Snapshot untrusted inputs before invoking collaborators. Never echo user keys.
+export function clonePlainInput<T>(value: T, label: string): T {
+  try {
+    const copy = cloneValue(value, new Set(), 0, { nodes: 0, strict: true });
+    assertPlainObject(copy, label);
+    return copy as T;
+  } catch {
+    throw new TypeError(`${label} must contain only plain data properties.`);
+  }
 }
 
 export function cloneMetadata(

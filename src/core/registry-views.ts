@@ -296,7 +296,17 @@ export function toReadonlyPermissionAuditLog(
 export function toReadonlyContextStore(
   store: SharedContextStore,
   authorizer: ReadAuthorizer,
+  project: (caller: Subject, record: ContextRecord) => ContextRecord,
 ): ReadonlyContextStore {
+  function authorizeRead(subject: Subject, scopeId: ContextScopeId, contextId: ContextId) {
+    return authorizer.authorize(
+      subject,
+      "context.read",
+      { type: "context", id: toContextResourceId(scopeId, contextId) },
+      "entity",
+    );
+  }
+
   return Object.freeze({
     get: (
       subject: Subject,
@@ -305,16 +315,9 @@ export function toReadonlyContextStore(
     ): ContextRecord | undefined => {
       assertValidContextScopeId(scopeId, "Context scopeId");
       assertValidContextId(contextId, "Context id");
-      authorizer.authorize(
-        subject,
-        "context.read",
-        {
-          type: "context",
-          id: toContextResourceId(scopeId, contextId),
-        },
-        "entity",
-      );
-      return store.get(scopeId, contextId);
+      const caller = authorizeRead(subject, scopeId, contextId);
+      const record = store.get(scopeId, contextId);
+      return record && project(caller, record);
     },
     getVersion: (
       subject: Subject,
@@ -325,16 +328,9 @@ export function toReadonlyContextStore(
       assertValidContextScopeId(scopeId, "Context scopeId");
       assertValidContextId(contextId, "Context id");
       assertValidContextVersion(version, "Context version");
-      authorizer.authorize(
-        subject,
-        "context.read",
-        {
-          type: "context",
-          id: toContextResourceId(scopeId, contextId),
-        },
-        "entity",
-      );
-      return store.getVersion(scopeId, contextId, version);
+      const caller = authorizeRead(subject, scopeId, contextId);
+      const record = store.getVersion(scopeId, contextId, version);
+      return record && project(caller, record);
     },
     getHistory: (
       subject: Subject,
@@ -343,16 +339,9 @@ export function toReadonlyContextStore(
     ): readonly ContextRecord[] | undefined => {
       assertValidContextScopeId(scopeId, "Context scopeId");
       assertValidContextId(contextId, "Context id");
-      authorizer.authorize(
-        subject,
-        "context.read",
-        {
-          type: "context",
-          id: toContextResourceId(scopeId, contextId),
-        },
-        "entity",
-      );
-      return store.getHistory(scopeId, contextId);
+      const caller = authorizeRead(subject, scopeId, contextId);
+      const history = store.getHistory(scopeId, contextId);
+      return history && Object.freeze(history.map((record) => project(caller, record)));
     },
     has: (
       subject: Subject,
@@ -361,15 +350,7 @@ export function toReadonlyContextStore(
     ): boolean => {
       assertValidContextScopeId(scopeId, "Context scopeId");
       assertValidContextId(contextId, "Context id");
-      authorizer.authorize(
-        subject,
-        "context.read",
-        {
-          type: "context",
-          id: toContextResourceId(scopeId, contextId),
-        },
-        "entity",
-      );
+      authorizeRead(subject, scopeId, contextId);
       return store.has(scopeId, contextId);
     },
     list: (
@@ -378,7 +359,7 @@ export function toReadonlyContextStore(
       filter?: ContextListFilter,
     ): readonly ContextRecord[] => {
       assertValidContextScopeId(scopeId, "Context scopeId");
-      const normalizedFilter = normalizeContextListFilter(filter);
+      const { kind, status, tag, sourceTaskId } = normalizeContextListFilter(filter) ?? {};
       const caller = authorizer.authorize(
         subject,
         "context.list",
@@ -388,16 +369,21 @@ export function toReadonlyContextStore(
         },
         "collection",
       );
-      return Object.freeze(
-        store
-          .listByScope(scopeId, normalizedFilter)
-          .filter((record) =>
-            authorizer.isAllowed(caller, "context.read", {
-              type: "context",
-              id: toContextResourceId(scopeId, record.id),
-            }),
-          ),
-      );
+      // Apply provenance filters only to fields this reader can see.
+      const records: ContextRecord[] = [];
+      for (const record of store.listByScope(scopeId)) {
+        if (!authorizer.isAllowed(caller, "context.read", {
+          type: "context",
+          id: toContextResourceId(scopeId, record.id),
+        })) continue;
+        const visible = project(caller, record);
+        if (kind !== undefined && visible.kind !== kind) continue;
+        if (status !== undefined && visible.status !== status) continue;
+        if (tag !== undefined && !visible.provenance.tags?.includes(tag)) continue;
+        if (sourceTaskId !== undefined && visible.provenance.sourceTaskId !== sourceTaskId) continue;
+        records.push(visible);
+      }
+      return Object.freeze(records);
     },
   });
 }

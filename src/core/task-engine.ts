@@ -87,6 +87,7 @@ import {
 } from "./sanitization.js";
 import {
   SharedContextStore,
+  assertContextTaskId,
   assertValidContextId,
   assertValidContextScopeId,
   assertValidContextVersion,
@@ -94,6 +95,7 @@ import {
   assertValidMaxContextEntries,
   assertValidMaxContextVersionsPerEntry,
   normalizeContextReferenceInputs,
+  snapshotContextInput,
   toContextResourceId,
   type ContextReferenceInput,
 } from "./shared-context-store.js";
@@ -408,6 +410,7 @@ export class TaskEngine {
   #fallbackEventSequence = 0;
   #emitting = false;
   #emittingContext = false;
+  #writingContext = false;
 
   constructor(options: TaskEngineOptions) {
     assertSafePlainObject(options, "TaskEngine options");
@@ -522,6 +525,7 @@ export class TaskEngine {
     this.contextStore = toReadonlyContextStore(
       this.#contextStore,
       readAuthorizer,
+      (caller, record) => this.#projectContextLinks(caller, record),
     );
   }
 
@@ -1049,349 +1053,66 @@ export class TaskEngine {
     subject: Subject,
     request: PublishContextRequest,
   ): ContextRecord {
-    assertSafePlainObject(request, "PublishContextRequest");
-    const rawRequest = request as unknown as Record<string, unknown>;
-    for (const key of Object.getOwnPropertyNames(rawRequest)) {
-      if (!ALLOWED_PUBLISH_CONTEXT_KEYS.has(key)) {
-        throw new TypeError(
-          `PublishContextRequest contains unexpected property: ${key}`,
-        );
-      }
-    }
-
-    const idProp = readOwnDataProperty(rawRequest, "id");
-    const scopeProp = readOwnDataProperty(rawRequest, "scopeId");
-    const kindProp = readOwnDataProperty(rawRequest, "kind");
-    const titleProp = readOwnDataProperty(rawRequest, "title");
-    const contentProp = readOwnDataProperty(rawRequest, "content");
-    const sourceTaskProp = readOwnDataProperty(rawRequest, "sourceTaskId");
-    const sourceProp = readOwnDataProperty(rawRequest, "source");
-    const tagsProp = readOwnDataProperty(rawRequest, "tags");
-    const metadataProp = readOwnDataProperty(rawRequest, "metadata");
-    const referencesProp = readOwnDataProperty(rawRequest, "references");
-
-    const explicitId =
-      idProp.present && idProp.valid ? idProp.value : undefined;
-    const scopeId =
-      scopeProp.present && scopeProp.valid ? scopeProp.value : undefined;
-    assertValidContextScopeId(scopeId, "Context scopeId");
-    if (explicitId !== undefined) {
-      assertValidContextId(explicitId, "Context id");
-    }
-
-    const sourceTaskId =
-      sourceTaskProp.present && sourceTaskProp.valid
-        ? sourceTaskProp.value
-        : undefined;
-    if (sourceTaskId !== undefined) {
-      assertValidIdentifier(sourceTaskId, "Context sourceTaskId");
-    }
-
-    const rawReferences =
-      referencesProp.present && referencesProp.valid
-        ? referencesProp.value
-        : undefined;
-    const normalizedReferences = normalizeContextReferenceInputs(
-      rawReferences,
-      scopeId,
-    );
-
-    const caller = this.#authorize(
-      subject,
-      "context.create",
-      {
-        type: "context",
-        id: `${scopeId}:${explicitId ?? "new"}`,
-      },
-      "entity",
-    );
-
-    if (sourceTaskId !== undefined) {
-      this.#authorize(
-        caller,
-        "task.read",
-        { type: "task", id: sourceTaskId },
+    return this.#writeContext(() => {
+      const input = snapshotContextInput(request, ALLOWED_PUBLISH_CONTEXT_KEYS, "PublishContextRequest");
+      const { id, scopeId } = input;
+      assertValidContextScopeId(scopeId, "Context scopeId");
+      if (id !== undefined) assertValidContextId(id, "Context id");
+      const caller = this.#authorize(
+        subject,
+        "context.create",
+        { type: "context", id: `${scopeId}:${id ?? "new"}` },
         "entity",
       );
-      this.#requireTask(sourceTaskId);
-    }
-
-    if (normalizedReferences !== undefined) {
-      for (const ref of normalizedReferences) {
-        this.#authorize(
-          caller,
-          "context.read",
-          {
-            type: "context",
-            id: toContextResourceId(ref.scopeId, ref.contextId),
-          },
-          "entity",
-        );
-      }
-    }
-
-    const record = this.#contextStore.create({
-      ...(explicitId !== undefined ? { id: explicitId } : {}),
-      scopeId,
-      kind: (kindProp.present && kindProp.valid
-        ? kindProp.value
-        : undefined) as ContextKind,
-      title: (titleProp.present && titleProp.valid
-        ? titleProp.value
-        : undefined) as string,
-      content: (contentProp.present && contentProp.valid
-        ? contentProp.value
-        : undefined) as ContextContent,
-      actor: caller,
-      ...(sourceTaskId !== undefined ? { sourceTaskId } : {}),
-      ...(sourceProp.present &&
-      sourceProp.valid &&
-      sourceProp.value !== undefined
-        ? { source: sourceProp.value as string }
-        : {}),
-      ...(tagsProp.present && tagsProp.valid && tagsProp.value !== undefined
-        ? { tags: tagsProp.value as readonly string[] }
-        : {}),
-      ...(metadataProp.present &&
-      metadataProp.valid &&
-      metadataProp.value !== undefined
-        ? { metadata: metadataProp.value as Readonly<Record<string, unknown>> }
-        : {}),
-      ...(normalizedReferences !== undefined
-        ? { references: normalizedReferences }
-        : {}),
+      const links = this.#authorizeContextLinks(caller, scopeId, input);
+      const change = this.#contextStore.prepareCreate({ ...input, ...links, actor: caller });
+      return this.#commitContextRecord("context.created", change, caller);
     });
-
-    this.#emitContextEvent("context.created", record, caller);
-    return this.#projectContextForCaller(caller, record);
   }
 
-  /**
-   * Appends a new version of an existing context item using optimistic version checking.
-   * Modifying another subject's context requires `context.update-any`.
-   * Redacts the returned record and conflict details if the caller lacks `context.read`.
-   */
+  /** Appends a version only if the expected version is still current. */
   updateContext(
     subject: Subject,
     scopeId: ContextScopeId,
     contextId: ContextId,
     request: UpdateContextRequest,
   ): ContextRecord {
-    assertValidContextScopeId(scopeId, "Context scopeId");
-    assertValidContextId(contextId, "Context id");
-    assertSafePlainObject(request, "UpdateContextRequest");
-    const rawRequest = request as unknown as Record<string, unknown>;
-    for (const key of Object.getOwnPropertyNames(rawRequest)) {
-      if (!ALLOWED_UPDATE_CONTEXT_KEYS.has(key)) {
-        throw new TypeError(
-          `UpdateContextRequest contains unexpected property: ${key}`,
-        );
-      }
-    }
-
-    const expectedVersionProp = readOwnDataProperty(
-      rawRequest,
-      "expectedVersion",
-    );
-    const titleProp = readOwnDataProperty(rawRequest, "title");
-    const contentProp = readOwnDataProperty(rawRequest, "content");
-    const sourceTaskProp = readOwnDataProperty(rawRequest, "sourceTaskId");
-    const sourceProp = readOwnDataProperty(rawRequest, "source");
-    const tagsProp = readOwnDataProperty(rawRequest, "tags");
-    const metadataProp = readOwnDataProperty(rawRequest, "metadata");
-    const referencesProp = readOwnDataProperty(rawRequest, "references");
-
-    const expectedVersion =
-      expectedVersionProp.present && expectedVersionProp.valid
-        ? expectedVersionProp.value
-        : undefined;
-    assertValidContextVersion(expectedVersion, "Context expectedVersion");
-
-    const sourceTaskId =
-      sourceTaskProp.present && sourceTaskProp.valid
-        ? sourceTaskProp.value
-        : undefined;
-    if (sourceTaskId !== undefined) {
-      assertValidIdentifier(sourceTaskId, "Context sourceTaskId");
-    }
-
-    const rawReferences =
-      referencesProp.present && referencesProp.valid
-        ? referencesProp.value
-        : undefined;
-    const normalizedReferences = normalizeContextReferenceInputs(
-      rawReferences,
-      scopeId,
-    );
-
-    const resourceId = toContextResourceId(scopeId, contextId);
-    const caller = this.#authorize(
-      subject,
-      "context.update",
-      { type: "context", id: resourceId },
-      "entity",
-    );
-
-    const ownerSubjectId = this.#contextStore.getOwnerSubjectId(
-      scopeId,
-      contextId,
-    );
-    if (ownerSubjectId === undefined) {
-      throw new ContextNotFoundError(scopeId, contextId);
-    }
-    if (ownerSubjectId !== caller.id) {
-      this.#authorize(
-        caller,
-        "context.update-any",
-        { type: "context", id: resourceId },
-        "entity",
-      );
-    }
-
-    if (sourceTaskId !== undefined) {
-      this.#authorize(
-        caller,
-        "task.read",
-        { type: "task", id: sourceTaskId },
-        "entity",
-      );
-      this.#requireTask(sourceTaskId);
-    }
-
-    if (normalizedReferences !== undefined) {
-      for (const ref of normalizedReferences) {
-        this.#authorize(
-          caller,
-          "context.read",
-          {
-            type: "context",
-            id: toContextResourceId(ref.scopeId, ref.contextId),
-          },
-          "entity",
-        );
-      }
-    }
-
-    const canRead = this.#canReadContext(caller, scopeId, contextId);
-    const updated = this.#contextStore.update(scopeId, contextId, {
-      expectedVersion,
-      ...(titleProp.present && titleProp.valid && titleProp.value !== undefined
-        ? { title: titleProp.value as string }
-        : {}),
-      content: (contentProp.present && contentProp.valid
-        ? contentProp.value
-        : undefined) as ContextContent,
-      actor: caller,
-      ...(sourceTaskId !== undefined ? { sourceTaskId } : {}),
-      ...(sourceProp.present &&
-      sourceProp.valid &&
-      sourceProp.value !== undefined
-        ? { source: sourceProp.value as string }
-        : {}),
-      ...(tagsProp.present && tagsProp.valid && tagsProp.value !== undefined
-        ? { tags: tagsProp.value as readonly string[] }
-        : {}),
-      ...(metadataProp.present &&
-      metadataProp.valid &&
-      metadataProp.value !== undefined
-        ? { metadata: metadataProp.value as Readonly<Record<string, unknown>> }
-        : {}),
-      ...(normalizedReferences !== undefined
-        ? { references: normalizedReferences }
-        : {}),
-      revealCurrentVersionOnConflict: canRead,
+    return this.#writeContext(() => {
+      const input = snapshotContextInput(request, ALLOWED_UPDATE_CONTEXT_KEYS, "UpdateContextRequest");
+      assertValidContextVersion(input.expectedVersion, "Context expectedVersion");
+      const { caller, canRead } = this.#authorizeContextChange(subject, "context.update", scopeId, contextId);
+      const links = this.#authorizeContextLinks(caller, scopeId, input);
+      const change = this.#contextStore.prepareUpdate(scopeId, contextId, {
+        ...input,
+        ...links,
+        actor: caller,
+        revealCurrentVersionOnConflict: canRead,
+      });
+      return this.#commitContextRecord("context.updated", change, caller);
     });
-
-    this.#emitContextEvent("context.updated", updated, caller);
-    return this.#projectContextForCaller(caller, updated);
   }
 
-  /**
-   * Marks a context item as invalidated while preserving all historical versions.
-   * Invalidating another subject's context requires `context.invalidate-any`.
-   */
+  /** Invalidates the item while preserving its historical versions. */
   invalidateContext(
     subject: Subject,
     scopeId: ContextScopeId,
     contextId: ContextId,
     request?: InvalidateContextRequest,
   ): ContextRecord {
-    assertValidContextScopeId(scopeId, "Context scopeId");
-    assertValidContextId(contextId, "Context id");
-
-    let expectedVersion: number | undefined;
-    let reason: string | undefined;
-    if (request !== undefined) {
-      assertSafePlainObject(request, "InvalidateContextRequest");
-      const rawRequest = request as unknown as Record<string, unknown>;
-      for (const key of Object.getOwnPropertyNames(rawRequest)) {
-        if (!ALLOWED_INVALIDATE_CONTEXT_KEYS.has(key)) {
-          throw new TypeError(
-            `InvalidateContextRequest contains unexpected property: ${key}`,
-          );
-        }
-      }
-      const expectedVersionProp = readOwnDataProperty(
-        rawRequest,
-        "expectedVersion",
+    return this.#writeContext(() => {
+      const input = snapshotContextInput(
+        request === undefined ? {} : request,
+        ALLOWED_INVALIDATE_CONTEXT_KEYS,
+        "InvalidateContextRequest",
       );
-      if (expectedVersionProp.present) {
-        if (!expectedVersionProp.valid) {
-          throw new TypeError("Context expectedVersion is invalid.");
-        }
-        if (expectedVersionProp.value !== undefined) {
-          assertValidContextVersion(
-            expectedVersionProp.value,
-            "Context expectedVersion",
-          );
-          expectedVersion = expectedVersionProp.value;
-        }
-      }
-      const reasonProp = readOwnDataProperty(rawRequest, "reason");
-      if (reasonProp.present) {
-        if (!reasonProp.valid) {
-          throw new TypeError("Context invalidation reason is invalid.");
-        }
-        if (reasonProp.value !== undefined) {
-          reason = reasonProp.value as string;
-        }
-      }
-    }
-
-    const resourceId = toContextResourceId(scopeId, contextId);
-    const caller = this.#authorize(
-      subject,
-      "context.invalidate",
-      { type: "context", id: resourceId },
-      "entity",
-    );
-
-    const ownerSubjectId = this.#contextStore.getOwnerSubjectId(
-      scopeId,
-      contextId,
-    );
-    if (ownerSubjectId === undefined) {
-      throw new ContextNotFoundError(scopeId, contextId);
-    }
-    if (ownerSubjectId !== caller.id) {
-      this.#authorize(
-        caller,
-        "context.invalidate-any",
-        { type: "context", id: resourceId },
-        "entity",
-      );
-    }
-
-    const canRead = this.#canReadContext(caller, scopeId, contextId);
-    const invalidated = this.#contextStore.invalidate(scopeId, contextId, {
-      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-      ...(reason !== undefined ? { reason } : {}),
-      actor: caller,
-      revealCurrentVersionOnConflict: canRead,
+      const { caller, canRead } = this.#authorizeContextChange(subject, "context.invalidate", scopeId, contextId);
+      const change = this.#contextStore.prepareInvalidation(scopeId, contextId, {
+        ...input,
+        actor: caller,
+        revealCurrentVersionOnConflict: canRead,
+      });
+      return this.#commitContextRecord("context.invalidated", change, caller);
     });
-
-    this.#emitContextEvent("context.invalidated", invalidated, caller);
-    return this.#projectContextForCaller(caller, invalidated);
   }
 
   /** Records that a task consumed a specific authorized context version. */
@@ -1400,66 +1121,87 @@ export class TaskEngine {
     taskId: TaskId,
     request: ReferenceTaskContextRequest,
   ): TaskContextReferenceStatus {
-    assertValidIdentifier(taskId, "Task id");
-    assertSafePlainObject(request, "ReferenceTaskContextRequest");
-    const rawRequest = request as unknown as Record<string, unknown>;
-    for (const key of Object.getOwnPropertyNames(rawRequest)) {
-      if (!ALLOWED_REFERENCE_TASK_CONTEXT_KEYS.has(key)) {
-        throw new TypeError(
-          `ReferenceTaskContextRequest contains unexpected property: ${key}`,
-        );
+    return this.#writeContext(() => {
+      assertContextTaskId(taskId);
+      const { scopeId, contextId, version } = snapshotContextInput(
+        request,
+        ALLOWED_REFERENCE_TASK_CONTEXT_KEYS,
+        "ReferenceTaskContextRequest",
+      );
+      assertValidContextScopeId(scopeId, "Context scopeId");
+      assertValidContextId(contextId, "Context id");
+      assertValidContextVersion(version, "Context version");
+
+      // Check both resources before looking up either one.
+      const resource = { type: "context", id: toContextResourceId(scopeId, contextId) } as const;
+      const caller = this.#authorize(subject, "context.reference", resource, "entity");
+      this.#authorize(caller, "context.read", resource, "entity");
+      this.#authorize(caller, "task.read", { type: "task", id: taskId }, "entity");
+      this.#requireTask(taskId);
+
+      const { reference, kind, commit } = this.#contextStore.prepareTaskReference(
+        taskId, scopeId, contextId, version, caller.id,
+        (scope, id) => this.#canReadContext(caller, scope, id),
+      );
+      if (commit) {
+        this.#commitContextReference(reference, kind, caller, commit);
       }
-    }
+      return reference;
+    });
+  }
 
-    const scopeProp = readOwnDataProperty(rawRequest, "scopeId");
-    const contextProp = readOwnDataProperty(rawRequest, "contextId");
-    const versionProp = readOwnDataProperty(rawRequest, "version");
-    const scopeId =
-      scopeProp.present && scopeProp.valid ? scopeProp.value : undefined;
-    const contextId =
-      contextProp.present && contextProp.valid ? contextProp.value : undefined;
-    const version =
-      versionProp.present && versionProp.valid ? versionProp.value : undefined;
-
+  #authorizeContextChange(
+    subject: Subject,
+    action: "context.update" | "context.invalidate",
+    scopeId: ContextScopeId,
+    contextId: ContextId,
+  ) {
     assertValidContextScopeId(scopeId, "Context scopeId");
     assertValidContextId(contextId, "Context id");
-    assertValidContextVersion(version, "Context version");
-
-    const resourceId = toContextResourceId(scopeId, contextId);
-    // Authorize all required capabilities before checking existence to prevent oracles.
-    const caller = this.#authorize(
-      subject,
-      "context.reference",
-      { type: "context", id: resourceId },
-      "entity",
-    );
-    this.#authorize(
-      caller,
-      "context.read",
-      { type: "context", id: resourceId },
-      "entity",
-    );
-    this.#authorize(
-      caller,
-      "task.read",
-      { type: "task", id: taskId },
-      "entity",
-    );
-
-    this.#requireTask(taskId);
-    const outcome = this.#contextStore.referenceFromTask(
-      taskId,
-      scopeId,
-      contextId,
-      version,
-      caller.id,
-    );
-
-    if (outcome.created) {
-      this.#emitContextReferencedEvent(outcome.reference, outcome.kind, caller);
+    const resource = { type: "context", id: toContextResourceId(scopeId, contextId) } as const;
+    const caller = this.#authorize(subject, action, resource, "entity");
+    const canRead = this.#canReadContext(caller, scopeId, contextId);
+    const owner = this.#contextStore.getOwnerSubjectId(scopeId, contextId);
+    // Without read access a missing item follows the same path as another owner's item.
+    if (owner !== caller.id && (owner !== undefined || !canRead)) {
+      this.#authorize(caller, `${action}-any`, resource, "entity");
     }
+    if (owner === undefined) throw new ContextNotFoundError(scopeId, contextId);
+    return { caller, canRead };
+  }
 
-    return outcome.reference;
+  #authorizeContextLinks(
+    caller: Subject,
+    scopeId: ContextScopeId,
+    input: PublishContextRequest | UpdateContextRequest,
+  ) {
+    const { sourceTaskId } = input;
+    const references = normalizeContextReferenceInputs(input.references, scopeId);
+    if (sourceTaskId !== undefined) {
+      assertContextTaskId(sourceTaskId);
+      this.#authorize(caller, "task.read", { type: "task", id: sourceTaskId }, "entity");
+    }
+    for (const ref of references ?? []) {
+      this.#authorize(
+        caller,
+        "context.read",
+        { type: "context", id: toContextResourceId(ref.scopeId, ref.contextId) },
+        "entity",
+      );
+    }
+    if (sourceTaskId !== undefined) this.#requireTask(sourceTaskId);
+    return references === undefined ? {} : { references };
+  }
+
+  #writeContext<T>(write: () => T): T {
+    if (this.#writingContext) throw new Error("Context write already in progress.");
+    this.#writingContext = true;
+    try {
+      return write();
+    } finally {
+      this.#writingContext = false;
+      this.#drainContextEvents();
+    }
   }
 
   /** Returns authorized context references recorded for a task with live staleness status. */
@@ -1467,7 +1209,7 @@ export class TaskEngine {
     subject: Subject,
     taskId: TaskId,
   ): readonly TaskContextReferenceStatus[] {
-    assertValidIdentifier(taskId, "Task id");
+    assertContextTaskId(taskId);
     const caller = this.#authorize(
       subject,
       "task.read",
@@ -1611,12 +1353,39 @@ export class TaskEngine {
     });
   }
 
+  #visibleReferences(caller: Subject, record: ContextRecord) {
+    return record.references?.filter((ref) =>
+      this.#canReadContext(caller, ref.scopeId, ref.contextId),
+    );
+  }
+
+  #projectContextLinks(caller: Subject, record: ContextRecord): ContextRecord {
+    const { provenance } = record;
+    const { sourceTaskId, producerSubjectId, producerKind, producerAgentId } = provenance;
+    const visible = this.#visibleReferences(caller, record);
+    const taskVisible = sourceTaskId === undefined || this.#canReadTask(caller, sourceTaskId);
+    if (taskVisible && visible?.length === record.references?.length) return record;
+
+    // Free-form provenance can repeat private identifiers. Keep only structural attribution.
+    const { references: _omitted, ...base } = record;
+    return Object.freeze({
+      ...base,
+      provenance: Object.freeze({
+        producerSubjectId,
+        producerKind,
+        ...(producerAgentId !== undefined ? { producerAgentId } : {}),
+        ...(taskVisible && sourceTaskId !== undefined ? { sourceTaskId } : {}),
+      }),
+      ...(visible?.length ? { references: Object.freeze(visible) } : {}),
+    });
+  }
+
   #projectContextForCaller(
     caller: Subject,
     record: ContextRecord,
   ): ContextRecord {
     if (this.#canReadContext(caller, record.scopeId, record.id)) {
-      return record;
+      return this.#projectContextLinks(caller, record);
     }
     return Object.freeze({
       id: record.id,
@@ -2187,11 +1956,13 @@ export class TaskEngine {
     }
   }
 
-  #emitContextEvent(
+  #commitContextRecord(
     type: "context.created" | "context.updated" | "context.invalidated",
-    record: ContextRecord,
+    change: { readonly record: ContextRecord; readonly commit: () => void },
     actor: Subject,
-  ): void {
+  ): ContextRecord {
+    const { record, commit } = change;
+    const response = this.#projectContextForCaller(actor, record);
     const resourceKey = toContextResourceId(record.scopeId, record.id);
     const minTimestamp = maxTimestamp(
       this.#lastContextEventTimestamps.get(resourceKey),
@@ -2231,13 +2002,15 @@ export class TaskEngine {
       ...(actor.agentId !== undefined ? { agentId: actor.agentId } : {}),
       payload: cloneImmutable(payload),
     });
-    this.#enqueueContextEvent(resourceKey, event);
+    this.#commitContextEvent(resourceKey, event, commit);
+    return response;
   }
 
-  #emitContextReferencedEvent(
+  #commitContextReference(
     reference: TaskContextReferenceStatus,
     kind: ContextKind,
     actor: Subject,
+    commit: () => void,
   ): void {
     const resourceKey = toContextResourceId(
       reference.scopeId,
@@ -2268,15 +2041,21 @@ export class TaskEngine {
       ...(actor.agentId !== undefined ? { agentId: actor.agentId } : {}),
       payload: cloneImmutable(payload),
     });
-    this.#enqueueContextEvent(resourceKey, event);
+    this.#commitContextEvent(resourceKey, event, commit);
   }
 
-  #enqueueContextEvent(
+  #commitContextEvent(
     resourceKey: string,
     event: ContextLifecycleEvent,
+    commit: () => void,
   ): void {
+    // All fallible collaborators have finished. Publish state and queue together.
+    commit();
     this.#lastContextEventTimestamps.set(resourceKey, event.timestamp);
     this.#pendingContextEvents.push(event);
+  }
+
+  #drainContextEvents(): void {
     if (this.#emittingContext) {
       return;
     }
@@ -2295,41 +2074,44 @@ export class TaskEngine {
   }
 
   #dispatchContextEvent(event: ContextLifecycleEvent): void {
-    const { scopeId, contextId, referencedByTaskId, sourceTaskId } =
-      event.payload;
-    for (const subscription of [...this.#contextSubscriptions]) {
-      if (!this.#canReadContext(subscription.subject, scopeId, contextId)) {
-        continue;
-      }
-      if (
-        referencedByTaskId !== undefined &&
-        !this.#canReadTask(subscription.subject, referencedByTaskId)
-      ) {
-        continue;
-      }
-      let deliveredEvent = event;
-      if (
-        sourceTaskId !== undefined &&
-        !this.#canReadTask(subscription.subject, sourceTaskId)
-      ) {
-        const { sourceTaskId: _omitted, ...safePayload } = event.payload;
-        deliveredEvent = Object.freeze({
-          id: event.id,
-          type: event.type,
-          timestamp: event.timestamp,
-          ...(event.agentId !== undefined ? { agentId: event.agentId } : {}),
-          payload: Object.freeze(safePayload),
-        });
-      }
+    const { sourceTaskId, referenceCount, ...fields } = event.payload;
+    const { scopeId, contextId, referencedByTaskId } = fields;
+    for (const { subject, listener } of [...this.#contextSubscriptions]) {
       try {
-        const outcome = subscription.listener(deliveredEvent);
+        if (!this.#canReadContext(subject, scopeId, contextId)) continue;
+        if (referencedByTaskId !== undefined && !this.#canReadTask(subject, referencedByTaskId)) {
+          continue;
+        }
+
+        let delivered = event;
+        if (sourceTaskId !== undefined || referenceCount !== undefined) {
+          const task = sourceTaskId !== undefined && this.#canReadTask(subject, sourceTaskId)
+            ? sourceTaskId : undefined;
+          // A previous observer may already have published a newer version.
+          const record = referenceCount === undefined ? undefined :
+            this.#contextStore.getVersion(scopeId, contextId, fields.version);
+          const count = record && this.#visibleReferences(subject, record)?.length;
+          delivered = Object.freeze({
+            id: event.id,
+            type: event.type,
+            timestamp: event.timestamp,
+            ...(event.agentId !== undefined ? { agentId: event.agentId } : {}),
+            ...(task !== undefined ? { taskId: task } : {}),
+            payload: Object.freeze({
+              ...fields,
+              ...(task !== undefined ? { sourceTaskId: task } : {}),
+              ...(count ? { referenceCount: count } : {}),
+            }),
+          });
+        }
+        const outcome = listener(delivered);
         if (isPromiseLike(outcome)) {
           void Promise.resolve(outcome).catch(() => {
             // Isolate async listener rejections.
           });
         }
       } catch {
-        // Isolate sync listener errors.
+        // A failed authorization check or listener affects only this delivery.
       }
     }
   }

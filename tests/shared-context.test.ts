@@ -1522,3 +1522,393 @@ describe("Shared context — two-agent end-to-end integration", () => {
     unsubscribe();
   });
 });
+
+describe("Shared context — authorized projections and committed writes", () => {
+  const host = HOST_SUBJECT;
+  const reader = OBSERVER_SUBJECT;
+  const policies: Policy[] = [
+    HOST_POLICY,
+    {
+      id: "reader",
+      subjects: [reader.id],
+      effect: "allow",
+      actions: [
+        "context.read", "context.list", "context.reference", "task.read",
+        "event.subscribe", "context.update", "context.invalidate",
+      ],
+      resources: ["context:a:*", "task:*", "event:context"],
+    },
+    {
+      id: "denied-links",
+      subjects: [reader.id],
+      effect: "deny",
+      actions: ["context.read", "task.read"],
+      resources: ["context:a:hidden", "context:a:absent", "task:private"],
+    },
+    {
+      id: "invalidate-doc",
+      subjects: [reader.id],
+      effect: "allow",
+      actions: ["context.invalidate-any"],
+      resources: ["context:a:doc"],
+    },
+  ];
+  const content = { kind: "text", text: "fixture" } as const;
+  const doc = { scopeId: "a", id: "doc", title: "Fixture", kind: "finding", content } as const;
+  const update = { expectedVersion: 1, content };
+  const ref = (contextId: string, scopeId = "a") => ({ scopeId, contextId, version: 1 });
+
+  it("filters task provenance and nested links in every view, filter, response and event", () => {
+    const engine = createEngine(policies);
+    const store = engine.contextStore;
+    engine.createTask(host, { id: "private", description: "fixture" });
+    engine.publishContext(host, { ...doc, id: "hidden" });
+    engine.publishContext(host, { ...doc, id: "visible", references: [ref("hidden")] });
+    const events: ContextLifecycleEvent[] = [];
+    const full: ContextLifecycleEvent[] = [];
+    engine.subscribeContext(reader, (event) => { events.push(event); });
+    engine.subscribeContext(host, (event) => { full.push(event); });
+    engine.publishContext(host, {
+      ...doc, sourceTaskId: "private", source: "private",
+      metadata: { origin: "private" }, tags: ["private"],
+      references: [ref("hidden"), ref("visible")],
+    });
+    engine.referenceTaskContext(host, "private", ref("doc"));
+    assert.throws(() => store.get(reader, "a", "hidden"), PermissionDeniedError);
+    assert.throws(() => engine.getTask(reader, "private"), PermissionDeniedError);
+    for (const record of [
+      store.get(reader, "a", "doc"),
+      store.getVersion(reader, "a", "doc", 1),
+      store.getHistory(reader, "a", "doc")?.[0],
+      store.list(reader, "a").find((item) => item.id === "doc"),
+      engine.invalidateContext(reader, "a", "doc"),
+    ]) {
+      assert.ok(record);
+      assert.doesNotMatch(JSON.stringify(record), /private|hidden/);
+      assert.deepEqual(record.references?.map((link) => link.versionId), ["visible:v1"]);
+      assert.ok(Object.isFrozen(record) && Object.isFrozen(record.provenance));
+      assert.ok(Object.isFrozen(record.references));
+    }
+    assert.equal(store.get(reader, "a", "visible")?.references, undefined);
+    assert.deepEqual(store.list(reader, "a", { sourceTaskId: "private" }), []);
+    assert.deepEqual(store.list(reader, "a", { tag: "private" }), []);
+    assert.equal(store.list(host, "a", { sourceTaskId: "private" }).length, 1);
+    assert.equal(store.get(host, "a", "doc")?.references?.length, 2);
+    assert.deepEqual(events.map((e) => e.type), ["context.created", "context.invalidated"]);
+    assert.doesNotMatch(JSON.stringify(events), /private|hidden/);
+    assert.equal(events[0]?.payload.referenceCount, 1);
+    assert.equal(full[0]?.payload.referenceCount, 2);
+    assert.equal(full[0]?.taskId, "private");
+  });
+
+  it("omits a wholly restricted reference count even on a historical version", () => {
+    const engine = createEngine(policies);
+    engine.publishContext(host, { ...doc, id: "hidden" });
+    const events: ContextLifecycleEvent[] = [];
+    engine.subscribeContext(reader, (event) => { events.push(event); });
+    engine.publishContext(host, { ...doc, references: [ref("hidden")] });
+    engine.updateContext(host, "a", "doc", update);
+    assert.equal(events[0]?.payload.referenceCount, undefined);
+    assert.equal(engine.contextStore.getHistory(reader, "a", "doc")?.[0]?.references, undefined);
+    assert.equal(engine.contextStore.getVersion(host, "a", "doc", 1)?.references?.length, 1);
+  });
+
+  it("discloses a previous task scope only through readable links", () => {
+    const engine = createEngine(policies);
+    engine.createTask(host, { id: "shared", description: "fixture" });
+    engine.publishContext(host, doc);
+    engine.publishContext(host, { ...doc, scopeId: "restricted-scope" });
+    engine.referenceTaskContext(host, "shared", ref("doc", "restricted-scope"));
+    assert.deepEqual(engine.getTaskContextReferences(reader, "shared"), []);
+    const link = (who: Subject) => engine.referenceTaskContext(who, "shared", ref("doc"));
+    assert.throws(() => link(reader), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.doesNotMatch(JSON.stringify(error, Object.getOwnPropertyNames(error)), /restricted-scope/);
+      return true;
+    });
+    assert.throws(() => link(host), (error: unknown) =>
+      error instanceof ContextScopeMismatchError && error.expectedScopeId === "restricted-scope");
+  });
+
+  for (const action of ["update", "invalidate"] as const) {
+    it(`requires the same cross-owner permission for hidden and absent targets on ${action}`, () => {
+      const engine = createEngine(policies);
+      engine.publishContext(host, { ...doc, id: "hidden" });
+      const attempt = (id: string) => action === "update"
+        ? engine.updateContext(reader, "a", id, update)
+        : engine.invalidateContext(reader, "a", id);
+      for (const id of ["hidden", "absent"]) {
+        assert.throws(() => attempt(id), (error: unknown) =>
+          error instanceof PermissionDeniedError &&
+          error.decision.action === `context.${action}-any` &&
+          error.decision.reasonCode === "default-deny" &&
+          error.decision.resource.id === `a:${id}`);
+      }
+      assert.throws(() => attempt("readable-missing"), ContextNotFoundError);
+    });
+  }
+
+  it("rejects getters and proxies without running traps or duplicating current versions", () => {
+    const engine = createEngine(policies, { maxContextVersionsPerEntry: 2 });
+    engine.publishContext(host, doc);
+    let calls = 0;
+    const tags: string[] = [];
+    Object.defineProperty(tags, 0, { get() {
+      calls++;
+      engine.updateContext(host, "a", "doc", { ...update, content: { kind: "text", text: "inner" } });
+      return "fixture";
+    } });
+    const proxy = new Proxy({}, { ownKeys() { calls++; return []; } });
+    for (const input of [
+      { ...update, tags }, { ...update, references: tags as unknown as ReturnType<typeof ref>[] },
+      { ...update, metadata: { nested: proxy } }, new Proxy(update, {
+        getPrototypeOf() { calls++; return Object.prototype; },
+      }),
+    ]) {
+      assert.throws(() => engine.updateContext(host, "a", "doc", input), TypeError);
+    }
+    assert.equal(calls, 0);
+    const latest = engine.updateContext(host, "a", "doc", update);
+    assert.throws(() => engine.updateContext(host, "a", "doc", { ...update, expectedVersion: 2 }), ContextLimitError);
+    const history = engine.contextStore.getHistory(host, "a", "doc");
+    assert.deepEqual(history?.map((r) => [r.versionId, r.isCurrent]), [["doc:v1", false], ["doc:v2", true]]);
+    assert.deepEqual(history?.[1], latest);
+    assert.deepEqual(engine.contextStore.get(host, "a", "doc"), latest);
+    assert.deepEqual(engine.contextStore.getVersion(host, "a", "doc", 2), latest);
+  });
+
+  it("blocks reentrant collaborators but allows ordered writes from observers after commit", () => {
+    let reenter = false;
+    const next = createIdSequence();
+    const engine = new TaskEngine({
+      permissions: new PermissionEngine({ policies }),
+      maxContextVersionsPerEntry: 2,
+      idGenerator: () => {
+        if (reenter) {
+          reenter = false;
+          assert.throws(() => engine.invalidateContext(host, "a", "doc"), /in progress/);
+        }
+        return next();
+      },
+    });
+    const order: string[] = [];
+    engine.subscribeContext(host, (event) => {
+      if (event.type === "context.created") {
+        reenter = true;
+        engine.updateContext(host, "a", "doc", update);
+      }
+      throw new Error("observer");
+    });
+    engine.subscribeContext(host, (event) => { order.push(event.type); });
+    const created = engine.publishContext(host, doc);
+    assert.equal(created.version, 1);
+    assert.deepEqual(order, ["context.created", "context.updated"]);
+    assert.equal(engine.contextStore.get(host, "a", "doc")?.status, "active");
+    assert.equal(engine.contextStore.get(host, "a", "doc")?.version, 2);
+  });
+
+  for (const operation of ["publish", "update", "task"] as const) {
+    it(`allows superseded versions but rejects new ${operation} links after invalidation`, () => {
+      const engine = createEngine(policies);
+      engine.createTask(host, { id: "shared", description: "fixture" });
+      engine.publishContext(host, { ...doc, id: "hidden" });
+      engine.updateContext(host, "a", "hidden", update);
+      const references = [ref("hidden")];
+      engine.publishContext(host, { ...doc, references });
+      assert.equal(engine.referenceTaskContext(host, "shared", ref("hidden")).status, "superseded");
+      engine.invalidateContext(host, "a", "hidden");
+      const attempt = () => {
+        if (operation === "publish") return engine.publishContext(host, { ...doc, id: "other", references });
+        if (operation === "update") return engine.updateContext(host, "a", "doc", { ...update, references });
+        return engine.referenceTaskContext(host, "shared", ref("hidden"));
+      };
+      assert.throws(attempt, ContextInvalidatedError);
+      assert.throws(() => engine.referenceTaskContext(reader, "shared", ref("hidden")), PermissionDeniedError);
+      assert.equal(engine.contextStore.has(host, "a", "other"), false);
+      assert.equal(engine.contextStore.get(host, "a", "doc")?.references?.[0]?.versionId, "hidden:v1");
+      assert.equal(engine.getTaskContextReferences(host, "shared")[0]?.status, "invalidated");
+    });
+  }
+
+  for (const fault of ["identifier", "event clock"] as const) {
+    for (const operation of ["publish", "update", "invalidate", "reference"] as const) {
+      it(`leaves no state or success event when the ${fault} fails during ${operation}`, () => {
+        let fail = false;
+        let ticks = 0;
+        const clock = createStepClock();
+        const next = createIdSequence();
+        const engine = new TaskEngine({
+          permissions: new PermissionEngine({ policies }),
+          clock: () => {
+            if (fail && fault === "event clock" && ++ticks === 2) throw new Error("clock fault");
+            return clock();
+          },
+          idGenerator: () => {
+            if (fail && fault === "identifier") throw new Error("id fault");
+            return next();
+          },
+        });
+        engine.createTask(host, { id: "shared", description: "fixture" });
+        if (operation !== "publish") engine.publishContext(host, doc);
+        const before = engine.contextStore.getHistory(host, "a", "doc");
+        const events: ContextLifecycleEvent[] = [];
+        engine.subscribeContext(host, (event) => { events.push(event); });
+        const attempt = () => {
+          switch (operation) {
+            case "publish": return engine.publishContext(host, doc);
+            case "update": return engine.updateContext(host, "a", "doc", update);
+            case "invalidate": return engine.invalidateContext(host, "a", "doc");
+            case "reference": return engine.referenceTaskContext(host, "shared", ref("doc"));
+          }
+        };
+        fail = true;
+        assert.throws(attempt, /fault/);
+        fail = false;
+        assert.deepEqual(engine.contextStore.getHistory(host, "a", "doc"), before);
+        assert.deepEqual(engine.getTaskContextReferences(host, "shared"), []);
+        assert.equal(events.length, 0);
+        const result = attempt();
+        if (operation === "reference") assert.deepEqual(attempt(), result);
+        assert.equal(events.length, 1);
+        assert.equal(events[0]?.payload.versionId, result.versionId);
+        assert.equal(events[0]?.payload.status, result.status);
+      });
+    }
+  }
+
+  it("aborts on response authorization failure before publishing or notifying", () => {
+    let calls = 0;
+    const clock = createStepClock();
+    const permissions = new PermissionEngine({ policies, clock: () => {
+      if (++calls === 2) throw new Error("projection fault");
+      return clock();
+    } });
+    const engine = new TaskEngine({ permissions });
+    assert.throws(() => engine.publishContext(host, doc), /projection fault/);
+    assert.equal(engine.contextStore.has(host, "a", "doc"), false);
+  });
+
+  it("isolates a failed delivery check from the committed response and other subscribers", () => {
+    let fail = false;
+    const clock = createStepClock();
+    const permissions = new PermissionEngine({ policies, clock: () => {
+      if (fail) {
+        fail = false;
+        throw new Error("delivery fault");
+      }
+      return clock();
+    } });
+    const engine = new TaskEngine({ permissions });
+    const order: string[] = [];
+    engine.subscribeContext(host, () => { fail = true; });
+    engine.subscribeContext(reader, () => { order.push("restricted"); });
+    engine.subscribeContext(host, () => { order.push("host"); });
+    assert.deepEqual(engine.publishContext(host, doc), engine.contextStore.get(host, "a", "doc"));
+    assert.deepEqual(order, ["host"]);
+  });
+
+  it("uses the committed version to filter queued events even after a listener writes", () => {
+    const engine = createEngine(policies);
+    engine.publishContext(host, { ...doc, id: "hidden" });
+    engine.publishContext(host, { ...doc, id: "visible" });
+    const events: ContextLifecycleEvent[] = [];
+    engine.subscribeContext(host, (event) => {
+      if (event.type === "context.created") {
+        engine.updateContext(host, "a", "doc", { ...update, references: [ref("hidden")] });
+      }
+    });
+    engine.subscribeContext(reader, (event) => { events.push(event); });
+    engine.publishContext(host, { ...doc, references: [ref("visible")] });
+    assert.deepEqual(events.map((e) => [e.payload.version, e.payload.referenceCount]), [
+      [1, 1], [2, undefined],
+    ]);
+    assert.ok(events.every((e) => Object.isFrozen(e) && Object.isFrozen(e.payload)));
+  });
+
+  it("takes a snapshot before callbacks and abandons a write on clock reentry", () => {
+    const tags = ["initial"];
+    let nested = false;
+    const clock = createStepClock();
+    const permissions = new PermissionEngine({ policies, clock: () => {
+      tags[0] = "changed";
+      return clock();
+    } });
+    const engine = new TaskEngine({ permissions, clock: () => {
+      if (nested) {
+        nested = false;
+        engine.updateContext(host, "a", "doc", update);
+      }
+      return clock();
+    } });
+    const initial = engine.publishContext(host, { ...doc, tags });
+    assert.deepEqual(initial.provenance.tags, ["initial"]);
+    nested = true;
+    assert.throws(() => engine.updateContext(host, "a", "doc", update), /in progress/);
+    assert.deepEqual(engine.contextStore.getHistory(host, "a", "doc"), [initial]);
+    assert.equal(engine.updateContext(host, "a", "doc", update).version, 2);
+  });
+
+  it("rejects known credential patterns before identifiers reach errors or events", () => {
+    const engine = createEngine(policies);
+    const marker = "sk-proj-abcdef1234567890abcdef";
+    const events: ContextLifecycleEvent[] = [];
+    engine.subscribeContext(host, (event) => { events.push(event); });
+    for (const attempt of [
+      () => engine.publishContext(host, { ...doc, id: marker }),
+      () => engine.publishContext(host, { ...doc, scopeId: marker }),
+      () => engine.publishContext(host, { ...doc, sourceTaskId: marker }),
+      () => engine.referenceTaskContext(host, marker, ref("doc")),
+      () => engine.getTaskContextReferences(host, marker),
+      () => engine.invalidateContext(host, "a", marker),
+    ]) {
+      assert.throws(attempt, (error: unknown) =>
+        error instanceof TypeError && !error.message.includes(marker) && !JSON.stringify(error).includes(marker));
+    }
+    assert.deepEqual(events, []);
+  });
+
+  it("checks denied targets before resolving missing or invalidated versions", () => {
+    const engine = createEngine([...policies, {
+      id: "write-links", subjects: [reader.id], effect: "allow",
+      actions: ["context.create", "context.update-any"], resources: ["context:a:*"],
+    }, {
+      id: "deny-any", subjects: [reader.id], effect: "deny",
+      actions: ["context.update-any"], resources: ["context:a:hidden", "context:a:absent"],
+    }]);
+    engine.publishContext(host, doc);
+    engine.publishContext(host, { ...doc, id: "hidden" });
+    engine.invalidateContext(host, "a", "hidden");
+    for (const id of ["hidden", "absent"]) {
+      const references = [ref(id)];
+      assert.throws(() => engine.updateContext(reader, "a", id, update), (error: unknown) =>
+        error instanceof PermissionDeniedError && error.decision.reasonCode === "explicit-deny");
+      assert.throws(() => engine.publishContext(reader, { ...doc, id: "new-doc", references }), PermissionDeniedError);
+      assert.throws(() => engine.updateContext(reader, "a", "doc", { ...update, references }), PermissionDeniedError);
+    }
+    assert.equal(engine.contextStore.has(host, "a", "new-doc"), false);
+    assert.equal(engine.contextStore.get(host, "a", "doc")?.version, 1);
+  });
+
+  it("keeps malformed discriminants and property names out of validation errors", () => {
+    const engine = createEngine(policies);
+    const marker = "Bearer exampleFixture0000";
+    const accessor = Object.defineProperty({}, marker, { get() { throw new Error(marker); } });
+    for (const input of [
+      { content: { kind: marker } }, { kind: marker }, { [marker]: true },
+      { content: { ...content, [marker]: 1 } }, { metadata: accessor },
+    ]) {
+      assert.throws(
+        () => engine.publishContext(host, { ...doc, ...input } as typeof doc),
+        (error: unknown) => {
+          assert.ok(error instanceof TypeError);
+          assert.ok(!JSON.stringify(error, Object.getOwnPropertyNames(error)).includes(marker));
+          return true;
+        },
+      );
+    }
+    const filter = { tag: "test", [marker]: 1 };
+    assert.throws(() => engine.contextStore.list(reader, "a", filter), (error: unknown) =>
+      error instanceof TypeError && !error.message.includes(marker));
+    assert.equal(engine.contextStore.has(host, "a", "doc"), false);
+  });
+});

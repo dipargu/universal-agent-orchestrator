@@ -587,3 +587,67 @@ La revisión posterior a B01–B09 mantuvo el NO-GO. Estas decisiones sustituyen
 - La suite del núcleo pasa a **141 pruebas en 35 suites** (129 originales intactas + 12 pruebas nuevas en 6 suites) y la del dashboard a **17 pruebas en 6 suites** en Windows nativo, manteniendo cero dependencias de runtime.
 - La Fase 0.5 queda parcialmente avanzada (**0.5-A completada**; **0.5-B pendiente de autorización**); `tools/dev-runner/` permanece intacto y aparcado.
 - No se afirman métricas de ahorro de tokens todavía: requerirán mediciones reales en la Fase 0.5-B.
+
+<a id="adr-029"></a>
+
+## ADR-029 — Telemetría antes de la detección de redundancias y revisión de 0.5-A
+
+**17 de diciembre de 2026 · Orden aprobado por el propietario · NO-GO para iniciar 0.5-B**
+
+Esta decisión sustituye la secuencia de ADR-028, que situaba la detección de redundancias en 0.5-B. Primero se medirá la actividad y el consumo en **0.5-B**. Después, **0.5-C** podrá registrar decisiones verificables de reutilización con una base de medición previa. Se conservan las fases posteriores y la planificación de UAO Remote Control.
+
+### Revisión localizada del contexto compartido
+
+Se revisó `78608c9` en Windows nativo. Las 141 pruebas del núcleo (35 suites) y las 17 del dashboard (6 suites) pasaron en un proceso por comando con `--test-isolation=none` tras un error `spawn EPERM` del entorno. Las comprobaciones adicionales se ejecutaron en memoria con la API pública, datos sintéticos y aserciones de Node. No forman parte de esas suites.
+
+Se comprobó la separación entre creación, lectura y actualización, la precedencia de las denegaciones, el filtrado del elemento principal, la redacción de conflictos sin lectura y la auditoría opaca. Las pruebas existentes cubren la inmutabilidad ordinaria, las entradas inválidas y los límites habituales. El reconocimiento de patrones de secretos complementa el aislamiento de credenciales en el host.
+
+| Caso reproducido | Evidencia y ubicación en la revisión | Corrección mínima propuesta |
+|---|---|---|
+| Lectura indirecta de recursos denegados | Un lector de `a:public` con denegaciones explícitas sobre `task:private` y `context:a:hidden` obtiene `private` y `hidden:v1` en `get`, `getVersion`, `getHistory` y `list`. El filtro `sourceTaskId` confirma la asociación. El evento oculta la tarea pero cuenta la referencia. Véanse `registry-views.ts:296–400`, `shared-context-store.ts:646–666,1065–1069` y `task-engine.ts:2216–2223,2297–2323`. | Aplicar una proyección común por lector también a las respuestas de escritura. Omitir orígenes y destinos sin lectura, autorizar el filtro por tarea y omitir el recuento si revela referencias ocultas. |
+| Ámbito oculto en un error | Una tarea legible vinculada a `b` devuelve una lista de referencias vacía a quien solo lee `a`. Al intentar vincularla a `a`, el mensaje y `expectedScopeId` revelan `b` (`shared-context-store.ts:1102–1105`, `errors.ts:199–210`). | Mantener el rechazo y omitir el ámbito interno tanto del mensaje como de las propiedades del error. |
+| Existencia de elementos ajenos | Con permiso de actualización o invalidación propia, sin lectura ni permiso sobre elementos ajenos, un elemento ajeno produce `PermissionDeniedError` y uno ausente produce `ContextNotFoundError` (`task-engine.ts:1235–1249,1369–1383`). | Devolver el mismo error público en ambos casos sin lectura y sin autoridad sobre terceros. Conservar los controles de propiedad y la auditoría. |
+| Historial inconsistente por reentrada | Con límite de dos versiones, un getter en `tags[0]` inicia otra actualización durante la validación. Ambas usan `expectedVersion: 1`. El historial termina en `[1, 2, 2]`, con dos versiones actuales y contenido distinto en `get` y `getVersion(2)` (`shared-context-store.ts:371–393,823–907`). | Rechazar accesores en arrays sin ejecutarlos. Verificar de nuevo versión, vigencia y capacidad justo antes de escribir, sin invocar código externo entre comprobación y escritura. |
+| Referencias nuevas tras invalidación | `referenceTaskContext` rechaza el destino invalidado. `publishContext` y `updateContext` lo aceptan en `references` (`shared-context-store.ts:1093–1096,1189–1219`). | Comprobar `invalidatedAt` al resolver nuevas referencias entre contextos y conservar las históricas. |
+| Escritura confirmada sin evento | Al fallar el generador de ID del evento de actualización, la llamada lanza una excepción, la versión 2 queda guardada y el observador solo recibe la creación (`task-engine.ts:1275–1306,2195–2203`). | Resolver los posibles fallos de reloj e ID antes de confirmar la escritura o usar los mecanismos de respaldo del motor. Verificar la coherencia de escritura, respuesta y evento en las cuatro operaciones. |
+| Eco de entrada inválida | Un marcador sintético de credencial rechazado sin eco en texto reaparece en el error de `content.kind` inválido (`shared-context-store.ts:510`). | Usar mensajes fijos para discriminantes y claves inesperadas sin interpolar datos del llamador. |
+
+Antes de iniciar la telemetría se deben corregir estos casos, añadir regresiones con controles positivos y negativos y repetir la revisión. Los recuentos de pruebas anteriores no acreditan estas garantías.
+
+### Alcance futuro
+
+La telemetría interna se mantendrá independiente de los servicios externos. UAO no genera actividad artificial para alimentar sistemas de seguimiento de tiempo. No se atribuirá actividad autónoma a una persona. Cualquier integración voluntaria con Hackatime o WakaTime requerirá autorización, comprobar la documentación y los mecanismos oficiales, revisar las reglas aplicables de Clanker y evitar duplicar actividad de los complementos oficiales. Esta decisión no habilita exportaciones ni envíos de heartbeats.
+
+<a id="adr-030"></a>
+
+## ADR-030 — Remediación del contexto compartido en 0.5-A-R
+
+**17 de diciembre de 2026 · Implementada, pendiente de revisión independiente**
+
+Se conserva el diagnóstico de ADR-029 y se corrigen sus siete casos en la API existente, sin cambiar contratos públicos ni añadir dependencias.
+
+| Caso | Decisión y cobertura en `tests/shared-context.test.ts` |
+|---|---|
+| A-01 | Proyectar los vínculos por lector antes de filtrar. Verificar las cuatro vistas, la respuesta de invalidación, filtros, historial y eventos incluso cuando otro observador ya cambió la versión. |
+| A-02 | Revelar el ámbito previo únicamente si hay un vínculo previo legible. Comprobar mensaje y propiedades serializadas con dos sujetos. |
+| A-03 | Exigir la misma autoridad sobre terceros ante un destino ajeno o ausente sin lectura. Probar ambas operaciones, denegación explícita y ausencia legible. |
+| A-04 | Capturar datos planos sin ejecutar accesores ni trampas de proxies. Excluir escrituras anidadas al preparar y comprobar de nuevo identidad de entrada y capacidad al confirmar. Contrastar las tres vistas del historial con límite de dos versiones. |
+| A-05 | Resolver los tres tipos de enlace con la misma regla de vigencia. Mantener versiones históricas de destinos activos y referencias anteriores a la invalidación. |
+| A-06 | Preparar respuesta y evento antes de publicar. Inyectar fallos de ID y reloj en las cuatro escrituras y de permisos en proyección y entrega. Comprobar reintento, orden y aislamiento de observadores. |
+| A-07 | Usar errores estructurales para claves y tipos inválidos y rechazar patrones de credenciales en identificadores del contexto y de las tareas vinculadas. Comprobar errores serializados y ausencia de eventos. |
+
+La entrada se reemplaza por una nueva instantánea reutilizando las versiones congeladas. Su identidad permite detectar cambios de versión o invalidación sin volver a ejecutar validadores externos. El punto de compromiso une la publicación del estado y la incorporación del evento a la cola local sin ceder control. Una referencia de tarea ya registrada y válida conserva su resultado sin segundo evento. Los fallos previos pueden dejar auditoría de permisos o consumir identificadores, sin publicar el cambio ni su éxito. La entrega posterior es de mejor esfuerzo. El proceso puede perder eventos al terminar y carece de recuperación persistente.
+
+En Windows nativo pasaron `git diff --check`, compilación y tipado. Las 141 pruebas originales se conservan y se añadieron 25, con 166 en 36 suites del núcleo y 17 en 6 del dashboard. El entorno rechazó la creación de procesos de prueba con `spawn EPERM`. Se usó `--test-isolation=none` temporalmente, sin validar aislamiento entre archivos. Quedan fuera de la garantía los canales temporales, el contenido libre copiado por un publicador, el compromiso del host y los fallos fatales del proceso. 0.5-B requiere revisión independiente y autorización expresa.
+
+<a id="adr-031"></a>
+
+## ADR-031 — Decisiones fiables para el control local y remoto
+
+**17 de diciembre de 2026 · Requisitos futuros, sin implementación de comunicaciones**
+
+Una respuesta puede perderse después de aceptar una orden y una petición puede perderse antes de llegar. En ambos casos la interfaz conservará la identidad original y consultará al servicio. Solo una confirmación vinculada al estado comprometido permite mostrar una decisión definitiva.
+
+En 0.6 la primera decisión válida comprometida resolverá la solicitud de forma atómica. Su consumo será único dentro del estado controlado por UAO. En 0.7 la bandeja local distinguirá confirmación, autorización y ejecución. El panel privado requerirá autenticación y permisos incluso en loopback. En 0.8 el control remoto añadirá transporte seguro, revocación, protección contra replay y reconciliación. Se adelanta como requisito condicionado a los efectos remotos un registro mínimo duradero que impida reutilizar aprobaciones tras reiniciar. Sin él se mantendrán bloqueados esos efectos. La persistencia general seguirá en Post-MVP.
+
+No se promete ejecución exactamente una vez en proveedores externos. La incertidumbre sin evidencia de reconciliación impide el reintento automático. La publicación del primer MVP local seguro puede continuar sin acceso remoto. Véanse el [diseño y los casos de aceptación pendientes](ARCHITECTURE.md#comunicaciones-fiables).

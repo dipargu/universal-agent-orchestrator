@@ -22,9 +22,9 @@ Objetivos de diseño:
 5. **Seguridad explícita.** Permisos, secretos y acciones externas se autorizan de forma deliberada.
 6. **Portabilidad.** Node.js y npm, sin scripts dependientes de shell.
 
-## 3. Estado actual (Fase 0.5-A completada — contexto compartido y compatibilidad Windows)
+## 3. Estado actual de 0.5-A-R
 
-La fundación de contratos, el núcleo en memoria, el `MockProvider`, el motor determinista de permisos, el endurecimiento de Fase 0.4-B y la infraestructura de contexto compartido versionado de **Fase 0.5-A** están implementados y probados en Windows nativo (141 pruebas del núcleo y 17 pruebas del dashboard). Siguen sin implementarse la detección de trabajo redundante y métricas reales (Fase 0.5-B), los adaptadores CLI reales (Fase 0.6), la conexión real del dashboard (Fase 0.7) y el acceso remoto privado (**UAO Remote Control**, Fase 0.8):
+El núcleo en memoria, `MockProvider`, los permisos y el contexto compartido están implementados. En Windows pasan 166 pruebas del núcleo y 17 del dashboard en un proceso por comando. Los siete casos de [ADR-029](DECISIONS.md#adr-029) tienen regresiones permanentes. Falta revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) antes de autorizar 0.5-B.
 
 ```text
 src/
@@ -85,9 +85,9 @@ Componentes previstos:
 |---|---|---|
 | Motor de tareas | Crear, asignar, ejecutar, cancelar, aplicar timeouts y recuperar turnos atascados. | Implementado (0.4-B3) |
 | Permisos y auditoría | Autorizar mutaciones, lecturas, eventos y recuperación; registrar decisiones en memoria acotada. | Implementado (0.4-A, 0.4-B2 y 0.4-B3) |
-| Contexto compartido | Compartir información compacta, versionada, aislada por ámbito y autorizada entre agentes y tareas. | Implementado (Fase 0.5-A) |
-| Detector de redundancia | Identificar lecturas, contexto duplicado o tareas equivalentes para reutilizar resultados. | MVP (Fase 0.5-B) |
-| Métricas | Registrar duración, tokens reales reportados, aciertos de reutilización y trabajo evitado. | MVP (Fase 0.5-B) |
+| Contexto compartido | Conservar versiones y referencias por ámbito. | 0.5-A-R pendiente de revisión |
+| Telemetría | Medir tiempos y consumo con procedencia y cobertura explícitas. | 0.5-B bloqueada |
+| Detector de redundancia | Identificar trabajo equivalente y registrar decisiones de reutilización. | 0.5-C planificada |
 | Adaptadores CLI | Implementar `Provider` para Codex CLI y Antigravity CLI y contratos de intervención humana compatibles. | MVP (Fase 0.6) |
 | Dashboard interactivo | Visualizar agentes, tareas, permisos, contexto, bandeja local de intervención y métricas en tiempo real y en demo pública. | MVP (Fase 0.7; UI simulada en `dashboard/` y `demo/`) |
 | UAO Remote Control | Panel privado remoto autenticado y móvil para aprobar/rechazar solicitudes y supervisar agentes fuera de casa (separado de `demo/`). | Planificado (Fases 0.6–0.8; no bloqueante para 1.0-MVP) |
@@ -161,16 +161,92 @@ Detalles de funcionamiento actual:
 - **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
 - **Datos:** sin persistencia; resultados, tareas, auditoría e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-028).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-031).
 
-### 6.1 Contexto compartido (Fase 0.5-A)
+### 6.1 Contexto compartido (Fase 0.5-A-R)
 
 - **Encapsulación y API:** `SharedContextStore` es interno de `TaskEngine`. Las escrituras e integración pasan por métodos autorizados (`publishContext`, `updateContext`, `invalidateContext`, `referenceTaskContext`, `getTaskContextReferences`, `subscribeContext`) y las lecturas por la vista congelada `engine.contextStore` (`get`, `getVersion`, `getHistory`, `has`, `list`).
-- **Ámbitos estrictos:** todo elemento exige `scopeId` y `contextId` sin el carácter `:` (máximo 60 caracteres, excluyendo `"all"` y `"new"` como `contextId`), de modo que el identificador de recurso `context:<scopeId>:<contextId>` es inyectivo y las políticas por ámbito (`context:run-001:*`) no pueden cruzarse. No existe enumeración global entre ámbitos. Las referencias entre contextos y las referencias asociadas a una tarea exigen pertenecer al mismo `scopeId` (`ContextScopeMismatchError`).
-- **Versionado inmutable y vigencia:** las actualizaciones exigen `expectedVersion` (`ContextVersionConflictError` si no coincide), crean una nueva versión `v+1` con `previousVersionId` y nunca mutan versiones anteriores. La invalidación marca el elemento como `invalidated` conservando el historial e impidiendo actualizaciones o nuevas referencias posteriores (`ContextInvalidatedError`). Los fallos de validación son atómicos y no alteran el estado previo.
+- **Ámbitos.** `scopeId` y `contextId` admiten hasta 60 caracteres sin `:`. Los identificadores de contexto `all` y `new` están reservados. La clave `context:<scopeId>:<contextId>` separa los ámbitos. Al rechazar un cambio de ámbito de una tarea, el motor solo identifica el ámbito anterior si el solicitante puede leer al menos una referencia previa.
+- **Versionado.** Cada actualización exige `expectedVersion` y añade una instantánea con `previousVersionId`. El par ámbito y `versionId` identifica una versión. Hay una vigente en un elemento activo y ninguna en uno invalidado. Se permite referenciar una versión `superseded` existente en el mismo ámbito si el destino sigue activo y es legible. La invalidación conserva enlaces anteriores, historial y resultados, marca obsoletas las referencias de tareas y bloquea nuevas referencias y actualizaciones.
 - **Permisos y confidencialidad:** política deny-by-default sobre `PermissionEngine` separada de tareas y agentes. Se distinguen `context.create`, `context.read`, `context.list`, `context.update` (propietario), `context.update-any` (otros sujetos), `context.invalidate` (propietario), `context.invalidate-any` (otros sujetos), `context.reference` y `event.subscribe` sobre `event:context`. Sin `context.read`, las respuestas de escritura se proyectan redactadas y `ContextVersionConflictError` oculta `currentVersion`. En `PermissionAuditLog`, tanto `scopeId` como `contextId` se anonimizan mediante referencias opacas HMAC por instancia.
 - **Protección de datos y límites:** validación estricta de objetos planos sin accessors/claves prohibidas, clonado profundo inmutable, límites configurables (`maxContextEntries: 1000`, `maxContextVersionsPerEntry: 50`, `maxContextContentBytes: 32 KiB`, metadatos `8 KiB`) y rechazo previo al almacenamiento ante patrones conocidos de secretos o campos de credenciales (`apiKey`, `token`, `password`, etc.). Como límite conocido, la detección por patrones no sustituye el aislamiento de credenciales en el host ni detecta secretos opacos sin formato reconocible.
-- **Eventos estructurales y preparación para Dashboard / Fase 0.5-B:** `subscribeContext` emite `context.created`, `context.updated`, `context.invalidated` y `context.referenced` con metadatos estructurales (sin contenido, títulos ni metadatos privados), filtrados por `context.read` y `task.read`. Para la **Fase 0.5-B**, los campos `scopeId`, `kind`, `tags`, `provenance.sourceTaskId`, `references` y `TaskContextReferenceStatus` ofrecen los puntos de anclaje deterministas para detectar lecturas repetidas, trabajo equivalente y referencias obsoletas sin heurísticas prematuras. Para el **Dashboard (Fase 0.7)**, el futuro `CoreDataSource` (sobre `DashboardDataSource` en un host Node.js local) proyectará estos eventos y vistas sin modificar la interfaz visual actual ni debilitar `PermissionEngine`.
+- **Visibilidad.** Las cuatro vistas de registros y las respuestas legibles comparten proyección. Se exige `task.read` para la tarea de origen y `context.read` para cada destino. Si se oculta un vínculo, también se omiten fuente libre, etiquetas y metadatos de procedencia. Los filtros se aplican después. Se conserva la atribución del productor del elemento legible. El título, el contenido y el motivo de invalidación pertenecen al propio elemento. El publicador debe evitar copiar allí datos restringidos.
+- **Eventos.** Cada suscriptor requiere lectura del elemento. Se oculta el origen sin lectura de tarea y se omite por completo una referencia de tarea ilegible. El recuento incluye solo vínculos visibles de la versión emitida y se omite si no hay ninguno visible.
+- **Errores.** Sin lectura ni permiso sobre terceros, actualizar o invalidar un elemento ajeno o ausente produce la misma denegación para la acción `-any`, con el recurso solicitado y la decisión de política. Se protegen tipo, mensaje y propiedades observables frente a ese oráculo. Las marcas de evaluación varían y no se garantiza tiempo constante.
+- **Compromiso.** Se clonan y congelan datos planos, rechazando proxies y accesores antes de consultar colaboradores. El motor excluye escrituras de contexto anidadas durante la preparación. Tras validar permisos, respuesta, reloj e ID del evento, el almacén revalida la instantánea base y los límites. El cambio y el encolado se realizan en un tramo síncrono sin llamadas externas. Se libera la exclusión antes de entregar en orden. Un observador puede iniciar otra escritura. Una comprobación de entrega fallida o una excepción del observador solo afecta a esa entrega.
+
+### 6.2 Medición prevista y dependencias
+
+Actualmente, `TaskResult.usage?` admite `TokenUsage` con `inputTokens` y `outputTokens` enteros seguros no negativos. El motor valida los resultados y usa un reloj UTC inyectable. Una tarea cancelada puede seguir ocupando el turno mientras el proveedor termina. Estos datos no permiten inferir tiempo activo ni coste.
+
+En 0.5-B se prevé validar observaciones del motor, conservarlas en memoria con identidad y retención acotadas y calcular métricas solo sobre datos autorizados. Se distinguirán las observaciones, las declaraciones de proveedores, los cálculos, las simulaciones y los valores desconocidos. La suma de duraciones por agente y la unión de intervalos se calcularán por separado. Un intervalo sin evidencia de actividad seguirá siendo desconocido.
+
+En 0.5-C, las versiones, la procedencia y `TaskContextReferenceStatus` permitirán fundamentar decisiones de reutilización. Los adaptadores reales de 0.6 deberán documentar la semántica de tokens, cuotas y costes. En 0.7, `CoreDataSource` consumirá vistas autorizadas con su procedencia y cobertura. La demo actual usa `SimulatedDataSource`.
+
+<a id="comunicaciones-fiables"></a>
+
+### 6.3 Comunicaciones fiables previstas para 0.6–0.8
+
+Requisitos de diseño de [ADR-031](DECISIONS.md#adr-031). Hoy las operaciones del contexto son síncronas y locales. El motor carece de servidor de control, registro duradero de decisiones y recuperación tras reinicio.
+
+#### Identidad y efectos en 0.6
+
+| Concepto | Qué identifica |
+|---|---|
+| Request ID | Solicitud concreta de decisión, estable al volver a enviarla. |
+| Message ID | Mensaje individual. Una retransmisión puede tener otro ID. |
+| Operation ID | Efecto lógico pretendido, estable entre intentos y dispositivos. |
+| Idempotency key | Reintentos equivalentes del mismo efecto dentro del ámbito y la identidad autorizada. Puede coincidir con Operation ID si la relación es unívoca. |
+| Correlation ID | Relación entre solicitud, respuestas y eventos. Puede reutilizar el Request ID si basta. |
+| Session ID | Sesión autenticada y revocable desde la que se actúa. |
+| Execution ID | Ejecución concreta del trabajo, distinta de los intentos de transporte. |
+
+Son responsabilidades conceptuales. Solo se crearán campos separados donde difiera su significado. Ningún ID aleatorio autentica al remitente.
+
+1. Vincular la versión de solicitud a solicitante, operador autorizado, ámbito, tarea, agente, operación, parámetros canónicos, alcance permitido y vencimiento. Cambiar la operación exige otra solicitud y deja obsoleta la anterior. La aprobación queda limitada a esa acción y respeta permisos, sandbox y restricciones del proveedor.
+2. Autenticar y revalidar sesión, sujeto, ámbito y permisos incluso para consultar una decisión previa. Rechazar mensajes alterados, de una sesión revocada o de otro ámbito. Para decidir, comprobar también vigencia, versión y que la tarea aún espera respuesta.
+3. Resolver atómicamente la primera decisión válida sobre la versión pendiente, incluso con distintas claves o dispositivos. Registrar decisión, identidad, contenido normalizado y evento de forma coherente. Misma clave y contenido recuperan el resultado autorizado. Contenido distinto produce conflicto. Otra decisión incompatible recibe el estado real autorizado o un conflicto.
+4. Antes de despachar, volver a validar la vinculación y consumir la autorización una sola vez mediante una transición atómica asociada a la operación. Una repetición nunca inicia otra ejecución. Revocar después del consumo no deshace efectos externos.
+5. Acotar el registro por tamaño y tiempo en función de la vigencia y ventana de recuperación. Conservar evidencia de consumo mientras una solicitud pueda ser válida. Si falta capacidad, bloquear nuevas admisiones antes de perder esa evidencia. Tras purgar, rechazar identidades antiguas o desconocidas y exigir conciliación o una nueva decisión explícita. Una clave ausente por sí sola nunca habilita ejecutar.
+
+Separar entrega, procesamiento, decisión, consumo, ejecución externa y confirmación del resultado. Si se corta la comunicación con un proveedor después del despacho, mantener el resultado incierto. Consultar su estado o reutilizar una clave solo con garantías compatibles y verificadas. Sin reconciliación fiable ni idempotencia del proveedor, detener el reintento automático y pedir revisión. La unicidad local de una decisión tiene un alcance menor que una garantía de ejecución exactamente una vez de extremo a extremo.
+
+Entre agentes, los avisos informativos pueden admitir pérdidas según su uso. Las publicaciones de contexto requieren versión y procedencia. Las solicitudes de trabajo, autorizaciones y órdenes de ciclo de vida requieren control de efectos e idempotencia. Las respuestas a preguntas deben corresponder a una solicitud vigente. Duplicar un mensaje no crea dos tareas y una respuesta tardía nunca reemplaza un estado terminal. Disponer de un canal no concede permisos.
+
+#### Confirmación y reconciliación en 0.7
+
+| Plano | Estados previstos |
+|---|---|
+| Interfaz y envío | Pendiente, enviando, confirmación desconocida. |
+| Decisión del motor | Pendiente, aceptada, rechazada, caducada, cancelada. |
+| Ejecución | Sin iniciar, en cola, en curso, completada, fallida, cancelada, resultado desconocido. |
+
+La interfaz solo mostrará una decisión definitiva tras validar una respuesta del servicio que identifique solicitud, versión, operación y estado comprometido. El envío, la recepción, un código HTTP genérico o una animación no bastan. Una aprobación puede seguir pendiente de ejecución.
+
+Al perder conexión, marcar la copia local como antigua. Al volver, autenticar, comprobar permisos y consultar en el servicio las solicitudes pendientes, decisiones previas y operaciones inciertas. Reemplazar estados obsoletos con el estado vigente, sin ejecutar el historial del navegador. Si faltan pruebas fiables, mostrar la incertidumbre y bloquear efectos inseguros.
+
+#### Fronteras de confianza y recuperación en 0.7–0.8
+
+- **Navegador y dispositivo.** Tratar las entradas del panel como externas. Autenticar al operador incluso en localhost, usar sesiones revocables con caducidad, custodiar credenciales y separar la demo pública, sin conexiones ni credenciales de instalaciones privadas.
+- **Servicio local.** Funcionar sin Internet. Escuchar por defecto solo en loopback IPv4/IPv6 (`127.0.0.1`, `::1`). Evitar `0.0.0.0`, `::`, UPnP y apertura automática de puertos. Validar Host y Origin, restringir CORS, proteger frente a CSRF cuando corresponda y rechazar sitios no autorizados. Validar entradas, limitar frecuencia y auditar decisiones sin secretos.
+- **Transporte remoto.** Evaluar VPN privada, túnel autenticado, intermediario seguro o conexión cifrada entre dispositivos autorizados. Exigir cifrado y autenticación estándar al salir del equipo, por ejemplo TLS con verificación de certificados. Excluir criptografía propia y autorizaciones o credenciales en claro. La VPN no sustituye la autenticación ni la autorización de UAO. No se ha elegido proveedor.
+- **Orquestador, agentes y adaptadores.** El servicio traduce una sesión validada a un sujeto de confianza. El núcleo comprueba cada operación y su vigencia. El agente propone acciones, el adaptador limita el despacho a las aprobadas y el proveedor solo acredita lo que permite verificar su contrato.
+- **Reinicio.** Antes de permitir efectos remotos recuperables, adelantar a 0.8 el registro duradero mínimo de identidades, decisiones, consumo, resultados conocidos o inciertos y eventos asociados, con retención y recuperación coherentes. Si al arrancar no se puede distinguir entre pendiente, despachado y consumido, bloquear la recuperación automática. Sin ese registro las garantías se limitan al proceso y los efectos remotos quedan deshabilitados. SQLite y la persistencia general siguen en Post-MVP.
+
+#### Casos de aceptación pendientes
+
+| Fallo que se deberá simular | Resultado exigido |
+|---|---|
+| El envío se pierde antes de llegar | Mostrar confirmación desconocida, consultar y reenviar la misma solicitud solo si sigue pendiente y vigente. |
+| Se pierde la respuesta después del compromiso | Recuperar la decisión original sin repetir el efecto ni crear otra operación. |
+| Mensajes duplicados, retrasados o fuera de orden | Deduplicar por operación, comprobar versión y conservar el estado terminal. |
+| Desconexión durante el trabajo, pérdida de Internet, cambio de red móvil o suspensión de Windows | Separar conexión y ejecución. Revalidar caducidad y consultar el resultado al volver. |
+| Cierre y reapertura del navegador o reconexión con datos antiguos | Distinguir la copia antigua del estado autorizado recuperado y descartar órdenes obsoletas. |
+| Reinicio del ordenador o servicio UAO durante el despacho | Recuperar el consumo registrado o bloquear la repetición si hay incertidumbre. |
+| Agente detenido, autorización tardía, sesión revocada o parámetros modificados | Rechazar la decisión sin generar efectos. |
+| Aceptación desde el móvil y rechazo desde el ordenador | Una decisión comprometida, un único consumo posible y respuesta coherente al segundo dispositivo. |
+
+En 0.5-B se reservará la distinción entre mensaje enviado, recibido, solicitud validada, decisión comprometida, retransmisión, duplicado descartado, operación iniciada, completada y resultado incierto. Solo se registrarán hechos observables cuando existan sus fuentes. Una retransmisión no suma trabajo ni vuelve a contabilizar tokens. UAO no genera actividad ni heartbeats artificiales.
 
 ## 7. Evolución
 
@@ -181,6 +257,6 @@ Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008
 - **Dashboard y demo:** consumidor de eventos y frontera controlada sobre el núcleo, nunca fuente de verdad; la demo pública funcionará a coste 0 € sin secretos en cliente.
 - **Post-MVP:** persistencia SQLite, servidor MCP, concurrencia avanzada y proveedores adicionales (OpenCode, FreeLLMAPI y otros) quedan para fases posteriores al 31 de diciembre de 2026.
 
-## 8. Fuera de alcance actual (estado tras Fase 0.5-A)
+## 8. Fuera de alcance actual (estado tras Fase 0.5-A-R)
 
-A día de hoy siguen sin implementarse: detección de trabajo redundante y métricas agregadas reales (Fase 0.5-B), adaptadores reales de Codex CLI y Antigravity CLI y contratos de intervención humana (Fase 0.6), conexión real del dashboard con `TaskEngine` y bandeja local de solicitudes (Fase 0.7), acceso remoto privado autenticado (**UAO Remote Control**, Fase 0.8), persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. El `dev-runner` interno (`tools/dev-runner/`) permanece temporalmente aparcado. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).
+A día de hoy siguen sin implementarse: telemetría verificable (0.5-B), detección de trabajo redundante (0.5-C), adaptadores reales de Codex CLI y Antigravity CLI y contratos de intervención humana (Fase 0.6), conexión real del dashboard con `TaskEngine` y bandeja local de solicitudes (Fase 0.7), acceso remoto privado autenticado (**UAO Remote Control**, Fase 0.8), persistencia/SQLite, MCP, scheduler avanzado y licencia/publicación. El `dev-runner` interno (`tools/dev-runner/`) permanece temporalmente aparcado. La hoja de ruta y la separación entre MVP (Hack Club Clanker) y Post-MVP están en [`docs/ROADMAP.md`](ROADMAP.md).

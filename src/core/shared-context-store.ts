@@ -23,11 +23,12 @@ import {
   ContextVersionNotFoundError,
   DuplicateEntityError,
 } from "./errors.js";
-import { cloneMetadata } from "./immutable.js";
+import { clonePlainInput } from "./immutable.js";
 import {
   assertClock,
   assertIdGenerator,
   assertNonEmptyString,
+  assertPlainObject,
   assertSafePlainObject,
   assertValidIdentifier,
   defaultIdGenerator,
@@ -178,11 +179,16 @@ interface InternalContextEntry {
   readonly scopeId: ContextScopeId;
   readonly kind: ContextKind;
   readonly ownerSubjectId: SubjectId;
-  readonly versions: InternalContextVersion[];
-  invalidatedAt: IsoTimestamp | undefined;
-  invalidationReason: string | undefined;
-  invalidatedBySubjectId: SubjectId | undefined;
-  lastTimestamp: IsoTimestamp;
+  readonly versions: readonly InternalContextVersion[];
+  readonly invalidatedAt: IsoTimestamp | undefined;
+  readonly invalidationReason: string | undefined;
+  readonly invalidatedBySubjectId: SubjectId | undefined;
+  readonly lastTimestamp: IsoTimestamp;
+}
+
+interface PreparedContextWrite {
+  readonly record: ContextRecord;
+  readonly commit: () => void;
 }
 
 interface InternalTaskContextRef {
@@ -217,6 +223,7 @@ export function assertValidContextScopeId(
   ) {
     throw new TypeError(`${label} must be a valid context scope identifier.`);
   }
+  assertNoSecretsInString(value, label);
 }
 
 export function assertValidContextId(
@@ -232,6 +239,12 @@ export function assertValidContextId(
   ) {
     throw new TypeError(`${label} must be a valid context identifier.`);
   }
+  assertNoSecretsInString(value, label);
+}
+
+export function assertContextTaskId(value: unknown): asserts value is TaskId {
+  assertValidIdentifier(value, "Context task id");
+  assertNoSecretsInString(value, "Context task id");
 }
 
 export function assertValidContextVersion(
@@ -305,14 +318,24 @@ export function toContextVersionId(
   return `${contextId}:v${version}`;
 }
 
+export function snapshotContextInput<T extends object>(
+  input: T,
+  allowed: ReadonlySet<string>,
+  label: string,
+): T {
+  const snapshot = clonePlainInput(input, label);
+  assertAllowedKeys(snapshot, allowed, label);
+  return snapshot;
+}
+
 function assertAllowedKeys(
-  obj: Record<string, unknown>,
+  obj: object,
   allowed: ReadonlySet<string>,
   label: string,
 ): void {
   for (const key of Object.getOwnPropertyNames(obj)) {
     if (!allowed.has(key)) {
-      throw new TypeError(`${label} contains unexpected property: ${key}`);
+      throw new TypeError(`${label} contains an unexpected property.`);
     }
   }
 }
@@ -399,16 +422,16 @@ function normalizeMetadata(
   if (value === undefined) {
     return undefined;
   }
-  const cloned = cloneMetadata(value, "Context metadata");
-  const bytes = Buffer.byteLength(JSON.stringify(cloned), "utf8");
+  assertPlainObject(value, "Context metadata");
+  const bytes = Buffer.byteLength(JSON.stringify(value), "utf8");
   if (bytes > MAX_CONTEXT_METADATA_BYTES) {
     throw new ContextLimitError(
       "maxContextMetadataBytes",
       MAX_CONTEXT_METADATA_BYTES,
     );
   }
-  assertNoSecretsInPlainData(cloned, "Context metadata");
-  return cloned;
+  assertNoSecretsInPlainData(value, "Context metadata");
+  return value;
 }
 
 function normalizeContent(
@@ -447,7 +470,8 @@ function normalizeContent(
     if (!dataProp.present || !dataProp.valid) {
       throw new TypeError("Context structured data is missing or invalid.");
     }
-    const cloned = cloneMetadata(dataProp.value, "Context structured data");
+    const cloned = dataProp.value;
+    assertPlainObject(cloned, "Context structured data");
     const bytes = Buffer.byteLength(JSON.stringify(cloned), "utf8");
     if (bytes > maxContentBytes) {
       throw new ContextLimitError("maxContextContentBytes", maxContentBytes);
@@ -507,7 +531,7 @@ function normalizeContent(
     });
   }
 
-  throw new TypeError(`Unknown context content kind: ${String(kind)}`);
+  throw new TypeError("Context content kind is invalid.");
 }
 
 /** Validates raw reference inputs and enforces scope isolation. */
@@ -559,10 +583,11 @@ export function normalizeContextListFilter(
   if (raw === undefined) {
     return undefined;
   }
-  assertSafePlainObject(raw, "ContextListFilter");
-  assertAllowedKeys(raw, ALLOWED_FILTER_KEYS, "ContextListFilter");
+  const filter = clonePlainInput(raw, "ContextListFilter");
+  assertSafePlainObject(filter, "ContextListFilter");
+  assertAllowedKeys(filter, ALLOWED_FILTER_KEYS, "ContextListFilter");
 
-  const kindProp = readOwnDataProperty(raw, "kind");
+  const kindProp = readOwnDataProperty(filter, "kind");
   let kind: ContextKind | undefined;
   if (kindProp.present) {
     if (!kindProp.valid) {
@@ -576,7 +601,7 @@ export function normalizeContextListFilter(
     }
   }
 
-  const statusProp = readOwnDataProperty(raw, "status");
+  const statusProp = readOwnDataProperty(filter, "status");
   let status: "active" | "invalidated" | undefined;
   if (statusProp.present) {
     if (!statusProp.valid) {
@@ -590,7 +615,7 @@ export function normalizeContextListFilter(
     }
   }
 
-  const tagProp = readOwnDataProperty(raw, "tag");
+  const tagProp = readOwnDataProperty(filter, "tag");
   let tag: string | undefined;
   if (tagProp.present) {
     if (!tagProp.valid) {
@@ -604,17 +629,14 @@ export function normalizeContextListFilter(
     }
   }
 
-  const sourceTaskProp = readOwnDataProperty(raw, "sourceTaskId");
+  const sourceTaskProp = readOwnDataProperty(filter, "sourceTaskId");
   let sourceTaskId: TaskId | undefined;
   if (sourceTaskProp.present) {
     if (!sourceTaskProp.valid) {
       throw new TypeError("ContextListFilter sourceTaskId is invalid.");
     }
     if (sourceTaskProp.value !== undefined) {
-      assertValidIdentifier(
-        sourceTaskProp.value,
-        "ContextListFilter sourceTaskId",
-      );
+      assertContextTaskId(sourceTaskProp.value);
       sourceTaskId = sourceTaskProp.value;
     }
   }
@@ -715,10 +737,36 @@ export class SharedContextStore {
       options.maxContentBytes ?? DEFAULT_MAX_CONTEXT_CONTENT_BYTES;
   }
 
-  create(input: StoreCreateContextInput): ContextRecord {
+  // No collaborator runs between the final state check and publication.
+  #prepareEntry(
+    entry: InternalContextEntry,
+    snapshot: InternalContextVersion,
+    previous?: InternalContextEntry,
+  ): PreparedContextWrite {
+    const key = toContextResourceId(entry.scopeId, entry.id);
+    return {
+      record: buildContextRecord(entry, snapshot),
+      commit: () => {
+        if (this.#entries.get(key) !== previous ||
+            (previous === undefined && this.#entries.size >= this.#maxEntries) ||
+            entry.versions.length > this.#maxVersionsPerEntry ||
+            snapshot.version !== entry.versions.length) {
+          throw new Error("Context changed before commit.");
+        }
+        this.#entries.set(key, entry);
+        if (previous === undefined) {
+          const ids = this.#scopeIndex.get(entry.scopeId) ?? new Set<ContextId>();
+          ids.add(entry.id);
+          this.#scopeIndex.set(entry.scopeId, ids);
+        }
+      },
+    };
+  }
+
+  prepareCreate(input: StoreCreateContextInput): PreparedContextWrite {
     assertValidContextScopeId(input.scopeId, "Context scopeId");
     if (!isContextKind(input.kind)) {
-      throw new TypeError(`Unknown context kind: ${String(input.kind)}`);
+      throw new TypeError("Context kind is invalid.");
     }
 
     let id: ContextId;
@@ -800,22 +848,14 @@ export class SharedContextStore {
       lastTimestamp: createdAt,
     };
 
-    this.#entries.set(storageKey, entry);
-    let scopeSet = this.#scopeIndex.get(input.scopeId);
-    if (scopeSet === undefined) {
-      scopeSet = new Set<ContextId>();
-      this.#scopeIndex.set(input.scopeId, scopeSet);
-    }
-    scopeSet.add(id);
-
-    return buildContextRecord(entry, versionSnapshot);
+    return this.#prepareEntry(entry, versionSnapshot);
   }
 
-  update(
+  prepareUpdate(
     scopeId: ContextScopeId,
     contextId: ContextId,
     input: StoreUpdateContextInput,
-  ): ContextRecord {
+  ): PreparedContextWrite {
     assertValidContextScopeId(scopeId, "Context scopeId");
     assertValidContextId(contextId, "Context id");
     assertValidContextVersion(input.expectedVersion, "Context expectedVersion");
@@ -903,16 +943,18 @@ export class SharedContextStore {
         : {}),
     });
 
-    entry.versions.push(nextSnapshot);
-    entry.lastTimestamp = createdAt;
-    return buildContextRecord(entry, nextSnapshot);
+    return this.#prepareEntry({
+      ...entry,
+      versions: [...entry.versions, nextSnapshot],
+      lastTimestamp: createdAt,
+    }, nextSnapshot, entry);
   }
 
-  invalidate(
+  prepareInvalidation(
     scopeId: ContextScopeId,
     contextId: ContextId,
     input: StoreInvalidateContextInput,
-  ): ContextRecord {
+  ): PreparedContextWrite {
     assertValidContextScopeId(scopeId, "Context scopeId");
     assertValidContextId(contextId, "Context id");
     if (input.expectedVersion !== undefined) {
@@ -958,12 +1000,13 @@ export class SharedContextStore {
       entry.lastTimestamp,
     );
 
-    entry.invalidatedAt = invalidatedAt;
-    entry.invalidationReason = reason;
-    entry.invalidatedBySubjectId = input.actor.id;
-    entry.lastTimestamp = invalidatedAt;
-
-    return buildContextRecord(entry, latest);
+    return this.#prepareEntry({
+      ...entry,
+      invalidatedAt,
+      invalidationReason: reason,
+      invalidatedBySubjectId: input.actor.id,
+      lastTimestamp: invalidatedAt,
+    }, latest, entry);
   }
 
   getOwnerSubjectId(
@@ -1029,10 +1072,7 @@ export class SharedContextStore {
     return this.#entries.has(toContextResourceId(scopeId, contextId));
   }
 
-  listByScope(
-    scopeId: ContextScopeId,
-    filter?: ContextListFilter,
-  ): readonly ContextRecord[] {
+  listByScope(scopeId: ContextScopeId): readonly ContextRecord[] {
     assertValidContextScopeId(scopeId, "Context scopeId");
     const ids = this.#scopeIndex.get(scopeId);
     if (ids === undefined || ids.size === 0) {
@@ -1048,59 +1088,34 @@ export class SharedContextStore {
       if (latest === undefined) {
         continue;
       }
-      const record = buildContextRecord(entry, latest);
-      if (filter !== undefined) {
-        if (filter.kind !== undefined && record.kind !== filter.kind) {
-          continue;
-        }
-        if (filter.status !== undefined && record.status !== filter.status) {
-          continue;
-        }
-        if (
-          filter.tag !== undefined &&
-          !(record.provenance.tags?.includes(filter.tag) ?? false)
-        ) {
-          continue;
-        }
-        if (
-          filter.sourceTaskId !== undefined &&
-          record.provenance.sourceTaskId !== filter.sourceTaskId
-        ) {
-          continue;
-        }
-      }
-      records.push(record);
+      records.push(buildContextRecord(entry, latest));
     }
     return Object.freeze(records);
   }
 
-  referenceFromTask(
+  prepareTaskReference(
     taskId: TaskId,
     scopeId: ContextScopeId,
     contextId: ContextId,
     version: number,
     actorSubjectId: SubjectId,
+    canRead: (scopeId: ContextScopeId, contextId: ContextId) => boolean,
   ): {
     readonly reference: TaskContextReferenceStatus;
     readonly kind: ContextKind;
-    readonly created: boolean;
+    readonly commit?: () => void;
   } {
     assertValidIdentifier(taskId, "Task id");
     assertValidContextScopeId(scopeId, "Context scopeId");
     assertValidContextId(contextId, "Context id");
     assertValidContextVersion(version, "Context version");
 
-    const entry = this.#requireEntry(scopeId, contextId);
-    if (entry.invalidatedAt !== undefined) {
-      throw new ContextInvalidatedError(scopeId, contextId);
-    }
-    const snapshot = entry.versions[version - 1];
-    if (snapshot === undefined) {
-      throw new ContextVersionNotFoundError(scopeId, contextId, version);
-    }
-
+    const { entry, snapshot } = this.#referenceTarget(scopeId, contextId, version);
     const existingBucket = this.#taskReferences.get(taskId);
     if (existingBucket !== undefined && existingBucket.scopeId !== scopeId) {
+      if (!existingBucket.refs.some((ref) => canRead(ref.scopeId, ref.contextId))) {
+        throw new Error("Cannot attach this context reference to the task.");
+      }
       throw new ContextScopeMismatchError(existingBucket.scopeId, scopeId);
     }
 
@@ -1111,7 +1126,6 @@ export class SharedContextStore {
         return {
           reference: this.#buildTaskRefStatus(alreadyRecorded, entry),
           kind: entry.kind,
-          created: false,
         };
       }
       if (existingBucket.refs.length >= MAX_TASK_CONTEXT_REFERENCES) {
@@ -1137,22 +1151,24 @@ export class SharedContextStore {
       referencedBySubjectId: actorSubjectId,
     });
 
-    let bucket = existingBucket;
-    if (bucket === undefined) {
-      bucket = {
-        scopeId,
-        refs: [],
-        byKey: new Map<string, InternalTaskContextRef>(),
-      };
-      this.#taskReferences.set(taskId, bucket);
-    }
-    bucket.refs.push(ref);
-    bucket.byKey.set(refKey, ref);
-
+    const bucket = existingBucket ?? {
+      scopeId,
+      refs: [],
+      byKey: new Map<string, InternalTaskContextRef>(),
+    };
     return {
       reference: this.#buildTaskRefStatus(ref, entry),
       kind: entry.kind,
-      created: true,
+      commit: () => {
+        if (this.#taskReferences.get(taskId) !== existingBucket ||
+            this.#requireEntry(scopeId, contextId) !== entry ||
+            bucket.byKey.has(refKey) || bucket.refs.length >= MAX_TASK_CONTEXT_REFERENCES) {
+          throw new Error("Context reference changed before commit.");
+        }
+        bucket.refs.push(ref);
+        bucket.byKey.set(refKey, ref);
+        this.#taskReferences.set(taskId, bucket);
+      },
     };
   }
 
@@ -1186,6 +1202,18 @@ export class SharedContextStore {
     return entry;
   }
 
+  #referenceTarget(scopeId: ContextScopeId, contextId: ContextId, version: number) {
+    const entry = this.#requireEntry(scopeId, contextId);
+    if (entry.invalidatedAt !== undefined) {
+      throw new ContextInvalidatedError(scopeId, contextId);
+    }
+    const snapshot = entry.versions[version - 1];
+    if (snapshot === undefined) {
+      throw new ContextVersionNotFoundError(scopeId, contextId, version);
+    }
+    return { entry, snapshot };
+  }
+
   #resolveReferences(
     scopeId: ContextScopeId,
     inputs: readonly ContextReferenceInput[] | undefined,
@@ -1198,15 +1226,7 @@ export class SharedContextStore {
       if (ref.scopeId !== scopeId) {
         throw new ContextScopeMismatchError(scopeId, ref.scopeId);
       }
-      const entry = this.#requireEntry(ref.scopeId, ref.contextId);
-      const snapshot = entry.versions[ref.version - 1];
-      if (snapshot === undefined) {
-        throw new ContextVersionNotFoundError(
-          ref.scopeId,
-          ref.contextId,
-          ref.version,
-        );
-      }
+      const { snapshot } = this.#referenceTarget(ref.scopeId, ref.contextId, ref.version);
       resolved.push(
         Object.freeze({
           scopeId: ref.scopeId,

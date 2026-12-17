@@ -8,7 +8,7 @@ Fuente canónica de instrucciones para cualquier agente (humano o IA) que trabaj
 - Objetivo de producto: plataforma universal de orquestación multiagente, agnóstica de proveedor, diferenciada por **maximizar la calidad del desarrollo por token consumido**, no por ejecutar muchos agentes en paralelo.
 - Meta de entrega: **Hack Club Clanker** — MVP funcional, open source y con demo web pública antes del **31 de diciembre de 2026**, con presupuesto adicional de **0 €**.
 - Entornos de trabajo: Windows y Linux (Node.js >= 22, bajo consumo de recursos).
-- Fase actual: **0.5-A completada y validada** en Windows nativo (`build`, `typecheck`, 141 pruebas del núcleo en 35 suites y 17 pruebas del dashboard en 6 suites). Siguiente subfase planificada: **0.5-B — Detección de trabajo redundante y métricas reales** (pendiente de autorización explícita antes de modificar código del producto). `tools/dev-runner/` permanece temporalmente aparcado.
+- Fase actual: **0.5-A-R implementada, pendiente de revisión independiente** (ADR-029 y ADR-030). **0.5-B — Telemetría, consumo y eficiencia** sigue bloqueada hasta esa revisión y autorización expresa. La detección de trabajo redundante corresponde a **0.5-C**. `tools/dev-runner/` permanece temporalmente aparcado.
 
 ## 2. Reglas de alcance
 
