@@ -768,3 +768,46 @@ Con 0.5-C-R cerrada y el defecto residual en `#stillValid` corregido (revalidaci
 - Compatibilidad real de protocolo de las versiones instaladas (`agy 1.6.0`, `codex 0.178.0`, `opencode 1.19.6`) no ejecutada todavía (sin inferencia en 0.6-A).
 - Consumo real de tokens, cuota y coste adicional siguen `unknown` salvo fuente oficial verificable.
 - Identidad de intento/ejecución multi-intento y registro duradero de aprobaciones quedan para 0.6-C y 0.8 respectivamente.
+
+<a id="adr-036"></a>
+
+## ADR-036 — Primer adaptador ACP mínimo y procedencia confiable (0.6-B)
+
+**17 de diciembre de 2026 · Implementado y verificado offline; smoke test real pendiente de autorización expresa**
+
+### Contexto
+
+Siguiendo [ADR-035](#adr-035), 0.6-B implementa el primer adaptador real reutilizable (`AcpProvider`) sobre un cliente ACP stdio mínimo sin dependencias de runtime, inicialmente orientado a Antigravity (`agy acp`), junto con la procedencia explícita de adaptadores (B-03) en `ProviderRegistry` y `TaskEngine`.
+
+### Decisión
+
+1. **Subconjunto ACP v1 implementado (`src/providers/acp/`):**
+   - Transporte JSON-RPC 2.0 sobre `stdio` delimitado por salto de línea (`\n`, UTF-8, sin saltos de línea incrustados), con límites acotados de tamaño de trama (`maxMessageBytes`), solicitudes pendientes (`maxPendingRequests`), salida (`maxOutputLength`) y `stderr` (`maxStderrBytes`).
+   - Métodos cliente soportados: `initialize` (validando estrictamente `protocolVersion === 1` y declarando `clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }`), `session/new` (`mcpServers: []`), `session/prompt` y notificación `session/cancel`.
+   - Notificaciones servidor procesadas: `session/update` filtrada por `sessionId` activo (`agent_message_chunk` de texto).
+   - Solicitudes servidor->cliente: `session/request_permission` siempre **fail-closed** (prefiere opción `reject_once` si existe; en caso contrario responde `{ outcome: { outcome: "cancelled" } }`, nunca `allow_*`); cualquier otro método servidor->cliente (`fs/*`, `terminal/*`, etc.) se rechaza con `-32601` (`Method not found`).
+2. **Ciclo de vida del subproceso en Windows (`AcpClient` y `AcpProvider`):**
+   - Invocación segura con `spawn(..., { shell: false, windowsHide: true })`, ejecutable y argumentos fijos procedentes exclusivamente del host confiable (nunca de metadatos de tarea/agente) y rechazo en construcción de banderas que omitan permisos o sandbox (`--dangerously-skip-permissions`, `--yolo`, `--no-sandbox`, etc.).
+   - Una sesión y un subproceso aislado por ejecución; guardia de ejecución única (`#inFlight`); sin reintentos automáticos ni fallback.
+   - `session/cancel` o un `stopReason: "cancelled"` no prueban terminación del proceso. `AcpClient.close()` cierra `stdin`, espera la salida confirmada y escala a `SIGTERM`/`SIGKILL` si es necesario; si `settlement.settled` es `false`, `AcpProvider` devuelve fallo `acp_process_unsettled` y nunca informa recursos liberados.
+   - No se afirma contención completa de árboles de procesos nietos en Windows (`child.kill()` actúa sobre el PID hijo directo); esta limitación queda explícita.
+3. **Procedencia confiable de adaptadores (B-03):**
+   - `TaskEngine.registerProvider(subject, provider, { provenance })` permite al host confiable registrar la procedencia (`"real"` o `"simulated"`) en `ProviderRegistry` sin alterar `ProviderSummary` ni los contratos públicos de `src/contracts/`.
+   - Los adaptadores en `simulatedProviders` (como `MockProvider`) no pueden registrarse como `"real"` (se lanza `TypeError`). Ninguna respuesta `TaskResult` puede declarar o modificar `simulated`, `usageSource`, `cost` ni `quota`. `AcpProvider` omite `usage`, manteniendo `usage`, `cost` y `quota` en `"unknown"`.
+4. **Frontera de autorización y smoke test opt-in:**
+   - `AcpProvider` exige `authorized: true` explícito del host confiable para invocar un subproceso.
+   - `scripts/smoke-antigravity-acp.mjs` permanece fuera de `npm test`, exige `UAO_AUTHORIZE_LIVE_ACP_SMOKE=1`, usa directorio temporal aislado, `ANTIGRAVITY_ACP_ARGS` (`acp --stdio --sandbox --disable-telemetry`), timeout estricto y limpieza verificada. No se ha ejecutado inferencia real en 0.6-B.
+
+### Limitaciones pendientes
+
+- La compatibilidad en vivo con `agy 1.6.0` (handshake, formato exacto de `session/update` y restricciones reales de `--sandbox`) solo se confirmará tras autorización expresa del smoke test; las pruebas de 0.6-B/0.6-B-R validan el transporte y el protocolo de forma determinista contra un doble Node.js offline.
+- Denegar `session/request_permission` y usar un `cwd` temporal aislado **no** prueban aislamiento del sistema operativo ni garantizan contención de subprocesos descendientes en Windows (**D1**): `processSettled` confirma únicamente la salida del hijo directo. La ejecución con herramientas habilitadas permanece bloqueada hasta disponer de contención adecuada de descendientes.
+- Aprobaciones humanas interactivas, `CodexProvider`, persistencia de sesiones y puentes MCP quedan fuera de 0.6-B / 0.6-B-R.
+
+### Remediación 0.6-B-R (corrección de auditoría)
+
+- **Ciclo de vida del proceso (B1, B2, I1):** `AcpClient` distingue fallo de arranque (`!spawned && pid === undefined`) de errores posteriores al arranque (como `kill EPERM`), exigiendo siempre observación real del evento `exit` del hijo directo. Si tras el cierre acotado la terminación sigue incierta, `AcpProvider` mantiene `busy === true` y su promesa pendiente hasta confirmar la salida del hijo directo (preservando `draining` y recuperación autorizada de `TaskEngine`), registrando `unsettledShutdown: true` y fallo `acp_process_unsettled` sin inventar limpieza exitosa. La cancelación y el plazo compartido (`performance.now()`) se propagan por `initialize`, `session/new` y `session/prompt`.
+- **Registro confiable (B3):** `TaskEngine.registerProvider` restringe el registro de proveedores a sujetos `system` u `operator` autorizados incluso bajo políticas wildcard de agentes, preservando `PermissionEngine` y auditoría estructural denegada.
+- **Orquestación del smoke test (B4):** `scripts/smoke-antigravity-acp.mjs` corrige `new PermissionEngine({ policies })`, exige coincidencia exacta (`===` sin `trim()`), terminación normal (`end_turn`), reporte estrictamente estructural sin salida/errores/stderr crudos, y limpia el directorio temporal únicamente tras confirmar el cierre; si el cierre es incierto, conserva el directorio y reporta incertidumbre. Exporta `runAntigravitySmokeTest` para verificación offline con proveedor inyectado.
+- **Superficie, confidencialidad, límites y protocolo (I2–I6):** `AcpClient` deja de exportarse públicamente; `AcpProvider` rechaza ejecutables relativos y hereda por defecto un subconjunto mínimo de variables de entorno de SO/runtime; `createAntigravityAcpProvider` restringe el ejecutable a `agy`/`agy.exe` y argumentos fijos; `stopReason` se valida contra el conjunto ACP oficial (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`) y `sessionId` externo se omite de `AcpProviderInvocation`; se ignoran chunks vacíos, se acota la cola saliente de `stdin` (`maxOutgoingQueueBytes`) y el historial de invocaciones (`maxInvocations`); la recolección de salida se detiene síncronamente al recibir la respuesta de `session/prompt`, se rechaza UTF-8 inválido (`TextDecoder` fatal), el truncado no se presenta como éxito y `session/request_permission` valida sesión activa, turno activo, no cancelación y unicidad de `optionId`.
+- **Prerrequisitos locales antes de autorizar el smoke test en vivo:** (1) verificar soporte efectivo de `--sandbox` en `agy 1.6.0` bajo Windows, (2) confirmar modo de ejecución de solo texto sin herramientas ni escritura, (3) confirmar restricciones reales de sistema de archivos fuera del directorio temporal, (4) verificar manualmente cuenta activa y configuración de facturación con gasto adicional 0 €, y (5) autorización expresa separada del propietario antes de ejecutar `UAO_AUTHORIZE_LIVE_ACP_SMOKE=1`.

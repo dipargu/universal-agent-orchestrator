@@ -89,6 +89,10 @@ export type {
   UpdateContextRequest,
 } from "./task-engine.js";
 export type {
+  ProviderProvenance,
+  RegisterProviderOptions,
+} from "./provider-registry.js";
+export type {
   ProviderSummary,
   ReadonlyAgentRegistry,
   ReadonlyContextStore,

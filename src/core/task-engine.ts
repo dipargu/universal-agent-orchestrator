@@ -55,7 +55,11 @@ import {
   assertValidMaxAuditEntries,
 } from "./permission-audit-log.js";
 import { PermissionEngine, normalizeSubject } from "./permission-engine.js";
-import { ProviderRegistry } from "./provider-registry.js";
+import {
+  ProviderRegistry,
+  type ProviderProvenance,
+  type RegisterProviderOptions,
+} from "./provider-registry.js";
 import {
   toReadonlyAgentRegistry,
   toReadonlyContextStore,
@@ -556,7 +560,11 @@ export class TaskEngine {
     );
   }
 
-  registerProvider(subject: Subject, provider: Provider): Provider {
+  registerProvider(
+    subject: Subject,
+    provider: Provider,
+    options?: RegisterProviderOptions,
+  ): Provider {
     if (
       typeof provider !== "object" ||
       provider === null ||
@@ -564,18 +572,53 @@ export class TaskEngine {
     ) {
       throw new TypeError("Provider must be an object.");
     }
+    let provenance: ProviderProvenance | undefined;
+    if (options !== undefined) {
+      assertSafePlainObject(options, "RegisterProviderOptions");
+      for (const key of Object.getOwnPropertyNames(options)) {
+        if (key !== "provenance") {
+          throw new TypeError(
+            `RegisterProviderOptions contains unexpected property: ${key}`,
+          );
+        }
+      }
+      if (options.provenance !== undefined) {
+        if (options.provenance !== "real" && options.provenance !== "simulated") {
+          throw new TypeError(
+            "RegisterProviderOptions provenance must be 'real' or 'simulated'.",
+          );
+        }
+        provenance = options.provenance;
+      }
+    }
     const id = readSafeDataProperty(provider, "id", "Provider id");
     assertValidIdentifier(id, "Provider id");
-    this.#authorize(
-      subject,
-      "provider.register",
-      {
-        type: "provider",
-        id,
-      },
-      "entity",
-    );
-    return this.#providers.register(provider, id);
+    const resource: Resource = {
+      type: "provider",
+      id,
+    };
+    const normalizedSubject = normalizeSubject(subject);
+    if (
+      normalizedSubject.kind !== "system" &&
+      normalizedSubject.kind !== "operator"
+    ) {
+      const evaluatedAt = readClock(this.#clock, "TaskEngine clock");
+      const decision: PermissionDecision = Object.freeze({
+        allowed: false,
+        effect: "deny",
+        reasonCode: "default-deny",
+        reason:
+          "Provider registration is restricted to authorized system or operator subjects.",
+        subjectId: normalizedSubject.id,
+        action: "provider.register",
+        resource: Object.freeze({ ...resource }),
+        evaluatedAt,
+      });
+      this.#auditLog.record(decision, normalizedSubject.kind, "entity");
+      throw new PermissionDeniedError(decision);
+    }
+    this.#authorize(normalizedSubject, "provider.register", resource, "entity");
+    return this.#providers.register(provider, id, provenance);
   }
 
   registerAgent(subject: Subject, agent: Agent): Agent {
@@ -1341,7 +1384,11 @@ export class TaskEngine {
         Object.freeze({ scopeId, contextId, version, versionId, referencedAt })) : [];
     if (task !== this.#tasks.get(taskId)) return undefined;
     const provider = agent && this.#providers.get(agent.providerId);
-    const simulated = provider !== undefined && simulatedProviders.has(provider);
+    const simulated =
+      agent !== undefined &&
+      provider !== undefined &&
+      (simulatedProviders.has(provider) ||
+        this.#providers.getProvenance(agent.providerId) === "simulated");
     const usage = this.#results.get(taskId)?.usage;
     const { timing, interval } = this.#telemetry.snapshot(taskId);
     const metrics: TaskTelemetry = Object.freeze({
