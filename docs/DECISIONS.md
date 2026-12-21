@@ -811,3 +811,38 @@ Siguiendo [ADR-035](#adr-035), 0.6-B implementa el primer adaptador real reutili
 - **Orquestación del smoke test (B4):** `scripts/smoke-antigravity-acp.mjs` corrige `new PermissionEngine({ policies })`, exige coincidencia exacta (`===` sin `trim()`), terminación normal (`end_turn`), reporte estrictamente estructural sin salida/errores/stderr crudos, y limpia el directorio temporal únicamente tras confirmar el cierre; si el cierre es incierto, conserva el directorio y reporta incertidumbre. Exporta `runAntigravitySmokeTest` para verificación offline con proveedor inyectado.
 - **Superficie, confidencialidad, límites y protocolo (I2–I6):** `AcpClient` deja de exportarse públicamente; `AcpProvider` rechaza ejecutables relativos y hereda por defecto un subconjunto mínimo de variables de entorno de SO/runtime; `createAntigravityAcpProvider` restringe el ejecutable a `agy`/`agy.exe` y argumentos fijos; `stopReason` se valida contra el conjunto ACP oficial (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`) y `sessionId` externo se omite de `AcpProviderInvocation`; se ignoran chunks vacíos, se acota la cola saliente de `stdin` (`maxOutgoingQueueBytes`) y el historial de invocaciones (`maxInvocations`); la recolección de salida se detiene síncronamente al recibir la respuesta de `session/prompt`, se rechaza UTF-8 inválido (`TextDecoder` fatal), el truncado no se presenta como éxito y `session/request_permission` valida sesión activa, turno activo, no cancelación y unicidad de `optionId`.
 - **Prerrequisitos locales antes de autorizar el smoke test en vivo:** (1) verificar soporte efectivo de `--sandbox` en `agy 1.6.0` bajo Windows, (2) confirmar modo de ejecución de solo texto sin herramientas ni escritura, (3) confirmar restricciones reales de sistema de archivos fuera del directorio temporal, (4) verificar manualmente cuenta activa y configuración de facturación con gasto adicional 0 €, y (5) autorización expresa separada del propietario antes de ejecutar `UAO_AUTHORIZE_LIVE_ACP_SMOKE=1`.
+
+### Resultado del primer smoke test en vivo (WSL2 aislado)
+
+- **Entorno verificado:** usuario aislado de WSL2 `uaosmoke` (`/home/uaosmoke/uao-smoke`, ejecutable `/usr/local/bin/agy`).
+- **Resultado observado:** respuesta exacta `UAO_ACP_OK`, duración medida `8230.9928 ms`, finalización normal (`end_turn`), cierre confirmado del proceso hijo directo, cero procesos residuales observados y limpieza del espacio de trabajo temporal.
+- **Datos no disponibles:** tokens, coste adicional y cuota permanecen en `unknown`.
+- **Bloqueos vigentes:** la ejecución en vivo con herramientas habilitadas continúa bloqueada; la ejecución nativa en Windows 10 continúa bloqueada por aislamiento insuficiente.
+
+<a id="adr-037"></a>
+
+## ADR-037 — Centro de Control local mínimo sobre `TaskEngine` (0.7-A)
+
+**21 de diciembre de 2026 · Implementado y verificado localmente**
+
+### Contexto
+
+Para entregar un MVP demostrable antes del 31 de diciembre de 2026 (Hack Club Clanker) sin añadir dependencias ni un segundo motor de ejecución, el dashboard existente (`dashboard/`) debe conectarse al núcleo real (`TaskEngine` + `PermissionEngine`) manteniendo estrictamente separada la demo pública (`demo/`) y el límite de ejecución en vivo (`LIVE`).
+
+### Decisión
+
+1. **Backend HTTP local mínimo (`src/control-center/local-server.ts`) y arranque (`scripts/start-control-center.mjs`):**
+   - Vinculado exclusivamente a loopback (`127.0.0.1`, `localhost` o `::1`); rechaza cualquier dirección externa.
+   - Autenticación explícita generada por el host (`Authorization: Bearer <token>` + `X-UAO-CSRF` con comparación en tiempo constante), validación estricta de `Host`, `Origin` y `Sec-Fetch-Site`, sin cabeceras CORS permisivas, `Cache-Control: no-store`, CSP estricta y límites de tamaño de petición (`16 KiB`) y respuesta (`512 KiB`).
+   - El cliente nunca aporta identidades `Subject` confiables (cualquier campo `subject` en el cuerpo se rechaza con `400`). Toda lectura y mutación pasa por `TaskEngine` y `PermissionEngine` usando un `Subject` propiedad del host (`operator:local-control-center`).
+   - Expone únicamente el mínimo necesario: `GET /api/state`, `POST /api/tasks`, `POST /api/tasks/:taskId/start`, `POST /api/tasks/:taskId/cancel` y la ruta controlada `POST /api/live/smoke`.
+2. **Separación estricta de modos (`DEMO` / `LOCAL` / `LIVE`):**
+   - `DEMO`: `demo/` y `dashboard/index.html` estáticos conservan `SimulatedDataSource` sin ninguna referencia a `/api` ni conexión automática a un backend local.
+   - `LOCAL`: el servidor local inyecta `#uao-local-config` y carga `dashboard/src/local-main.js` + `dashboard/src/core-data-source.js` (polling acotado cada 500 ms), reutilizando `GraphView` y `ActivityView` con estados, resultados y telemetría reales de `TaskEngine` sobre `MockProvider` (etiquetado explícitamente como simulado; tokens, coste, cuota y tiempo activo en `Unknown` cuando no existen).
+   - `LIVE`: la ruta `/api/live/smoke` bloquea incondicionalmente `win32` (`windows_isolation_blocked`) sin fallback nativo en Windows y exige activación explícita del host (`liveSmokeEnabled: true`) más confirmación por solicitud (`RUN_UAO_ACP_SMOKE`) para ejecutar únicamente la tarea fija de solo texto aprobada (`Reply with exactly: UAO_ACP_OK`).
+
+### Consecuencias
+
+- Cero dependencias de runtime nuevas y cero duplicación de lógica de ejecución.
+- La edición de políticas desde el navegador permanece deshabilitada en modo `LOCAL` (`PermissionEngine` es autoridad exclusiva del backend).
+- La ejecución en vivo desde Windows sigue bloqueada hasta operar dentro de la frontera aislada WSL2 (`uaosmoke`).

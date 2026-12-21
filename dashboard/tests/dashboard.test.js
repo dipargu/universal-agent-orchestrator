@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { DashboardController } from "../src/controller.js";
+import { CoreDataSource } from "../src/core-data-source.js";
 import { INITIAL_AGENTS, STORAGE_KEY, loadLocalState } from "../src/model.js";
 import { computeConnectionGeometry } from "../src/geometry.js";
 import {
@@ -922,5 +923,127 @@ describe("UAO Dashboard — Individual agent lifecycle, continuity summaries & d
     );
 
     ctrl.dispose();
+  });
+});
+
+describe("UAO Dashboard — CoreDataSource local mode projection & demo separation", () => {
+  it("maps real TaskEngine state and telemetry honestly without fabricating messages or tokens", async () => {
+    const fakeState = {
+      mode: "local",
+      workspace: "local / TaskEngine",
+      liveCapability: {
+        available: false,
+        platform: "win32",
+        reason: "Blocked on native Windows",
+        approvedPrompt: "Reply with exactly: UAO_ACP_OK",
+        requiredConfirmation: "RUN_UAO_ACP_SMOKE",
+        runtimeHint: "WSL2 user uaosmoke",
+      },
+      executionState: {
+        phase: "idle",
+        busy: false,
+        logicallyFinished: true,
+        providerSettled: true,
+        orphanedExecutions: 0,
+      },
+      providers: [
+        { id: "mock-local", name: "Mock Provider (Local Simulated)", provenance: "simulated" },
+      ],
+      agents: [
+        { id: "frontend", name: "Frontend", providerId: "mock-local", role: "worker", tier: "free", enabled: true },
+      ],
+      tasks: [
+        {
+          task: {
+            id: "task-1",
+            description: "Check real core mapping",
+            status: "succeeded",
+            priority: "normal",
+            createdAt: "2026-12-21T17:00:00.000Z",
+            assignedAgentId: "frontend",
+          },
+          result: {
+            taskId: "task-1",
+            agentId: "frontend",
+            status: "succeeded",
+            output: "mock:task-1:frontend",
+            error: null,
+            startedAt: "2026-12-21T17:00:00.000Z",
+            finishedAt: "2026-12-21T17:00:00.100Z",
+          },
+          telemetry: {
+            taskId: "task-1",
+            status: "succeeded",
+            agentId: "frontend",
+            providerId: "mock-local",
+            simulated: true,
+            coverage: "complete",
+            observations: [],
+            references: [],
+            lifetimeMs: 100,
+            queueMs: 5,
+            executionMs: 95,
+            activityMs: "unknown",
+            usage: "unknown",
+            usageSource: "unknown",
+            cost: "unknown",
+            quota: "unknown",
+          },
+        },
+      ],
+      metrics: {
+        includesSimulations: true,
+        agents: [],
+        summedExecutionMs: 95,
+        elapsedExecutionMs: 95,
+        occupiedMs: 95,
+        activityMs: "unknown",
+        coverage: "complete",
+      },
+      events: [
+        {
+          id: "evt-1",
+          type: "task.succeeded",
+          timestamp: "2026-12-21T17:00:00.100Z",
+          taskId: "task-1",
+          agentId: "frontend",
+          payload: { status: "succeeded", previousStatus: "running", reason: "completed" },
+        },
+      ],
+    };
+
+    const calls = [];
+    const ds = new CoreDataSource({
+      apiBase: "/api",
+      authToken: "tok-test",
+      csrfToken: "csrf-test",
+      fetchFn: async (url, init) => {
+        calls.push({ url, init });
+        return { ok: true, status: 200, json: async () => fakeState };
+      },
+    });
+
+    await ds.refresh();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.headers.Authorization, "Bearer tok-test");
+
+    const snap = ds.getSnapshot();
+    assert.equal(snap.mode, "connected");
+    assert.equal(snap.simulated, true);
+    assert.equal(snap.agentStatuses.frontend, "Completed");
+    assert.equal(snap.inTransitMessages.length, 0);
+    assert.equal(snap.metrics.tasksCompleted, 1);
+    assert.equal(snap.metrics.tasksTotal, 1);
+    assert.equal(snap.metrics.durationMs, 95);
+    assert.equal(snap.metrics.inputTokens, null);
+    assert.equal(snap.metrics.costUsd, null);
+    assert.equal(snap.events.length, 1);
+    assert.equal(snap.events[0].type, "task.succeeded");
+
+    // Verify demo bundle never imports or references local backend
+    const demoBundle = readFileSync(resolve(repoRoot, "demo", "demo-bundle.js"), "utf8");
+    assert.equal(demoBundle.includes("CoreDataSource"), false);
+    assert.equal(demoBundle.includes("/api/state"), false);
+    ds.dispose();
   });
 });

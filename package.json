@@ -25,6 +25,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test \"dist-test/tests/*.test.js\"",
+    "control-center": "node scripts/start-control-center.mjs",
     "dev-runner:build": "tsc -p tools/dev-runner/tsconfig.json",
     "dev-runner:typecheck": "tsc -p tools/dev-runner/tsconfig.json --noEmit",
     "dev-runner:test": "tsc -p tools/dev-runner/tsconfig.json && node --test \"dist-dev-runner/tests/*.test.js\"",
