@@ -4,16 +4,23 @@ import type { ProviderId } from "../../contracts/index.js";
 import type { Clock, IdGenerator } from "../../core/runtime.js";
 import { AcpProvider } from "./acp-provider.js";
 
-/** Locally verified Antigravity CLI 1.6.0 ACP arguments (fixed allowlist; never uses permission-bypass flags). */
+/**
+ * Locally verified Antigravity CLI 1.6.x ACP arguments for Windows (`agy.exe`) and Linux (`agy`).
+ * Uses explicit `=false` boolean syntax and never passes permission-bypass flags.
+ * Note: `--sandbox` requires Windows 11 24H2+ AppContainer on Windows or unprivileged kernel
+ * sandboxing on Linux; hosts without native sandbox enforcement require external OS isolation.
+ */
 export const ANTIGRAVITY_ACP_ARGS: readonly string[] = Object.freeze([
   "acp",
   "--stdio",
   "--sandbox",
   "--disable-telemetry",
+  "--include-default-customizations=false",
 ]);
 
 export const DEFAULT_ANTIGRAVITY_EXECUTABLE = "agy";
 
+// Supports bare/POSIX `agy` (Linux/Windows PATH) and `agy.exe` (Windows absolute paths).
 const ALLOWED_ANTIGRAVITY_BASENAMES: ReadonlySet<string> = new Set([
   "agy",
   "agy.exe",

@@ -295,7 +295,17 @@ describe("AcpProvider and minimal ACP stdio client (offline)", () => {
       "--stdio",
       "--sandbox",
       "--disable-telemetry",
+      "--include-default-customizations=false",
     ]);
+    // Explicit Windows (`agy.exe`) and Linux (`agy`) absolute executable basenames remain valid on the host OS.
+    for (const binName of ["agy", "agy.exe"]) {
+      const explicitPreset = createAntigravityAcpProvider({
+        executable: path.join(TEMP_CWD, binName),
+        cwd: TEMP_CWD,
+        authorized: false,
+      });
+      assert.equal(explicitPreset.id, "antigravity-acp");
+    }
     const presetDenied = await agyPreset.execute(
       makeTask("task-agy-unauth"),
       TEST_AGENT,
