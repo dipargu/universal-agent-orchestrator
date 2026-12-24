@@ -91,8 +91,9 @@ const CANONICAL_ROUTES = Object.freeze({
   }),
 });
 
-export function isDefaultLayout(nodePositions) {
+export function isDefaultLayout(nodePositions, agents = INITIAL_AGENTS) {
   if (!nodePositions) return true;
+  if (agents.length !== INITIAL_AGENTS.length) return false;
   for (const agent of INITIAL_AGENTS) {
     const pos = nodePositions[agent.id];
     if (!pos) return false;
@@ -103,17 +104,21 @@ export function isDefaultLayout(nodePositions) {
   return true;
 }
 
-function getNodeBox(agentId, nodePositions) {
-  const def = DEFAULT_POS_BY_ID[agentId];
+function getNodeBox(agentId, nodePositions, agentsById = null) {
+  const def =
+    (agentsById && agentsById[agentId]) ||
+    DEFAULT_POS_BY_ID[agentId] || { x: 396, y: 230, w: 208, h: 88 };
   const pos = (nodePositions && nodePositions[agentId]) || def;
+  const w = def.w || 208;
+  const h = def.h || 88;
   return {
     id: agentId,
     x: pos.x,
     y: pos.y,
-    w: def.w,
-    h: def.h,
-    cx: pos.x + def.w / 2,
-    cy: pos.y + def.h / 2,
+    w,
+    h,
+    cx: pos.x + w / 2,
+    cy: pos.y + h / 2,
   };
 }
 
@@ -157,9 +162,13 @@ function pathHitsAnyNode(points, excludeIds, allBoxes) {
  * Preserves the exact approved prototype paths when nodes are in default positions,
  * and dynamically avoids other node interiors if nodes are moved.
  */
-export function computeConnectionGeometry(connection, nodePositions) {
+export function computeConnectionGeometry(
+  connection,
+  nodePositions,
+  agents = INITIAL_AGENTS
+) {
   const canonical = CANONICAL_ROUTES[connection.id];
-  if (canonical && isDefaultLayout(nodePositions)) {
+  if (canonical && isDefaultLayout(nodePositions, agents)) {
     const pts = canonical.points.map((p) => ({ x: p.x, y: p.y }));
     return {
       points: pts,
@@ -170,9 +179,10 @@ export function computeConnectionGeometry(connection, nodePositions) {
     };
   }
 
-  const a = getNodeBox(connection.agentA, nodePositions);
-  const b = getNodeBox(connection.agentB, nodePositions);
-  const allBoxes = INITIAL_AGENTS.map((ag) => getNodeBox(ag.id, nodePositions));
+  const agentsById = Object.fromEntries(agents.map((ag) => [ag.id, ag]));
+  const a = getNodeBox(connection.agentA, nodePositions, agentsById);
+  const b = getNodeBox(connection.agentB, nodePositions, agentsById);
+  const allBoxes = agents.map((ag) => getNodeBox(ag.id, nodePositions, agentsById));
   const exclude = new Set([a.id, b.id]);
 
   const dx = b.cx - a.cx;

@@ -195,6 +195,15 @@ export class GraphView {
     nodeEl.addEventListener("pointercancel", endDrag);
   }
 
+  setAgents(agents, nodePositions) {
+    this._agents = agents;
+    this._agentById = Object.fromEntries(agents.map((a) => [a.id, a]));
+    if (nodePositions) {
+      this._nodePositions = nodePositions;
+    }
+    this._buildNodes();
+  }
+
   setNodePositions(nodePositions) {
     this._nodePositions = nodePositions;
     for (const agent of this._agents) {
@@ -262,7 +271,11 @@ export class GraphView {
 
     // Create or update visible connections.
     for (const conn of connections) {
-      const geom = computeConnectionGeometry(conn, this._nodePositions);
+      const geom = computeConnectionGeometry(
+        conn,
+        this._nodePositions,
+        this._agents
+      );
       this._edgeGeometries.set(conn.id, {
         ...geom,
         bidirectional: conn.bidirectional,

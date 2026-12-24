@@ -23,7 +23,7 @@ const VALID_AGENT_IDS = new Set(INITIAL_AGENTS.map((a) => a.id));
 
 export class PolicyStore {
   /**
-   * @param {{ initialRoutes?: readonly string[], simulated?: boolean, clock?: () => string }} [options]
+   * @param {{ initialRoutes?: readonly string[], agentIds?: readonly string[], simulated?: boolean, clock?: () => string }} [options]
    */
   constructor(options = {}) {
     this._simulated = options.simulated !== false;
@@ -31,17 +31,89 @@ export class PolicyStore {
       typeof options.clock === "function"
         ? options.clock
         : () => new Date().toISOString();
+    this._agentIds = new Set(
+      Array.isArray(options.agentIds) && options.agentIds.length > 0
+        ? options.agentIds
+        : Array.from(VALID_AGENT_IDS)
+    );
     this._allowed = new Set();
     this._staged = new Map();
     this._revision = 1;
     this._revisions = [];
     this._listeners = new Set();
 
-    const seed =
-      Array.isArray(options.initialRoutes) && options.initialRoutes.length > 0
-        ? options.initialRoutes
-        : INITIAL_DIRECTED_ROUTES;
+    const seed = Array.isArray(options.initialRoutes)
+      ? options.initialRoutes
+      : INITIAL_DIRECTED_ROUTES;
     this._loadRoutes(seed);
+  }
+
+  _buildPairs() {
+    const ids = Array.from(this._agentIds);
+    const pairs = [];
+    const seen = new Set();
+
+    for (const pair of PAIR_DEFINITIONS) {
+      if (this._agentIds.has(pair.agentA) && this._agentIds.has(pair.agentB)) {
+        pairs.push(pair);
+        seen.add([pair.agentA, pair.agentB].sort().join("|"));
+      }
+    }
+
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        const a = ids[i];
+        const b = ids[j];
+        const sig = [a, b].sort().join("|");
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        const isOrch = a === "orchestrator" || b === "orchestrator";
+        const agentA = a === "orchestrator" ? a : b === "orchestrator" ? b : a;
+        const agentB = agentA === a ? b : a;
+        pairs.push(
+          Object.freeze({
+            id: `pair_${agentA}_${agentB}`,
+            agentA,
+            agentB,
+            peer: !isOrch,
+            required: isOrch,
+            label: "",
+          })
+        );
+      }
+    }
+    return pairs;
+  }
+
+  _findPair(agentId1, agentId2) {
+    if (!this._agentIds.has(agentId1) || !this._agentIds.has(agentId2) || agentId1 === agentId2) {
+      return null;
+    }
+    const canonical = getPairDefinition(agentId1, agentId2);
+    if (canonical) return canonical;
+    return (
+      this._buildPairs().find(
+        (p) =>
+          (p.agentA === agentId1 && p.agentB === agentId2) ||
+          (p.agentA === agentId2 && p.agentB === agentId1)
+      ) || null
+    );
+  }
+
+  _findPairById(connectionId) {
+    const canonical = getPairById(connectionId);
+    if (canonical && this._agentIds.has(canonical.agentA) && this._agentIds.has(canonical.agentB)) {
+      return canonical;
+    }
+    return this._buildPairs().find((p) => p.id === connectionId) || null;
+  }
+
+  syncAgents(agentIds, routes = null) {
+    this._agentIds = new Set(agentIds);
+    this._staged.clear();
+    const source = Array.isArray(routes) ? routes : Array.from(this._allowed);
+    this._loadRoutes(source);
+    this._emit(null);
   }
 
   _loadRoutes(routes) {
@@ -51,14 +123,19 @@ export class PolicyStore {
       const parts = r.split("->");
       if (parts.length !== 2) continue;
       const [from, to] = parts;
-      if (!VALID_AGENT_IDS.has(from) || !VALID_AGENT_IDS.has(to) || from === to) {
+      if (!this._agentIds.has(from) || !this._agentIds.has(to) || from === to) {
         continue;
       }
       this._allowed.add(routeKey(from, to));
     }
-    // Always enforce mandatory orchestrator bidirectional routes.
-    for (const req of REQUIRED_ROUTES) {
-      this._allowed.add(req);
+    // Always enforce mandatory orchestrator bidirectional routes for active workers.
+    if (this._agentIds.has("orchestrator")) {
+      for (const id of this._agentIds) {
+        if (id !== "orchestrator") {
+          this._allowed.add(routeKey("orchestrator", id));
+          this._allowed.add(routeKey(id, "orchestrator"));
+        }
+      }
     }
   }
 
@@ -92,11 +169,13 @@ export class PolicyStore {
   }
 
   isRequiredRoute(from, to) {
-    return REQUIRED_ROUTES.has(routeKey(from, to));
+    if (from === to) return false;
+    if (!this._agentIds.has(from) || !this._agentIds.has(to)) return false;
+    return from === "orchestrator" || to === "orchestrator" || REQUIRED_ROUTES.has(routeKey(from, to));
   }
 
   isRequiredPair(agentA, agentB) {
-    const pair = getPairDefinition(agentA, agentB);
+    const pair = this._findPair(agentA, agentB);
     return pair ? pair.required : false;
   }
 
@@ -154,7 +233,7 @@ export class PolicyStore {
    * Rejects self-routes and disabling required orchestrator routes.
    */
   stageRoute(from, to, allowed) {
-    if (from === to || !VALID_AGENT_IDS.has(from) || !VALID_AGENT_IDS.has(to)) {
+    if (from === to || !this._agentIds.has(from) || !this._agentIds.has(to)) {
       return { ok: false, reason: "Invalid agent route." };
     }
     const desired = Boolean(allowed);
@@ -242,7 +321,7 @@ export class PolicyStore {
     this._loadRoutes(INITIAL_DIRECTED_ROUTES);
 
     const changes = [];
-    for (const pair of PAIR_DEFINITIONS) {
+    for (const pair of this._buildPairs()) {
       for (const [from, to] of [
         [pair.agentA, pair.agentB],
         [pair.agentB, pair.agentA],
@@ -293,7 +372,7 @@ export class PolicyStore {
    */
   getVisibleConnections() {
     const connections = [];
-    for (const pair of PAIR_DEFINITIONS) {
+    for (const pair of this._buildPairs()) {
       const conn = this.getConnectionForPair(pair.agentA, pair.agentB);
       if (conn && (conn.aToB || conn.bToA)) {
         connections.push(conn);
@@ -306,7 +385,7 @@ export class PolicyStore {
    * Returns connection descriptor for a pair, even if currently disconnected (aToB=false, bToA=false).
    */
   getConnectionForPair(agentId1, agentId2) {
-    const pair = getPairDefinition(agentId1, agentId2);
+    const pair = this._findPair(agentId1, agentId2);
     if (!pair) return null;
     const aToB = this.canSend(pair.agentA, pair.agentB);
     const bToA = this.canSend(pair.agentB, pair.agentA);
@@ -326,7 +405,7 @@ export class PolicyStore {
   }
 
   getConnectionById(connectionId) {
-    const pair = getPairById(connectionId);
+    const pair = this._findPairById(connectionId);
     if (!pair) return null;
     return this.getConnectionForPair(pair.agentA, pair.agentB);
   }
@@ -341,7 +420,7 @@ export class PolicyStore {
 
   getUnconnectedPairs() {
     const result = [];
-    for (const pair of PAIR_DEFINITIONS) {
+    for (const pair of this._buildPairs()) {
       const conn = this.getConnectionForPair(pair.agentA, pair.agentB);
       if (conn && !conn.exists) {
         result.push(conn);
@@ -351,14 +430,14 @@ export class PolicyStore {
   }
 
   getSendTargets(agentId) {
-    return INITIAL_AGENTS.filter(
-      (a) => a.id !== agentId && this.canSend(agentId, a.id)
-    ).map((a) => a.id);
+    return Array.from(this._agentIds).filter(
+      (id) => id !== agentId && this.canSend(agentId, id)
+    );
   }
 
   getReceiveSources(agentId) {
-    return INITIAL_AGENTS.filter(
-      (a) => a.id !== agentId && this.canSend(a.id, agentId)
-    ).map((a) => a.id);
+    return Array.from(this._agentIds).filter(
+      (id) => id !== agentId && this.canSend(id, agentId)
+    );
   }
 }

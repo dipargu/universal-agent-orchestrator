@@ -39,6 +39,10 @@ export class ActivityView {
     this._bindFilterButtons();
   }
 
+  setAgents(agents) {
+    this._agentById = Object.fromEntries(agents.map((a) => [a.id, a]));
+  }
+
   _bindFilterButtons() {
     if (!this._filtersEl) return;
     const buttons = this._filtersEl.querySelectorAll("button[data-filter]");

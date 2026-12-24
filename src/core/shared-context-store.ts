@@ -24,6 +24,7 @@ import {
   DuplicateEntityError,
 } from "./errors.js";
 import { clonePlainInput } from "./immutable.js";
+import { platformUtf8ByteLength } from "./platform.js";
 import {
   assertClock,
   assertIdGenerator,
@@ -423,7 +424,7 @@ function normalizeMetadata(
     return undefined;
   }
   assertPlainObject(value, "Context metadata");
-  const bytes = Buffer.byteLength(JSON.stringify(value), "utf8");
+  const bytes = platformUtf8ByteLength(JSON.stringify(value));
   if (bytes > MAX_CONTEXT_METADATA_BYTES) {
     throw new ContextLimitError(
       "maxContextMetadataBytes",
@@ -452,7 +453,7 @@ function normalizeContent(
       throw new TypeError("Context text content is missing or invalid.");
     }
     assertNonEmptyString(textProp.value, "Context content text");
-    const bytes = Buffer.byteLength(textProp.value, "utf8");
+    const bytes = platformUtf8ByteLength(textProp.value);
     if (bytes > maxContentBytes) {
       throw new ContextLimitError("maxContextContentBytes", maxContentBytes);
     }
@@ -472,7 +473,7 @@ function normalizeContent(
     }
     const cloned = dataProp.value;
     assertPlainObject(cloned, "Context structured data");
-    const bytes = Buffer.byteLength(JSON.stringify(cloned), "utf8");
+    const bytes = platformUtf8ByteLength(JSON.stringify(cloned));
     if (bytes > maxContentBytes) {
       throw new ContextLimitError("maxContextContentBytes", maxContentBytes);
     }

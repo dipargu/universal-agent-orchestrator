@@ -35,6 +35,10 @@ export class MatrixView {
     this._onResetPermissions = options.onResetPermissions;
   }
 
+  setAgents(agents) {
+    this._agents = agents;
+  }
+
   render({ policyStore, snapshot }) {
     this._renderToolbar(policyStore, snapshot);
     this._container.replaceChildren();
@@ -64,7 +68,7 @@ export class MatrixView {
           const allowed = policyStore.getStagedCanSend(rowAgent.id, colAgent.id);
           const staged = policyStore.isRouteStaged(rowAgent.id, colAgent.id);
           const required = policyStore.isRequiredRoute(rowAgent.id, colAgent.id);
-          const pair = getPairDefinition(rowAgent.id, colAgent.id);
+          const pair = policyStore.getConnectionForPair(rowAgent.id, colAgent.id);
 
           const btnCls = [
             "matrix-cell-btn",

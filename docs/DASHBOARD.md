@@ -2,7 +2,7 @@
 
 Documento canónico de diseño, interacción y arquitectura del frontend oficial de **Universal Agent Orchestrator (UAO)** y su demostración pública independiente.
 
-> **Estado actual:** Implementación oficial del frontend y demostración pública en modo **simulación local** (`SimulatedDataSource`). No está conectado todavía al motor real del núcleo (`TaskEngine` / `PermissionEngine`) ni a proveedores externos. **La Fase 0.7 del roadmap permanece pendiente de integración real.**
+> **Estado actual (`0.8.1`):** El frontend oficial opera en **tres modos estrictamente separados**: (1) **Edición Web Pública Funcional (`demo/` y `dashboard/index.html`)**, estabilizada y verificada en Chromium bajo `/universal-agent-orchestrator/` ([ADR-040](DECISIONS.md#adr-040)), que ejecuta el núcleo real de UAO en navegador (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `TelemetryLog`, `EfficiencyEngine` y `PermissionAuditLog`) con proveedor determinista simulado (`BrowserSimulatedProvider`) a través de `BrowserWorkbenchApp`; (2) **Control Center local (`LOCAL`)** servido por `src/control-center/` sobre loopback (`local-main.js` + `CoreDataSource`); y (3) la clase histórica `SimulatedDataSource`/`DashboardController`, conservada para regresiones de visualización y animación.
 
 ---
 
@@ -230,20 +230,14 @@ Todas las métricas de este modo se etiquetan explícitamente como **`Simulated`
 
 ---
 
-## 10. Estrategia de integración futura con el núcleo
+## 10. Integración real en navegador (`0.8.0`) y separación del Control Center local
 
-El núcleo actual (`src/core/`) emplea módulos nativos de Node.js que no deben debilitarse ni simularse en el navegador:
+En `0.8.0` ([ADR-039](DECISIONS.md#adr-039)) se extrajeron únicamente las primitivas dependientes de plataforma de `src/core/` detrás de `src/core/platform.ts` (Node.js) y `src/core/platform.browser.ts` (navegador):
 
-- `src/core/permission-audit-log.ts` importa `createHmac` y `randomBytes` de `node:crypto` para anonimización opaca de auditoría (ADR-024).
-- `src/core/runtime.ts` importa `randomUUID` de `node:crypto`.
-
-Por ello, **no se debe ejecutar el núcleo directamente en el navegador ni añadir polyfills que debiliten las garantías criptográficas o de autorización**.
-
-Estrategia recomendada para la futura Fase 0.7 (cuando se autorice):
-
-1. Exponer una frontera local controlada en Node.js (servicio/host autorizado sobre `TaskEngine` y `PermissionEngine`) usando un `Subject` explícito (por ejemplo `operator:dashboard-viewer` para solo lectura o un operador autenticado para acciones autorizadas).
-2. Implementar un adaptador `CoreDataSource` que cumpla la misma interfaz `DashboardDataSource` (`dashboard/types/index.d.ts`) consumiendo instantáneas y eventos observables (`Event`, `PermissionAuditSnapshot`, `TaskResult.usage`) desde el backend local.
-3. Mantener el mismo HTML, CSS, SVG, `GraphView`, `InspectorView`, `MatrixView`, `ActivityView` y `SummaryView`, cambiando únicamente la instancia de `DataSource` inyectada en `DashboardController` y actualizando el indicador de modo de `Local simulation` a `Connected` / `Read-only` / `Disconnected`.
+- `PermissionAuditLog` conserva referencias opacas HMAC-SHA256 usando `crypto.getRandomValues` (fail-closed) y RFC 2104 HMAC-SHA256 en navegador, con salida idéntica bit a bit a `node:crypto`.
+- `TelemetryLog` usa `performance.now()` nativo del navegador; los tokens, coste, cuota y actividad humana permanecen honestamente en `Unknown`.
+- `dashboard/scripts/build-demo.mjs` empaqueta `dist/core/` (sustituyendo `core/platform.js` por `core/platform.browser.js`) y `dist/browser/` dentro de `dashboard/src/uao-browser-core.js` y `demo/demo-bundle.js`, verificando en compilación la ausencia de módulos `node:*`, `Buffer.byteLength`, `CoreDataSource`, `/api/state`, `AcpProvider`, `AntigravityWslSmokeProvider`, `localhost` e `innerHTML`.
+- El modo `LOCAL` (`src/control-center/local-server.ts` + `local-main.js` + `CoreDataSource`) permanece completamente separado y nunca se incluye en `demo/`.
 
 ---
 
@@ -257,42 +251,32 @@ Estrategia recomendada para la futura Fase 0.7 (cuando se autorice):
 
 ---
 
-## 12. Limitaciones actuales
+## 12. Limitaciones actuales y prerrequisitos de publicación de la Edición Web Pública (`0.8.1`)
 
-- **Solo simulación local:** no hay conexión a `TaskEngine`, `PermissionEngine`, proveedores CLI (`Codex`, `Antigravity`) ni acceso al sistema de archivos o repositorio.
-- **Sin métricas reales de tokens/coste:** se muestran como `Unknown` hasta conectar con Fase 0.5/0.6.
-- **Topología fija de 5 agentes:** no añade ni elimina nodos dinámicamente en esta versión.
-- **Conexiones del orquestador obligatorias:** arquitecturas sin orquestador central o multiorquestador quedan fuera de alcance en esta versión.
-- **Sin verificación visual en navegador real desde este entorno WSL sandbox:** el entorno Linux actual no dispone de Chromium/Firefox/Playwright instalados (y no se permite instalar herramientas adicionales sin autorización); todas las interacciones y geometrías fueron verificadas mediante la suite funcional determinista de `node:test`.
+- **Proveedor determinista simulado:** las salidas de tareas se generan localmente de forma determinista según la entrada del visitante (`BrowserSimulatedProvider`) y se identifican explícitamente como simuladas; no ejecuta inferencia LLM real ni realiza peticiones externas.
+- **Semántica honesta de permisos en cliente:** `PermissionEngine` evalúa políticas reales (`allow`/`deny`, deny-by-default y precedencia de `deny`) dentro de la sesión del navegador y cancela mensajes en tránsito si una ruta se revoca, pero constituye un modelo funcional de sesión en cliente y **no** una frontera de seguridad frente a quien controla o modifica su propio navegador.
+- **Sin métricas inventadas:** tokens, coste, cuota y actividad humana efectiva se muestran siempre como `Unknown`; `EfficiencySummary.savings` permanece `unknown` y las recomendaciones son consultivas (`applied: 0`).
+- **Estado en memoria de la sesión:** recargar la página reinicia la sesión en memoria (sin persistencia en backend ni almacenamiento de credenciales).
+- **Límite visual de topología:** el lienzo admite hasta 8 agentes activos y conserva el `Orchestrator` como nodo coordinador obligatorio con canales bidireccionales.
+- **Detección de `Proxy` en navegador:** `platformIsProxy` devuelve `false` en navegador al no existir primitiva nativa JS (`node:util/types.isProxy` se preserva íntegro en Node.js); las demás validaciones de objeto plano, prototipo, accesores, símbolos, ciclos y profundidad permanecen activas.
+- **Prerrequisitos de publicación en GitHub Pages:** los artefactos de `demo/` están verificados bajo `/universal-agent-orchestrator/` en Google Chrome headless (`0` errores de consola, `0` excepciones, `0` llamadas a backend o red externa) y con `node:test` (`21/21` pruebas del dashboard + `255/255` pruebas del repositorio). Antes de publicar restan: cerrar la licencia open source (ADR-007), actualizar metadatos de `package.json` cuando proceda y obtener autorización expresa del propietario para commit, push y activación de GitHub Pages.
 
 ---
 
-## 13. Instrucciones de apertura y regeneración
+## 13. Instrucciones de compilación, previsualización y prueba
 
-### Opción A — Apertura directa sin Node.js ni servidor (`file://`)
-
-Abrir directamente en cualquier navegador moderno (Chrome, Edge, Firefox, Safari):
-
-```text
-demo/index.html
-```
-
-No requiere Node.js, `npm install`, claves API ni conexión a internet. Todos los recursos (`demo/index.html`, `demo/dashboard.css`, `demo/demo-bundle.js`) son locales con rutas relativas `./` y compatibles con futuro alojamiento estático en GitHub Pages.
-
-### Opción B — Servidor estático local (versión modular ESM o demo)
-
-Desde la raíz del repositorio:
+### Compilar el núcleo y regenerar la Edición Web Pública (LF determinista)
 
 ```bash
-python3 -m http.server 8080
-```
-
-- Demo pública: `http://localhost:8080/demo/`
-- Versión modular ESM: `http://localhost:8080/dashboard/`
-
-### Regenerar el bundle público y ejecutar pruebas funcionales (con Node.js >= 22)
-
-```bash
+npm run build
 node dashboard/scripts/build-demo.mjs
 node --test dashboard/tests/dashboard.test.js
 ```
+
+### Previsualización local estática (equivalente a GitHub Pages)
+
+```bash
+python -m http.server 8080 --directory demo
+```
+
+Abrir `http://127.0.0.1:8080/` (o directamente `demo/index.html` vía `file://`). Todas las rutas son relativas (`./dashboard.css`, `./demo-bundle.js`) y compatibles con despliegue bajo `/universal-agent-orchestrator/` en GitHub Pages.

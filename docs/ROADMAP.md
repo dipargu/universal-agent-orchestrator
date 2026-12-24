@@ -145,9 +145,12 @@ Entregables:
 
 **Criterio de salida:** demo web pública accesible por URL, interactiva, fiel al comportamiento real del motor y verificada antes de la entrega.
 
-> **Avance parcial en rama `feature/dashboard-design` (Fase 0.7 sigue planificada):** se ha implementado la interfaz oficial reutilizable (`dashboard/`), la demostración local autónoma (`demo/`) y su especificación (`docs/DASHBOARD.md`, ADR-027) operando sobre `SimulatedDataSource`. La Fase 0.7 **no está completada** hasta conectar el dashboard al motor real (`TaskEngine` / `PermissionEngine`), incorporar métricas reales de Fase 0.5 y publicar la demo verificada.
+> **Avance verificado hasta el hito `0.8.1` (versionado numérico adoptado en sustitución de sufijos alfabéticos):**
+> - **`0.7.2` (Control Center local y puente WSL2 offline):** servidor loopback conectado a `TaskEngine` y `PermissionEngine` con separación `DEMO` / `LOCAL` / `LIVE` ([ADR-037](DECISIONS.md#adr-037)) y puente restringido Windows-a-WSL2 (`AntigravityWslSmokeProvider`) con contención B1–B4 ([ADR-038](DECISIONS.md#adr-038)).
+> - **`0.8.0` (Edición Web Pública Funcional — prioritaria para Hack Club Clanker):** implementación completa del núcleo auténtico de UAO en navegador (`src/core/platform.browser.ts`, `src/browser/`, `dashboard/src/web-workbench.js` y `demo/` estático con rutas relativas `./` para `/universal-agent-orchestrator/`), permitiendo a cualquier visitante gestionar agentes, crear/ejecutar/cancelar tareas, editar permisos dirigidos evaluados por `PermissionEngine`, publicar/versionar/invalidar contexto compartido, observar detección consultiva de redundancia y revisar telemetría/auditoría real en el navegador sin instalación, terminal, claves API ni backend ([ADR-039](DECISIONS.md#adr-039)).
+> - **`0.8.1` (Estabilización de la Edición Web Pública):** alineación de pruebas offline del puente WSL2 con la liquidación conservadora B1 (distinguiendo `execution_timeout` lógico de `TaskEngine` frente al `errorCode` diagnóstico del proveedor), paridad UTF-8/sustitutos en `platform.browser.ts`, cancelación inmediata de entregas en tránsito al revocar permisos en `BrowserWorkbenchApp`, semántica explícita de permisos en cliente y validación integral (`255/255` pruebas en `npm test`, `21/21` pruebas de dashboard y aceptación funcional en Google Chrome headless bajo `/universal-agent-orchestrator/`) ([ADR-040](DECISIONS.md#adr-040)). Pendientes para publicación: definición de licencia open source (ADR-007), actualización autorizada de metadatos de paquete y habilitación explícita de GitHub Pages.
 
-### Fase 0.8 — Acceso remoto seguro y recuperación
+### Fase 0.8+ (opcional tras MVP web público) — Acceso remoto seguro y recuperación
 
 Entregables planificados de **UAO Remote Control** en Fase 0.8 (opcionales para la primera publicación del MVP; no bloquean 1.0-MVP):
 

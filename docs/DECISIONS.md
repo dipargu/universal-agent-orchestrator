@@ -845,4 +845,91 @@ Para entregar un MVP demostrable antes del 31 de diciembre de 2026 (Hack Club Cl
 
 - Cero dependencias de runtime nuevas y cero duplicación de lógica de ejecución.
 - La edición de políticas desde el navegador permanece deshabilitada en modo `LOCAL` (`PermissionEngine` es autoridad exclusiva del backend).
-- La ejecución en vivo desde Windows sigue bloqueada hasta operar dentro de la frontera aislada WSL2 (`uaosmoke`).
+- La ejecución en vivo desde Windows queda diferida a la frontera aislada Windows-a-WSL2 (`uaosmoke`) regulada en [ADR-038](#adr-038).
+
+<a id="adr-038"></a>
+
+## ADR-038 — Puente restringido Windows-a-WSL2 para smoke test en vivo, contención B1–B4 y versionado numérico (0.7.2)
+
+**24 de diciembre de 2026 · Implementado y verificado offline; smoke test supervisado desde dashboard listo para autorización expresa**
+
+### Contexto
+
+En Windows 10 el aislamiento nativo de subprocesos para `agy acp` sigue siendo insuficiente ([ADR-036](#adr-036)), mientras que el entorno aislado WSL2 (`Ubuntu`, usuario no privilegiado `uaosmoke`, sin unidades Windows montadas y con `WSLInterop` deshabilitado) ya superó el primer smoke test CLI controlado. Para conectar el Control Center local ([ADR-037](#adr-037)) con esa frontera sin relajar garantías de seguridad ni duplicar el motor, se implementó el puente restringido `AntigravityWslSmokeProvider` y se sometió a auditoría y remediación independiente (B1–B4). Asimismo, el propietario adoptó numeración semántica de hitos (`0.7.2`) en sustitución de sufijos alfabéticos de subfase.
+
+### Decisión
+
+1. **Puente restringido Windows-a-WSL2 (`src/providers/wsl/antigravity-wsl-smoke-provider.ts`):**
+   - Invoca exclusivamente una ruta absoluta confiable de `wsl.exe` (`C:\Windows\System32\wsl.exe` por defecto) con `shell: false`, entorno Windows mínimo sin `WSLENV` y lista fija de argumentos (`WSL_SMOKE_FIXED_ARGS`) hacia `Ubuntu` / `uaosmoke` bajo `/usr/bin/env -i`.
+   - Solo admite el prompt fijo aprobado de solo texto (`Reply with exactly: UAO_ACP_OK`), exige `authorized: true` del host, prohíbe reintentos automáticos y nunca hace fallback a ejecución nativa en Windows.
+   - Registra el proveedor con procedencia `"real"` en `TaskEngine` y conserva tokens, coste y cuota en `"unknown"`.
+2. **Garantías de contención y remediación B1–B4:**
+   - **B1 — Liquidación conservadora de procesos:** las señales pre-abortadas nunca lanzan `wsl.exe` (`settlementEvidence: "not_started"`). La sonda de liquidación (`WSL_SETTLEMENT_CHECK_SCRIPT`) inspecciona `/proc` usando únicamente `stat().uid` bajo identidad verificada `uaosmoke` (`uid > 0`, `euid === uid`, `selfVisible === true`, `inspectionErrors === 0`, `otherUserProcesses === 0`), sin leer nunca `/proc/*/environ` ni credenciales. La terminación o salida de `wsl.exe` en Windows (incluidos códigos de salida no nulos, `stderr` o `stdout` parcial/truncado/malformado) nunca basta por sí sola para probar que el arranque en Linux concluyó: `startupUncertain` permanece en `true` salvo evidencia estructurada válida de Linux (`validation !== null && validation.ok`), impidiendo que una observación temprana de cero procesos en `/proc` oculte una creación tardía de procesos.
+   - **B2 — Recuperación y concurrencia local al proceso:** protección `single-flight` tanto en `AntigravityWslSmokeProvider` (`#inFlight || #unsettled`) como en `ControlCenterServer` (`isLiveExecutionUnresolved`). Mientras una ejecución en vivo siga activa o sin liquidación confirmada, el servidor bloquea `liveCapability.available`, `/api/live/smoke/prepare`, `/api/live/smoke`, `/api/execution/recover` (`409 live_settlement_unconfirmed`) y el arranque de tareas ordinarias, incluso si se invocara `TaskEngine.recoverExecutionSlot` directamente.
+   - **B3 — Verificación de aislamiento previa y en línea:** `isValidPositiveRuntimeProbe` exige `available === true` y las 8 comprobaciones booleanas en `true`. El Control Center re-sondea el entorno WSL2 antes de preparar y antes de despachar, y `WSL_PREFLIGHT_AND_SMOKE_SCRIPT` revalida identidad `uaosmoke`, ausencia de montajes `drvfs`/`9p` de unidades Windows e inhabilitación de `WSLInterop` dentro de la misma invocación fija de Linux inmediatamente antes de importar `runAntigravitySmokeTest`.
+   - **B4 — Frontera dedicada de autorización en vivo:** `verifyOrdinaryAgentAllowed` rechaza en `POST /api/tasks` y `POST /api/tasks/:taskId/start` todo agente asociado a proveedores en vivo o con procedencia `"real"` (`403 live_authorization_required`), falla en cerrado sin silenciar `PermissionDeniedError` si faltan `agent.read` o `provider.read`, consume de forma síncrona y atómica el `confirmationToken` de un solo uso emitido por `POST /api/live/smoke/prepare`, y cancela la tarea encolada si el arranque inicial falla.
+3. **Versionado numérico de hitos (`0.7.2`):**
+   - El proyecto adopta hitos numéricos tipo semántico (`0.7.2` para el cierre de esta verificación y remediación) y mensajes Conventional Commits naturales en inglés, difiriendo la actualización de metadatos de paquete hasta el momento de empaquetado/publicación aprobado.
+
+### Limitaciones y restricciones operativas obligatorias
+
+- La contención de B2 es **local al proceso Node.js en memoria**: no ofrece bloqueo distribuido entre múltiples instancias ni persistencia tras reiniciar el servidor.
+- Las comprobaciones de B3 verifican prerrequisitos de aislamiento de WSL2, pero **no** constituyen un sandbox completo del sistema operativo ni garantizan contención general de árboles de subprocesos arbitrarios con herramientas habilitadas.
+- Para el primer smoke test supervisado desde el dashboard rigen cuatro restricciones operativas obligatorias: (1) una única instancia activa del Control Center, (2) ninguna ejecución manual concurrente del script de smoke, (3) prohibido reiniciar el servidor para sortear una ejecución con liquidación pendiente (`unsettled`) y (4) prohibido lanzar una segunda ejecución en vivo hasta confirmar la liquidación completa de la anterior.
+
+<a id="adr-039"></a>
+
+## ADR-039 — Edición Web Pública Funcional en navegador sobre el núcleo real de UAO (0.8.0)
+
+**24 de diciembre de 2026 · Implementada y verificada (pruebas unitarias + Chromium headless)**
+
+### Contexto
+
+Para cumplir con el requisito de **Hack Club Clanker** de ofrecer una aplicación pública utilizable directamente desde un enlace estático en GitHub Pages (`/universal-agent-orchestrator/`, presupuesto adicional 0 €, sin instalación, terminal, Node.js, claves API ni acceso al equipo del autor), la demo estática previa (`SimulatedDataSource` guionizado) resultaba insuficiente para demostrar la orquestación interactiva real de UAO. Al mismo tiempo, debía evitarse duplicar `TaskEngine`, crear un motor falso independiente, debilitar la protección de referencias opacas en auditoría o empaquetar proveedores Node.js (`AcpProvider`, `AntigravityWslSmokeProvider`) ni el Control Center local en el bundle público.
+
+### Decisión
+
+1. **Adaptador mínimo de plataforma del núcleo (`src/core/platform.ts` y `src/core/platform.browser.ts`):**
+   - Se encapsulan las únicas cinco dependencias Node.js del núcleo (`randomBytes`, `createHmac`, `randomUUID`, `performance.now`, `isProxy` y `Buffer.byteLength`) detrás de `src/core/platform.ts` para Node.js (sin ningún cambio de comportamiento ni debilitamiento en backend) y `src/core/platform.browser.ts` para navegador.
+   - En navegador, `platformRandomBytes` exige Web Crypto CSPRNG (`crypto.getRandomValues`, fail-closed sin fallback débil), `platformHmacSha256Hex` implementa RFC 2104 HMAC-SHA256 (FIPS 180-4) con salida idéntica bit a bit a `node:crypto`, `platformRandomUUID` utiliza `crypto.randomUUID` con fallback RFC 4122 v4 sobre CSPRNG para `file://`, `platformNowMs` usa `performance.now()` y `platformUtf8ByteLength` usa `TextEncoder`. `platformIsProxy` devuelve `false` al no existir primitiva nativa en navegador, conservando todas las demás validaciones estructurales de `immutable.ts`.
+2. **Runtime de navegador sin dependencias (`src/browser/`):**
+   - `BrowserSimulatedProvider` implementa `Provider`, se registra en `simulatedProviders` (marcando `simulated: true` e `includesSimulations: true` en telemetría), respeta `AbortSignal`, produce salidas deterministas dependientes de la entrada del visitante claramente etiquetadas como simuladas y omite `usage` para conservar tokens, coste y cuota en `unknown`.
+   - `BrowserWorkspaceEngine` instancia el `TaskEngine` real, `PermissionEngine` real (tanto para acciones del núcleo como para rutas dirigidas `agent.message` deny-by-default), `SharedContextStore`, `TelemetryLog`, `EfficiencyEngine` y `PermissionAuditLog`, soportando gestión dinámica de agentes, creación/ejecución/cancelación de tareas, prevención de inicios duplicados, publicación/versionado/invalidación de contexto compartido con restricciones por sujeto (p. ej. `agent:review` de solo lectura), flujo de ejemplo modificable y reinicio limpio (`example` / `empty`).
+3. **Empaquetado estático determinista sin nuevas dependencias (`dashboard/scripts/build-demo.mjs` y `dashboard/src/web-workbench.js`):**
+   - El empaquetador sustituye `core/platform.js` por `core/platform.browser.js`, envuelve los módulos compilados de `dist/core/` y `dist/browser/` en un cargador aislado sin colisiones de nombres, genera `dashboard/src/uao-browser-core.js` (ESM) y `demo/` (IIFE + CSS + HTML en LF con rutas relativas `./`) y verifica en compilación (`assertSafePublicBundle`) la ausencia de módulos `node:*`, `Buffer.byteLength`, `CoreDataSource`, `/api/state`, `AcpProvider`, `AntigravityWslSmokeProvider`, `child_process` e `innerHTML`.
+   - `BrowserWorkbenchApp` reutiliza `GraphView`, `MatrixView`, `InspectorView`, `ActivityView` y `MessageAnimator` extendidos para agentes dinámicos, garantizando que toda animación del grafo corresponde a eventos reales del motor o mensajes autorizados por `PermissionEngine`.
+
+### Consecuencias
+
+- Cero dependencias nuevas de runtime o compilación y cero duplicación de lógica de dominio.
+- El Control Center local (`src/control-center/`, `local-main.js`) y las pruebas previas de `DashboardController` permanecen intactos y separados de `demo/`.
+- La edición pública es compatible con GitHub Pages bajo `/universal-agent-orchestrator/` y `file://`, quedando pendiente únicamente la habilitación y publicación explícita de Pages tras autorización del propietario.
+
+<a id="adr-040"></a>
+
+## ADR-040 — Estabilización de la Edición Web Pública y alineación de pruebas B1 del puente WSL2 (0.8.1)
+
+**24 de diciembre de 2026 · Implementada y verificada (`276/276` pruebas automatizadas + aceptación funcional en Chromium)**
+
+### Contexto
+
+Tras implementar `0.8.0` ([ADR-039](#adr-039)), quedaba pendiente un fallo en `tests/wsl-smoke-bridge.test.ts` (`handles malformed JSON, simulated report spoofing, and oversized stdout safely`: `execution_timeout` frente a `malformed_smoke_report`), además de verificar extremo a extremo el adaptador `src/core/platform.browser.ts`, la honestidad semántica de permisos en cliente y el despliegue estático bajo `/universal-agent-orchestrator/`.
+
+### Decisión y correcciones confirmadas
+
+1. **Causa raíz y corrección en `tests/wsl-smoke-bridge.test.ts` (sin regresión de producción):**
+   - El comportamiento de `AntigravityWslSmokeProvider` preserva fielmente la garantía **B1** de [ADR-038](#adr-038): cuando `wsl.exe` termina con JSON malformado (`malformed_smoke_report`) o `stdout` truncado por tamaño (`bridge_stdout_overflow`), el arranque en Linux es incierto (`startupUncertain === true`), por lo que el proveedor **no** confía en un escaneo temprano de `/proc`, registra su `errorCode` diagnóstico en `WslSmokeExecutionRecord`, marca `containmentState.unsettled = true` (`settlementEvidence: "uncertain"`) y mantiene su promesa pendiente para que `TaskEngine` venza lógicamente con `execution_timeout` y retenga capacidad en `draining`.
+   - El fallo provenía de aserciones previas a B1 en ese escenario de prueba (y de un título de suite sobrescrito como `waitForExecutionRecord`). Se restauró `describe("AntigravityWslSmokeProvider")` y se actualizaron las aserciones para verificar por separado el `execution_timeout` + `draining` de `TaskEngine`, el `errorCode` diagnóstico del proveedor (`malformed_smoke_report` / `bridge_stdout_overflow`), el bloqueo `provider_busy` tras recuperación externa del turno y el camino `settlement_probe` cuando sí existe reporte estructurado válido con `processSettled: false`.
+2. **Fidelidad del adaptador de navegador (`src/core/platform.browser.ts` y `tests/browser-edition.test.ts`):**
+   - Se normalizaron sustitutos UTF-16 desapareados a `U+FFFD` en el codificador UTF-8 de respaldo para igualar exactamente a `TextEncoder` y `Buffer` de Node.js tanto en longitud de bytes como en HMAC-SHA256.
+   - Se añadieron pruebas unitarias directas del comportamiento `fail-closed` cuando falta `crypto.getRandomValues` y del respaldo RFC 4122 v4 sobre CSPRNG cuando `crypto.randomUUID` no está expuesto (p. ej. orígenes `file://`).
+3. **Estabilización funcional de `BrowserWorkbenchApp` (`dashboard/src/web-workbench.js`, `dashboard/src/inspector-view.js` y `demo/`):**
+   - Al aplicar cambios de política que revocan una ruta con mensajes en tránsito, `BrowserWorkbenchApp` cancela inmediatamente los tokens afectados e impide que `onMessageComplete` los contabilice como entregados.
+   - La interfaz explicita que `PermissionEngine` en navegador evalúa el modelo de políticas de la sesión en cliente y **no** constituye una frontera de seguridad del host frente a un usuario que controle su propio navegador.
+   - Se ajustaron los mensajes y tonos de estado al finalizar tareas (`succeeded` / `cancelled` / `failed`) y al reiniciar un workspace personalizado (`empty`), y se ocultó la etiqueta `Pause & Apply` exclusiva de la reproducción simulada clásica.
+
+### Validación, limitaciones y prerrequisitos de publicación
+
+- **Validación ejecutada:** `git diff --check`, `npm run build`, `npm run typecheck`, `npm test` (**255/255** pruebas en 47 suites, incluidas **8/8** en `tests/browser-edition.test.ts` y **9/9** en `tests/wsl-smoke-bridge.test.ts` verificadas en ejecuciones repetidas), `node dashboard/scripts/build-demo.mjs` y `node --test dashboard/tests/dashboard.test.js` (**21/21** pruebas en 8 suites) — **276/276** pruebas automatizadas en verde. Aceptación en Google Chrome headless bajo `/universal-agent-orchestrator/` superada en los cinco bloques (flujo de ejemplo, workspace personalizado, permisos y contexto, eficiencia consultiva y despliegue estático) con `0` errores de consola, `0` excepciones y solo 3 peticiones estáticas locales (`index.html`, `dashboard.css`, `demo-bundle.js`).
+- **Limitaciones vigentes en navegador:** proveedor determinista simulado sin inferencia LLM real; evaluación de permisos en cliente como modelo funcional de sesión (no frontera de seguridad frente a manipulación del propio navegador); `platformIsProxy` en `false` en navegador (preservado en Node.js vía `node:util/types.isProxy`); estado efímero en memoria por pestaña; hasta 8 agentes activos en el grafo; y tokens, coste, cuota, actividad humana y ahorro medido mantenidos en `Unknown`.
+- **Prerrequisitos antes de publicar:** (1) decidir y aplicar licencia open source definitiva cerrando [ADR-007](#adr-007), (2) alinear metadatos de `package.json` cuando se autorice el empaquetado/lanzamiento, y (3) revisión final, commit, push y habilitación expresa de GitHub Pages bajo `/universal-agent-orchestrator/` con autorización del propietario.

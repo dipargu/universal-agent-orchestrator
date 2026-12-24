@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { platformHmacSha256Hex, platformRandomBytes } from "./platform.js";
 
 import type {
   Action,
@@ -374,7 +374,7 @@ export class PermissionAuditLog {
   #maxEntries: number;
   #sequence = 0;
   #droppedEntries = 0;
-  readonly #opaqueKey: Buffer = randomBytes(32);
+  readonly #opaqueKey: Uint8Array = platformRandomBytes(32);
 
   constructor(options: PermissionAuditLogOptions = {}) {
     assertSafePlainObject(options, "PermissionAuditLog options");
@@ -559,10 +559,10 @@ export class PermissionAuditLog {
 
   // Derive a stable per-instance opaque ref without keeping the raw identifier.
   #toOpaqueRef(namespace: OpaqueRefNamespace, value: string): string {
-    const digest = createHmac("sha256", this.#opaqueKey)
-      .update(`${namespace}\0${value}`)
-      .digest("hex")
-      .slice(0, OPAQUE_REF_HEX_LENGTH);
+    const digest = platformHmacSha256Hex(
+      this.#opaqueKey,
+      `${namespace}\0${value}`,
+    ).slice(0, OPAQUE_REF_HEX_LENGTH);
     return `opaque:${namespace}:${digest}`;
   }
 

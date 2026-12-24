@@ -1,4 +1,4 @@
-import { performance } from "node:perf_hooks";
+import { platformNowMs } from "./platform.js";
 import type {
   AgentMetrics, Duration, ExecutionMetrics, RuntimeObservation, SubjectKind,
   TaskId, TaskTelemetry, TaskTerminationReason, TelemetryCoverage, TokenUsage,
@@ -53,7 +53,7 @@ export class TelemetryLog {
         }
         return;
       }
-      const tick = performance.now();
+      const tick = platformNowMs();
       if (!Number.isFinite(tick) || tick < trace.lastTick || tick > Number.MAX_SAFE_INTEGER) {
         throw new RangeError();
       }

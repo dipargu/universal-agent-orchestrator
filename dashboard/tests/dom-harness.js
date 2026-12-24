@@ -107,6 +107,20 @@ export class MockElement {
     return child;
   }
 
+  insertBefore(child, refChild) {
+    if (child.parentNode) {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    const idx = refChild ? this.childNodes.indexOf(refChild) : -1;
+    if (idx === -1) {
+      this.childNodes.push(child);
+    } else {
+      this.childNodes.splice(idx, 0, child);
+    }
+    return child;
+  }
+
   append(...children) {
     for (const c of children) {
       if (typeof c === "string") {
@@ -292,6 +306,28 @@ export function createDashboardDocument() {
     speedControls.appendChild(b);
   }
 
+  const mainEl = make("main");
+  const workspaceEl = make("div", "", { class: "workspace" });
+  const summaryBodyEl = make("div", "", { class: "summary-body" });
+
+  const summaryElements = [
+    make("dd", "delivered"),
+    make("dd", "inTransit"),
+    make("dd", "pendingMessages"),
+    make("dd", "denied"),
+    make("dd", "reused"),
+    make("dd", "tasksCompleted"),
+    make("dd", "blockedTasks"),
+    make("dd", "activeAgents"),
+    make("dd", "pausedStoppedAgents"),
+    make("dd", "tokensCost"),
+    make("div", "progress"),
+    make("p", "progressText"),
+  ];
+  for (const el of summaryElements) {
+    summaryBodyEl.appendChild(el);
+  }
+
   const elements = [
     make("span", "workspaceLabel"),
     make("span", "modeIndicator"),
@@ -304,6 +340,7 @@ export function createDashboardDocument() {
     make("button", "reset"),
     make("button", "step"),
     playBtn,
+    workspaceEl,
     make("div", "graphFiltersWrap"),
     make("input", "activeOnly", { type: "checkbox" }),
     make("input", "recentOnly", { type: "checkbox" }),
@@ -325,25 +362,15 @@ export function createDashboardDocument() {
     make("span", "eventCount"),
     make("div", "eventList"),
     make("span", "summaryMode"),
-    make("dd", "delivered"),
-    make("dd", "inTransit"),
-    make("dd", "pendingMessages"),
-    make("dd", "denied"),
-    make("dd", "reused"),
-    make("dd", "tasksCompleted"),
-    make("dd", "blockedTasks"),
-    make("dd", "activeAgents"),
-    make("dd", "pausedStoppedAgents"),
-    make("dd", "tokensCost"),
-    make("div", "progress"),
-    make("p", "progressText"),
+    summaryBodyEl,
     make("span", "footerStatus"),
     make("span", "footerPolicy"),
   ];
 
   for (const el of elements) {
-    doc.body.appendChild(el);
+    mainEl.appendChild(el);
   }
+  doc.body.appendChild(mainEl);
 
   return doc;
 }

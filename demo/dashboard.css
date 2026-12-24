@@ -1669,3 +1669,129 @@ footer {
 .text-warn {
   color: var(--warn);
 }
+
+/* Public Web Edition workbench deck */
+.workbench-panel {
+  margin-bottom: 16px;
+}
+
+.workbench-head {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.workbench-body {
+  padding: 14px 16px 16px;
+}
+
+.workbench-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.workbench-hint {
+  margin: 0;
+}
+
+.workbench-feedback {
+  margin: 10px 16px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--graph-bg);
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+
+.workbench-feedback[data-tone="good"] {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.workbench-feedback[data-tone="warn"] {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.workbench-feedback[data-tone="bad"] {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.local-field-md {
+  min-width: 155px;
+}
+
+.workbench-grid-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.workbench-eff-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.workbench-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--graph-bg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.workbench-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.workbench-card-title {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text);
+}
+
+.wb-badge-reuse {
+  font-size: 11px;
+  color: var(--accent);
+  border: 1px solid #4c5a43;
+  background: #1f241d;
+  border-radius: 4px;
+  padding: 1px 6px;
+  flex: none;
+}
+
+.wb-badge-stale {
+  font-size: 11px;
+  color: var(--warn);
+  border: 1px solid var(--warn);
+  border-radius: 4px;
+  padding: 1px 6px;
+  flex: none;
+}
+
+.lifecycle-actions {
+  margin: 10px 0 12px;
+  display: flex;
+  gap: 8px;
+}
+
+@media (max-width: 1050px) {
+  .workbench-eff-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 800px) {
+  .workbench-eff-grid {
+    grid-template-columns: 1fr;
+  }
+}

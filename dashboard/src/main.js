@@ -1,12 +1,12 @@
 /**
- * Browser bootstrap for the Universal Agent Orchestrator dashboard.
- * Wires the local SimulatedDataSource to DashboardController.
+ * Browser bootstrap for the Universal Agent Orchestrator public web edition.
+ * Mounts the real in-browser TaskEngine / PermissionEngine workbench (`BrowserWorkbenchApp`).
  */
 
-import { DashboardController } from "./controller.js";
+import { BrowserWorkbenchApp } from "./web-workbench.js";
 
 export function mountDashboard(root = document, options = {}) {
-  return new DashboardController({ root, ...options });
+  return new BrowserWorkbenchApp({ root, ...options });
 }
 
 if (typeof document !== "undefined") {

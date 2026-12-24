@@ -22,9 +22,9 @@ Objetivos de diseño:
 5. **Seguridad explícita.** Permisos, secretos y acciones externas se autorizan de forma deliberada.
 6. **Portabilidad.** Node.js y npm, sin scripts dependientes de shell.
 
-## 3. Estado actual de 0.5-B
+## 3. Estado actual (`0.8.1`)
 
-La revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) cerró los siete casos de ADR-029. La telemetría interna fue aprobada ([ADR-032](DECISIONS.md#adr-032)). El motor de eficiencia consultivo de 0.5-C (`src/core/efficiency.ts`, métodos `evaluateEfficiency`, `classifyTaskEffect` y `getEfficiencySummary` de `TaskEngine`) espera revisión independiente: compara por equivalencia exacta, filtra por permisos antes de comparar y no aplica decisiones ([ADR-033](DECISIONS.md#adr-033)).
+La revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) cerró los siete casos de ADR-029. La telemetría interna y el motor de eficiencia consultivo fueron aprobados ([ADR-032](DECISIONS.md#adr-032), [ADR-033](DECISIONS.md#adr-033), [ADR-034](DECISIONS.md#adr-034), [ADR-035](DECISIONS.md#adr-035)). En `0.6-B` se añadió `AcpProvider` ([ADR-036](DECISIONS.md#adr-036)), en `0.7-A`/`0.7.2` el Control Center local y el puente WSL2 ([ADR-037](DECISIONS.md#adr-037), [ADR-038](DECISIONS.md#adr-038)) y en **`0.8.0` / `0.8.1`** la **Edición Web Pública Funcional** y su estabilización en navegador ([ADR-039](DECISIONS.md#adr-039), [ADR-040](DECISIONS.md#adr-040)) mediante un adaptador mínimo de plataforma (`src/core/platform.ts` en Node.js y `src/core/platform.browser.ts` en navegador) que reutiliza el núcleo real sin duplicarlo ni incluir proveedores Node.js en el bundle público.
 
 ```text
 src/
@@ -53,8 +53,14 @@ src/
 │   ├── task-engine.ts          Ejecución, timeouts, cancelación, recuperación, autorización, contexto compartido y eventos
 │   ├── errors.ts               Errores de dominio del núcleo (incluye errores de contexto compartido)
 │   ├── immutable.ts            Clonado/congelado endurecido de datos planos
+│   ├── platform.ts             Adaptador de plataforma Node.js (`node:crypto`, `node:perf_hooks`, `node:util/types`, `Buffer`)
+│   ├── platform.browser.ts     Adaptador de plataforma navegador (Web Crypto CSPRNG, RFC 2104 HMAC-SHA256, `performance.now`, `TextEncoder`)
 │   ├── runtime.ts              Reloj, IDs y validaciones de frontera en runtime
 │   └── index.ts                Exportación pública del núcleo
+├── browser/
+│   ├── browser-provider.ts     BrowserSimulatedProvider determinista (registrado en `simulatedProviders`, sin red ni LLM real)
+│   ├── browser-workspace.ts    BrowserWorkspaceEngine sobre TaskEngine, PermissionEngine, contexto compartido y eficiencia
+│   └── index.ts                Exportación del runtime de navegador
 ├── adapters/
 │   ├── mock-provider.ts   MockProvider offline y configurable
 │   └── index.ts           Exportación pública de adaptadores
@@ -280,6 +286,8 @@ El transporte futuro distinguirá mensaje enviado, recibido, solicitud validada,
 - **Dashboard y demo:** consumidor de eventos y frontera controlada sobre el núcleo, nunca fuente de verdad; la demo pública funcionará a coste 0 € sin secretos en cliente.
 - **Post-MVP:** persistencia SQLite, servidor MCP, concurrencia avanzada y proveedores adicionales (OpenCode, FreeLLMAPI y otros) quedan para fases posteriores al 31 de diciembre de 2026.
 
-## 8. Fuera de alcance actual (estado tras Fase 0.5-B)
+## 8. Separación entre Edición Web Pública (`0.8.0` / `0.8.1`) y entorno local
 
-Siguen pendientes la detección de trabajo redundante (0.5-C), los adaptadores reales de Codex CLI y Antigravity CLI y los contratos de intervención humana (0.6), la conexión real del dashboard y su bandeja local (0.7), UAO Remote Control (0.8), la estabilización y publicación, Skill Manager, persistencia/SQLite, MCP y scheduler avanzado. El `dev-runner` interno permanece aparcado. Véase la [hoja de ruta](ROADMAP.md).
+- **Núcleo compartido sin duplicación:** `dashboard/scripts/build-demo.mjs` empaqueta los módulos compilados de `dist/core/` y `dist/browser/` sustituyendo únicamente `core/platform.js` por `core/platform.browser.js`. Los directorios `src/providers/` y `src/control-center/` nunca entran en el bundle público.
+- **Protección de auditoría y semántica honesta en cliente:** en navegador `PermissionAuditLog` utiliza `crypto.getRandomValues` (fail-closed) y RFC 2104 HMAC-SHA256 sobre UTF-8 (incluida normalización de sustitutos UTF-16 desapareados a `U+FFFD`) para generar exactamente los mismos identificadores opacos por instancia que `node:crypto` en Node.js. `PermissionEngine` ejecuta las reglas reales de políticas sobre la sesión en memoria del navegador, documentándose explícitamente como modelo funcional en cliente y no como frontera de seguridad frente a quien controla su propio navegador. La única diferencia explícita de plataforma en validación estructural es `platformIsProxy`, que devuelve `false` en navegador al no existir primitiva nativa en ECMAScript (preservando `node:util/types.isProxy` en Node.js y manteniendo intactas en ambos entornos las validaciones de objeto plano, prototipo, accesores, símbolos, ciclos y profundidad).
+- **Límites y prerrequisitos pendientes tras `0.8.1`:** cierre de licencia open source definitiva ([ADR-007](DECISIONS.md#adr-007)), actualización de metadatos de `package.json` al empaquetar, publicación efectiva autorizada en GitHub Pages bajo `/universal-agent-orchestrator/`, `CodexProvider` (`0.6-C`), bandeja local de intervención humana, acceso remoto `UAO Remote Control` y elementos Post-MVP (persistencia/SQLite, MCP, scheduler avanzado). El `dev-runner` interno permanece aparcado. Véase la [hoja de ruta](ROADMAP.md).

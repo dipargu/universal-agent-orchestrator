@@ -1,4 +1,4 @@
-import { isProxy } from "node:util/types";
+import { platformIsProxy } from "./platform.js";
 import type {
   Action,
   Agent,
@@ -1131,7 +1131,7 @@ export class TaskEngine {
   }
 
   #readTaskIds(taskIds: readonly TaskId[]): Set<TaskId> {
-    if (isProxy(taskIds) || !Array.isArray(taskIds) || taskIds.length > 256) {
+    if (platformIsProxy(taskIds) || !Array.isArray(taskIds) || taskIds.length > 256) {
       throw new TypeError("Expected at most 256 task IDs.");
     }
     const { ids } = clonePlainInput({ ids: taskIds }, "Telemetry query");

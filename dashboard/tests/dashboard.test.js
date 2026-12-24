@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { DashboardController } from "../src/controller.js";
+import { BrowserWorkbenchApp } from "../src/web-workbench.js";
 import { CoreDataSource } from "../src/core-data-source.js";
 import { INITIAL_AGENTS, STORAGE_KEY, loadLocalState } from "../src/model.js";
 import { computeConnectionGeometry } from "../src/geometry.js";
@@ -536,7 +537,7 @@ describe("UAO Dashboard — Safety, responsive CSS, persistence, and standalone 
       "No innerHTML usage allowed in frontend bundle"
     );
 
-    // Execute demo/demo-bundle.js inside a clean VM context with our mock DOM to verify zero runtime JS errors
+    // Execute demo/demo-bundle.js inside a clean VM context with mock DOM and Web Platform APIs
     const doc = createDashboardDocument();
     const scheduler = new FakeScheduler();
     const sandbox = {
@@ -549,18 +550,11 @@ describe("UAO Dashboard — Safety, responsive CSS, persistence, and standalone 
       clearTimeout: scheduler.clearTimeout,
       requestAnimationFrame: scheduler.requestAnimationFrame,
       cancelAnimationFrame: scheduler.cancelAnimationFrame,
+      crypto: globalThis.crypto,
+      performance: globalThis.performance,
+      TextEncoder: globalThis.TextEncoder,
+      AbortController: globalThis.AbortController,
       console,
-      Date,
-      Math,
-      JSON,
-      Map,
-      Set,
-      Array,
-      Object,
-      String,
-      Number,
-      Boolean,
-      Error,
     };
     vm.runInNewContext(demoBundle, sandbox, { filename: "demo-bundle.js" });
     assert.ok(sandbox.window.__UAO_DASHBOARD__, "Standalone demo bundle must mount cleanly");
@@ -1045,5 +1039,171 @@ describe("UAO Dashboard — CoreDataSource local mode projection & demo separati
     assert.equal(demoBundle.includes("CoreDataSource"), false);
     assert.equal(demoBundle.includes("/api/state"), false);
     ds.dispose();
+  });
+
+  it("sends single-use confirmationToken and CSRF headers for live smoke prepare and execute", async () => {
+    const requests = [];
+    const ds = new CoreDataSource({
+      apiBase: "/api",
+      authToken: "tok-live",
+      csrfToken: "csrf-live",
+      fetchFn: async (url, init) => {
+        requests.push({ url, init });
+        if (url.endsWith("/live/smoke/prepare")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              confirmationToken: "once-123",
+              approvedPrompt: "Reply with exactly: UAO_ACP_OK",
+              requiredConfirmation: "RUN_UAO_ACP_SMOKE",
+              expiresAt: "2026-12-21T19:00:00.000Z",
+            }),
+          };
+        }
+        if (url.endsWith("/live/smoke")) {
+          return {
+            ok: true,
+            status: 202,
+            json: async () => ({ ok: true, started: true, task: { id: "live-1" } }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            mode: "local",
+            workspace: "local / TaskEngine",
+            executionState: { phase: "running", busy: true, logicallyFinished: false, providerSettled: false, orphanedExecutions: 0 },
+            providers: [],
+            agents: [],
+            tasks: [],
+            metrics: { includesSimulations: false, agents: [], summedExecutionMs: 0, elapsedExecutionMs: 0, occupiedMs: 0, activityMs: "unknown", coverage: "complete" },
+            events: [],
+          }),
+        };
+      },
+    });
+
+    const prep = await ds.prepareLiveSmoke();
+    assert.equal(prep.confirmationToken, "once-123");
+
+    const runRes = await ds.runLiveSmoke({
+      confirmation: "RUN_UAO_ACP_SMOKE",
+      confirmationToken: prep.confirmationToken,
+    });
+    assert.equal(runRes.ok, true);
+
+    assert.equal(requests[0].url, "/api/live/smoke/prepare");
+    assert.equal(requests[0].init.headers["X-UAO-CSRF"], "csrf-live");
+    assert.equal(requests[1].url, "/api/live/smoke");
+    const body = JSON.parse(requests[1].init.body);
+    assert.equal(body.authorizeLiveExecution, true);
+    assert.equal(body.confirmation, "RUN_UAO_ACP_SMOKE");
+    assert.equal(body.confirmationToken, "once-123");
+    ds.dispose();
+  });
+});
+
+describe("UAO Public Web Edition — BrowserWorkbenchApp & static deployment compatibility", () => {
+  it("runs example workflow, empty workspace, agent/task/context lifecycle, redundancy detection, and reset", async () => {
+    const doc = createDashboardDocument();
+    const scheduler = new FakeScheduler();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      preset: "example",
+      providerDelayMs: 0,
+      requestFrame: scheduler.requestAnimationFrame,
+      cancelFrame: scheduler.cancelAnimationFrame,
+      reducedMotion: () => true,
+    });
+
+    assert.equal(doc.getElementById("nodes").querySelectorAll(".node").length, 5);
+    assert.equal(doc.getElementById("modeLabel").textContent, "Browser engine · Simulated");
+    assert.ok(
+      doc.querySelector(".permission-note").textContent.includes("not a host security boundary")
+    );
+
+    // Revoking a newly allowed route while a message is in transit prevents delivery counting.
+    app.policyStore.stageRoute("frontend", "design", true);
+    app.applyPolicyChanges();
+    app._handleTestRoute("frontend", "design");
+    assert.equal(app.animator.activeCount, 1);
+    app.policyStore.stageRoute("frontend", "design", false);
+    app.applyPolicyChanges();
+    assert.equal(app.animator.activeCount, 0);
+    scheduler.advance(4000);
+    assert.equal(app._connectionStats.get("df")?.delivered ?? 0, 0);
+
+    // 1. Run guided example workflow.
+    await app.runExampleWorkflow();
+    const snap = app.workspace.getSnapshot();
+    assert.equal(snap.efficiencySummary.executed, 2);
+    assert.equal(snap.efficiencySummary.pending, 1);
+    assert.equal(snap.efficiencySummary.reuseRecommended, 1);
+    assert.equal(snap.efficiencySummary.savings, "unknown");
+    assert.ok(doc.getElementById("wbTaskList").textContent.includes("Reuse recommended"));
+    assert.ok(doc.querySelector(".summary-body").textContent.includes("Unknown"));
+
+    // 2. Start empty workspace, add custom worker, create & run custom task, then reset.
+    app.startEmptyWorkspace();
+    assert.equal(doc.getElementById("nodes").querySelectorAll(".node").length, 1);
+
+    doc.getElementById("wbAgentName").value = "Security Reviewer";
+    doc.getElementById("wbAgentRole").value = "Permission audit";
+    doc.getElementById("wbAgentContextPolicy").value = "readonly";
+    app._handleAddAgent();
+    assert.equal(doc.getElementById("nodes").querySelectorAll(".node").length, 2);
+
+    const addedId = app.workspace.getSnapshot().agents[1].id;
+    doc.getElementById("wbTaskAgent").value = addedId;
+    doc.getElementById("wbTaskDescription").value = "Verify static asset paths";
+    await app._handleCreateTask(true);
+
+    const afterRun = app.workspace.getSnapshot();
+    assert.equal(afterRun.tasks.length, 1);
+    assert.equal(afterRun.tasks[0].task.status, "succeeded");
+    assert.ok(afterRun.tasks[0].result.output.includes("Verify static asset paths"));
+
+    // Reset clears tasks while keeping custom workspace preset.
+    app.resetWorkspace();
+    assert.equal(app.workspace.getSnapshot().tasks.length, 0);
+    app.dispose();
+  });
+
+  it("ensures static GitHub Pages compatibility with relative paths and zero backend/Node/credential leakage", () => {
+    const demoHtml = readFileSync(resolve(repoRoot, "demo/index.html"), "utf8");
+    const demoCss = readFileSync(resolve(repoRoot, "demo/dashboard.css"), "utf8");
+    const demoBundle = readFileSync(resolve(repoRoot, "demo/demo-bundle.js"), "utf8");
+
+    // Relative asset paths compatible with /universal-agent-orchestrator/ subpath.
+    assert.ok(demoHtml.includes('href="./dashboard.css"'));
+    assert.ok(demoHtml.includes('src="./demo-bundle.js"'));
+    assert.equal(/href="\//i.test(demoHtml), false, "HTML must not use root-absolute asset paths");
+    assert.equal(/src="\//i.test(demoHtml), false, "HTML must not use root-absolute script paths");
+    assert.equal(/https?:\/\//i.test(demoHtml), false);
+    assert.equal(/https?:\/\//i.test(demoCss), false);
+
+    // Zero Node-only, localhost, Control Center, or WSL references in public bundle.
+    for (const forbidden of [
+      "node:crypto",
+      "node:perf_hooks",
+      "node:util/types",
+      "child_process",
+      "CoreDataSource",
+      "/api/state",
+      "AntigravityWslSmokeProvider",
+      "AcpProvider",
+      "localhost",
+      "127.0.0.1",
+      "wsl.exe",
+      "uaosmoke",
+    ]) {
+      assert.equal(
+        demoBundle.includes(forbidden),
+        false,
+        `Public bundle must not contain "${forbidden}"`
+      );
+    }
   });
 });

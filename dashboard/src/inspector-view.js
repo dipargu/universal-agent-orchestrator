@@ -61,12 +61,30 @@ export class InspectorView {
     this._onPauseAgent = options.onPauseAgent || (() => {});
     this._onResumeAgent = options.onResumeAgent || (() => {});
     this._onStopAgent = options.onStopAgent || (() => {});
+    this._onRemoveAgent = options.onRemoveAgent || null;
+    this._onTestRoute = options.onTestRoute || null;
+    this._hideSimulatedLifecycle = Boolean(options.hideSimulatedLifecycle);
+    this._permissionNoteText =
+      options.permissionNoteText ||
+      "Communication permission is separate from task authority, file access, and tool execution. All roles and policies here are simulated.";
 
     // Draft pair selection when in Add connection panel
     this._addPairA = "design";
     this._addPairB = "backend";
     // Inline stop confirmation state (avoids native window.confirm)
     this._confirmStopAgentId = null;
+  }
+
+  setAgents(agents) {
+    this._agents = agents;
+    this._agentById = Object.fromEntries(agents.map((a) => [a.id, a]));
+    if (!this._agentById[this._addPairA]) {
+      this._addPairA = agents[0]?.id || "orchestrator";
+    }
+    if (!this._agentById[this._addPairB] || this._addPairB === this._addPairA) {
+      const other = agents.find((a) => a.id !== this._addPairA);
+      this._addPairB = other ? other.id : this._addPairA;
+    }
   }
 
   _name(agentId) {
@@ -95,12 +113,7 @@ export class InspectorView {
     }
 
     this._body.appendChild(
-      createEl(
-        this._doc,
-        "p",
-        "permission-note",
-        "Communication permission is separate from task authority, file access, and tool execution. All roles and policies here are simulated."
-      )
+      createEl(this._doc, "p", "permission-note", this._permissionNoteText)
     );
   }
 
@@ -132,7 +145,17 @@ export class InspectorView {
     this._body.appendChild(createEl(this._doc, "p", "detail-desc", agent.desc));
 
     // Individual subagent lifecycle controls (never shown for main orchestrator)
-    this._renderLifecycleControls(agent, status, snapshot, policyStore);
+    if (!this._hideSimulatedLifecycle) {
+      this._renderLifecycleControls(agent, status, snapshot, policyStore);
+    } else if (this._onRemoveAgent && agent.removable) {
+      const removeRow = createEl(this._doc, "div", "lifecycle-actions");
+      const removeBtn = createEl(this._doc, "button", "btn-danger", "Remove agent");
+      removeBtn.type = "button";
+      removeBtn.id = "removeAgentBtn";
+      removeBtn.addEventListener("click", () => this._onRemoveAgent(agent.id));
+      removeRow.appendChild(removeBtn);
+      this._body.appendChild(removeRow);
+    }
 
     const dl = createEl(this._doc, "dl", "facts");
     addFact(this._doc, dl, "Status", status, `status-text-${status.toLowerCase()}`);
@@ -585,7 +608,7 @@ export class InspectorView {
       editor.appendChild(createEl(this._doc, "div", "pending-diff", diffText));
 
       const actions = createEl(this._doc, "div", "editor-actions");
-      const isRunning = snapshot.status === "Running";
+      const isRunning = !this._hideSimulatedLifecycle && snapshot.status === "Running";
       const applyBtn = createEl(
         this._doc,
         "button",
@@ -617,6 +640,25 @@ export class InspectorView {
     }
 
     this._body.appendChild(editor);
+
+    if (this._onTestRoute) {
+      this._body.appendChild(
+        createEl(this._doc, "div", "section-label", "Test permission decision")
+      );
+      const testRow = createEl(this._doc, "div", "editor-actions");
+      const testAB = createEl(this._doc, "button", "", `Send ${nameA} → ${nameB}`);
+      testAB.type = "button";
+      testAB.id = "testRouteABBtn";
+      testAB.addEventListener("click", () => this._onTestRoute(conn.agentA, conn.agentB));
+
+      const testBA = createEl(this._doc, "button", "", `Send ${nameB} → ${nameA}`);
+      testBA.type = "button";
+      testBA.id = "testRouteBABtn";
+      testBA.addEventListener("click", () => this._onTestRoute(conn.agentB, conn.agentA));
+
+      testRow.append(testAB, testBA);
+      this._body.appendChild(testRow);
+    }
 
     // Latest event on this channel
     this._body.appendChild(createEl(this._doc, "div", "section-label", "Latest event"));
@@ -750,7 +792,7 @@ export class InspectorView {
       validate();
     });
     openPairBtn.addEventListener("click", () => {
-      const pair = getPairDefinition(selectA.value, selectB.value);
+      const pair = policyStore.getConnectionForPair(selectA.value, selectB.value);
       if (pair) {
         this._onSelectConnection(pair.id);
       }

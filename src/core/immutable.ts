@@ -1,4 +1,4 @@
-import { isProxy } from "node:util/types";
+import { platformIsProxy } from "./platform.js";
 
 import { assertPlainObject, isForbiddenKey } from "./runtime.js";
 
@@ -40,7 +40,7 @@ function cloneValue(
     );
   }
 
-  if (budget.strict && isProxy(value)) {
+  if (budget.strict && platformIsProxy(value)) {
     throw new TypeError("Proxies are not plain data.");
   }
   if (ancestors.has(value)) {

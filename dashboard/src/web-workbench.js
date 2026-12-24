@@ -1,0 +1,1745 @@
+/**
+ * Functional Public Web Edition workbench wired to the authentic browser-compatible
+ * UAO core (`BrowserWorkspaceEngine` -> TaskEngine, PermissionEngine, SharedContextStore,
+ * TelemetryLog, EfficiencyEngine, and PermissionAuditLog with HMAC-SHA256 opaque refs).
+ */
+
+import {
+  BrowserWorkspaceEngine,
+  EXAMPLE_DIRECTED_ROUTES,
+} from "./uao-browser-core.js";
+import { createEl } from "./dom-utils.js";
+import { PolicyStore } from "./policy-store.js";
+import { MessageAnimator } from "./animator.js";
+import { GraphView } from "./graph-view.js";
+import { InspectorView } from "./inspector-view.js";
+import { MatrixView } from "./matrix-view.js";
+import { ActivityView } from "./activity-view.js";
+import { isDefaultLayout } from "./geometry.js";
+
+function formatDurationMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "Unknown";
+  if (value < 1) return "<1 ms";
+  if (value < 1000) return `${Math.round(value)} ms`;
+  return `${(value / 1000).toFixed(2)} s`;
+}
+
+function addFact(doc, dl, label, value, valueClass = "") {
+  const row = createEl(doc, "div", "fact");
+  row.append(
+    createEl(doc, "dt", "", label),
+    createEl(doc, "dd", valueClass, value)
+  );
+  dl.appendChild(row);
+}
+
+function buildDefaultPositions(agents) {
+  const map = {};
+  for (const ag of agents) {
+    map[ag.id] = { x: ag.x, y: ag.y };
+  }
+  return map;
+}
+
+export class BrowserWorkbenchApp {
+  /**
+   * @param {{
+   *   root: Document | HTMLElement,
+   *   preset?: "example" | "empty",
+   *   providerDelayMs?: number,
+   *   requestFrame?: (cb: (ts: number) => void) => number,
+   *   cancelFrame?: (id: number) => void,
+   *   reducedMotion?: () => boolean,
+   * }} options
+   */
+  constructor(options) {
+    this._root = options.root;
+    this._doc = options.root.ownerDocument || options.root;
+    this._reducedMotion =
+      options.reducedMotion ||
+      (() =>
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+    this._activeWorkbenchTab = "tasks";
+    this._activeNetworkTab = "graph";
+    this._filterMode = "all";
+    this._activityFilter = "all";
+    this._selection = { type: "agent", id: "orchestrator" };
+    this._zoom = 1;
+    this._feedback = { tone: "", text: "" };
+    this._busyForm = false;
+    this._inTransitById = new Map();
+    this._recentConnections = new Map();
+    this._connectionStats = new Map();
+
+    this.workspace = new BrowserWorkspaceEngine({
+      preset: options.preset || "example",
+      providerDelayMs:
+        typeof options.providerDelayMs === "number"
+          ? options.providerDelayMs
+          : 360,
+      onTransit: (transit) => this._enqueueTransit(transit),
+    });
+
+    const initialSnap = this.workspace.getSnapshot();
+    this._nodePositions = buildDefaultPositions(initialSnap.agents);
+    this.policyStore = new PolicyStore({
+      agentIds: initialSnap.agents.map((a) => a.id),
+      initialRoutes: initialSnap.directedRoutes,
+      simulated: false,
+    });
+    
+    this._refs = this._queryRefs();
+    this._configureHeaderAndChrome();
+    this._buildWorkbenchDeck();
+    this._initViews(options, initialSnap);
+    this._bindControls();
+
+    this._unsubWorkspace = this.workspace.subscribe((snap) =>
+      this._onWorkspaceSnapshot(snap)
+    );
+    this._unsubPolicy = this.policyStore.subscribe(() => {
+      this._renderAll(this.workspace.getSnapshot());
+    });
+
+    this._zoom = this.graphView.setZoom(this._zoom);
+    this._syncZoomLabel();
+    this._renderAll(initialSnap);
+  }
+
+  _byId(id) {
+    return this._root.getElementById
+      ? this._root.getElementById(id)
+      : this._root.querySelector(`#${id}`);
+  }
+
+  _queryRefs() {
+    return {
+      mainEl: this._root.querySelector("main"),
+      workspaceEl: this._root.querySelector(".workspace"),
+      workspaceLabel: this._byId("workspaceLabel"),
+      modeIndicator: this._byId("modeIndicator"),
+      modeDot: this._byId("modeDot"),
+      modeLabel: this._byId("modeLabel"),
+      runObjective: this._byId("runObjective"),
+      runLabel: this._byId("runLabel"),
+      speedControlsEl: this._byId("speedControls"),
+      editConnectionsBtn: this._byId("editConnections"),
+      resetBtn: this._byId("reset"),
+      stepBtn: this._byId("step"),
+      playBtn: this._byId("play"),
+      activeOnlyInput: this._byId("activeOnly"),
+      recentOnlyInput: this._byId("recentOnly"),
+      zoomOutBtn: this._byId("zoomOut"),
+      zoomInBtn: this._byId("zoomIn"),
+      zoomResetBtn: this._byId("zoomReset"),
+      resetLayoutBtn: this._byId("resetLayout"),
+      graphTab: this._byId("graphTab"),
+      matrixTab: this._byId("matrixTab"),
+      graphViewEl: this._byId("graphView"),
+      matrixViewEl: this._byId("matrixView"),
+      matrixToolbarEl: this._byId("matrixToolbar"),
+      matrixTableEl: this._byId("matrixTable"),
+      svgEl: this._byId("network"),
+      edgesLayerEl: this._byId("edges"),
+      messagesLayerEl: this._byId("messages"),
+      nodesLayerEl: this._byId("nodes"),
+      inspectTypeEl: this._byId("inspectType"),
+      inspectorBodyEl: this._byId("inspector"),
+      eventListEl: this._byId("eventList"),
+      eventCountEl: this._byId("eventCount"),
+      activityFiltersEl: this._byId("activityFilters"),
+      summaryModeEl: this._byId("summaryMode"),
+      summaryBodyEl: this._root.querySelector(".summary-body"),
+      footerStatusEl: this._byId("footerStatus"),
+      footerPolicyEl: this._byId("footerPolicy"),
+    };
+  }
+
+  _configureHeaderAndChrome() {
+    // Hide playback speed controls (tasks execute on real browser timing, not playback loops).
+    if (this._refs.speedControlsEl) {
+      this._refs.speedControlsEl.classList.add("hidden");
+    }
+
+    // Configure primary starting actions clearly in header.
+    if (this._refs.playBtn) {
+      const span = this._refs.playBtn.querySelector("span");
+      if (span) span.textContent = "Try example workflow";
+      this._refs.playBtn.title =
+        "Run the guided example through TaskEngine, PermissionEngine, SharedContextStore, and EfficiencyEngine";
+    }
+    if (this._refs.stepBtn) {
+      this._refs.stepBtn.textContent = "Start empty workspace";
+      this._refs.stepBtn.title =
+        "Clear the team to Orchestrator only and build your own agents and tasks";
+    }
+    if (this._refs.resetBtn) {
+      this._refs.resetBtn.textContent = "Reset";
+      this._refs.resetBtn.title =
+        "Reset tasks, context, and state while preserving custom communication routes";
+    }
+
+    const graphNote = this._root.querySelector(".graph-note");
+    if (graphNote) {
+      graphNote.textContent =
+        "Communication animations correspond strictly to actual TaskEngine dispatches, completions, context publishes, and PermissionEngine-authorized messages.";
+    }
+  }
+
+  _buildWorkbenchDeck() {
+    const panel = createEl(this._doc, "section", "panel workbench-panel");
+    panel.id = "webWorkbenchPanel";
+    panel.setAttribute("aria-label", "Interactive browser orchestration workbench");
+
+    const head = createEl(this._doc, "div", "panel-head workbench-head");
+    const tabsWrap = createEl(this._doc, "div", "tabs");
+    tabsWrap.setAttribute("role", "tablist");
+    tabsWrap.setAttribute("aria-label", "Workbench sections");
+
+    this._wbTabBtns = {};
+    const tabDefs = [
+      { id: "tasks", label: "Tasks" },
+      { id: "agents", label: "Agents" },
+      { id: "context", label: "Shared Context" },
+      { id: "efficiency", label: "Efficiency & Audit" },
+    ];
+    for (const def of tabDefs) {
+      const btn = createEl(this._doc, "button", "", def.label);
+      btn.type = "button";
+      btn.id = `wbTab-${def.id}`;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("data-wb-tab", def.id);
+      btn.setAttribute("aria-pressed", String(def.id === this._activeWorkbenchTab));
+      btn.addEventListener("click", () => {
+        this._activeWorkbenchTab = def.id;
+        this._renderWorkbench(this.workspace.getSnapshot());
+      });
+      this._wbTabBtns[def.id] = btn;
+      tabsWrap.appendChild(btn);
+    }
+
+    this._wbMetaEl = createEl(
+      this._doc,
+      "span",
+      "small mono muted",
+      "Real TaskEngine · Simulated provider"
+    );
+    head.append(tabsWrap, this._wbMetaEl);
+    panel.appendChild(head);
+
+    this._feedbackEl = createEl(this._doc, "div", "workbench-feedback hidden");
+    this._feedbackEl.id = "wbFeedback";
+    this._feedbackEl.setAttribute("role", "status");
+    this._feedbackEl.setAttribute("aria-live", "polite");
+    panel.appendChild(this._feedbackEl);
+
+    const body = createEl(this._doc, "div", "workbench-body");
+
+    // --- Tab 1: Tasks ---
+    this._tasksPane = createEl(this._doc, "div", "workbench-pane");
+    this._tasksPane.id = "wbPane-tasks";
+
+    const taskForm = createEl(this._doc, "form", "local-task-form");
+    taskForm.id = "wbTaskForm";
+
+    const agentField = createEl(this._doc, "label", "local-field");
+    agentField.appendChild(createEl(this._doc, "span", "small muted", "Agent"));
+    this._taskAgentSelect = createEl(this._doc, "select");
+    this._taskAgentSelect.id = "wbTaskAgent";
+    agentField.appendChild(this._taskAgentSelect);
+
+    const priorityField = createEl(this._doc, "label", "local-field local-field-sm");
+    priorityField.appendChild(createEl(this._doc, "span", "small muted", "Priority"));
+    this._taskPrioritySelect = createEl(this._doc, "select");
+    this._taskPrioritySelect.id = "wbTaskPriority";
+    for (const p of ["normal", "high", "low"]) {
+      const opt = createEl(this._doc, "option", "", p);
+      opt.value = p;
+      this._taskPrioritySelect.appendChild(opt);
+    }
+    priorityField.appendChild(this._taskPrioritySelect);
+
+    const effectField = createEl(this._doc, "label", "local-field local-field-md");
+    effectField.appendChild(createEl(this._doc, "span", "small muted", "Work effect"));
+    this._taskEffectSelect = createEl(this._doc, "select");
+    this._taskEffectSelect.id = "wbTaskEffect";
+    for (const [val, label] of [
+      ["pure_query", "pure_query (reusable)"],
+      ["mutates_state", "mutates_state (non-reusable)"],
+    ]) {
+      const opt = createEl(this._doc, "option", "", label);
+      opt.value = val;
+      this._taskEffectSelect.appendChild(opt);
+    }
+    effectField.appendChild(this._taskEffectSelect);
+
+    const ctxRefField = createEl(this._doc, "label", "local-field local-field-md");
+    ctxRefField.appendChild(createEl(this._doc, "span", "small muted", "Context ref"));
+    this._taskCtxRefSelect = createEl(this._doc, "select");
+    this._taskCtxRefSelect.id = "wbTaskContextRef";
+    ctxRefField.appendChild(this._taskCtxRefSelect);
+
+    const descField = createEl(this._doc, "label", "local-field local-field-grow");
+    descField.appendChild(createEl(this._doc, "span", "small muted", "Task description"));
+    this._taskDescInput = createEl(this._doc, "input");
+    this._taskDescInput.type = "text";
+    this._taskDescInput.id = "wbTaskDescription";
+    this._taskDescInput.maxLength = 500;
+    this._taskDescInput.placeholder =
+      "Describe a task (repeat a pure_query task to trigger redundancy detection)...";
+    descField.appendChild(this._taskDescInput);
+
+    const taskActions = createEl(this._doc, "div", "local-form-actions");
+    this._queueTaskBtn = createEl(this._doc, "button", "", "Queue task");
+    this._queueTaskBtn.type = "button";
+    this._queueTaskBtn.id = "wbQueueTaskBtn";
+    this._queueTaskBtn.addEventListener("click", () => {
+      void this._handleCreateTask(false);
+    });
+
+    this._runTaskBtn = createEl(this._doc, "button", "primary", "Create & run");
+    this._runTaskBtn.type = "submit";
+    this._runTaskBtn.id = "wbCreateAndRunBtn";
+
+    taskActions.append(this._queueTaskBtn, this._runTaskBtn);
+    taskForm.append(
+      agentField,
+      priorityField,
+      effectField,
+      ctxRefField,
+      descField,
+      taskActions
+    );
+    taskForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void this._handleCreateTask(true);
+    });
+
+    const taskHint = createEl(
+      this._doc,
+      "p",
+      "small muted workbench-hint",
+      "Simulated deterministic provider (not real LLM inference). Include [simulate:fail] to test failure transitions."
+    );
+
+    this._taskListEl = createEl(this._doc, "div", "local-task-list");
+    this._taskListEl.id = "wbTaskList";
+
+    this._tasksPane.append(taskForm, taskHint, this._taskListEl);
+
+    // --- Tab 2: Agents ---
+    this._agentsPane = createEl(this._doc, "div", "workbench-pane hidden");
+    this._agentsPane.id = "wbPane-agents";
+
+    const agentForm = createEl(this._doc, "form", "local-task-form");
+    agentForm.id = "wbAgentForm";
+
+    const nameField = createEl(this._doc, "label", "local-field");
+    nameField.appendChild(createEl(this._doc, "span", "small muted", "Agent name"));
+    this._agentNameInput = createEl(this._doc, "input");
+    this._agentNameInput.type = "text";
+    this._agentNameInput.id = "wbAgentName";
+    this._agentNameInput.maxLength = 40;
+    this._agentNameInput.placeholder = "e.g. Security Auditor";
+    nameField.appendChild(this._agentNameInput);
+
+    const roleField = createEl(this._doc, "label", "local-field local-field-grow");
+    roleField.appendChild(createEl(this._doc, "span", "small muted", "Role / specialty"));
+    this._agentRoleInput = createEl(this._doc, "input");
+    this._agentRoleInput.type = "text";
+    this._agentRoleInput.id = "wbAgentRole";
+    this._agentRoleInput.maxLength = 48;
+    this._agentRoleInput.placeholder = "e.g. Static security review";
+    roleField.appendChild(this._agentRoleInput);
+
+    const iconField = createEl(this._doc, "label", "local-field local-field-sm");
+    iconField.appendChild(createEl(this._doc, "span", "small muted", "Icon"));
+    this._agentIconSelect = createEl(this._doc, "select");
+    this._agentIconSelect.id = "wbAgentIcon";
+    for (const [val, label] of [
+      ["code", "Code"],
+      ["design", "Design"],
+      ["database", "Data / API"],
+      ["check", "QA / Audit"],
+    ]) {
+      const opt = createEl(this._doc, "option", "", label);
+      opt.value = val;
+      this._agentIconSelect.appendChild(opt);
+    }
+    iconField.appendChild(this._agentIconSelect);
+
+    const ctxPolicyField = createEl(this._doc, "label", "local-field local-field-md");
+    ctxPolicyField.appendChild(createEl(this._doc, "span", "small muted", "Context permission"));
+    this._agentPolicySelect = createEl(this._doc, "select");
+    this._agentPolicySelect.id = "wbAgentContextPolicy";
+    for (const [val, label] of [
+      ["readwrite", "Read & publish own"],
+      ["readonly", "Read-only (writes denied)"],
+    ]) {
+      const opt = createEl(this._doc, "option", "", label);
+      opt.value = val;
+      this._agentPolicySelect.appendChild(opt);
+    }
+    ctxPolicyField.appendChild(this._agentPolicySelect);
+
+    const addAgentActions = createEl(this._doc, "div", "local-form-actions");
+    this._addAgentBtn = createEl(this._doc, "button", "primary", "Add agent");
+    this._addAgentBtn.type = "submit";
+    this._addAgentBtn.id = "wbAddAgentBtn";
+    addAgentActions.appendChild(this._addAgentBtn);
+
+    agentForm.append(nameField, roleField, iconField, ctxPolicyField, addAgentActions);
+    agentForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      this._handleAddAgent();
+    });
+
+    this._agentListEl = createEl(this._doc, "div", "workbench-grid-list");
+    this._agentListEl.id = "wbAgentList";
+
+    this._agentsPane.append(agentForm, this._agentListEl);
+
+    // --- Tab 3: Shared Context ---
+    this._contextPane = createEl(this._doc, "div", "workbench-pane hidden");
+    this._contextPane.id = "wbPane-context";
+
+    const ctxForm = createEl(this._doc, "form", "local-task-form");
+    ctxForm.id = "wbContextForm";
+
+    const actorField = createEl(this._doc, "label", "local-field local-field-md");
+    actorField.appendChild(createEl(this._doc, "span", "small muted", "Publish as subject"));
+    this._ctxActorSelect = createEl(this._doc, "select");
+    this._ctxActorSelect.id = "wbContextActor";
+    actorField.appendChild(this._ctxActorSelect);
+
+    const kindField = createEl(this._doc, "label", "local-field local-field-md");
+    kindField.appendChild(createEl(this._doc, "span", "small muted", "Kind"));
+    this._ctxKindSelect = createEl(this._doc, "select");
+    this._ctxKindSelect.id = "wbContextKind";
+    for (const kind of [
+      "component_contract",
+      "requirement",
+      "technical_decision",
+      "finding",
+      "constraint",
+    ]) {
+      const opt = createEl(this._doc, "option", "", kind);
+      opt.value = kind;
+      this._ctxKindSelect.appendChild(opt);
+    }
+    kindField.appendChild(this._ctxKindSelect);
+
+    const titleField = createEl(this._doc, "label", "local-field");
+    titleField.appendChild(createEl(this._doc, "span", "small muted", "Title"));
+    this._ctxTitleInput = createEl(this._doc, "input");
+    this._ctxTitleInput.type = "text";
+    this._ctxTitleInput.id = "wbContextTitle";
+    this._ctxTitleInput.maxLength = 120;
+    this._ctxTitleInput.placeholder = "e.g. API contract";
+    titleField.appendChild(this._ctxTitleInput);
+
+    const textField = createEl(this._doc, "label", "local-field local-field-grow");
+    textField.appendChild(createEl(this._doc, "span", "small muted", "Content"));
+    this._ctxTextInput = createEl(this._doc, "input");
+    this._ctxTextInput.type = "text";
+    this._ctxTextInput.id = "wbContextText";
+    this._ctxTextInput.maxLength = 1000;
+    this._ctxTextInput.placeholder =
+      "Shared context value (secret patterns are rejected by core validation)...";
+    textField.appendChild(this._ctxTextInput);
+
+    const ctxActions = createEl(this._doc, "div", "local-form-actions");
+    this._publishCtxBtn = createEl(this._doc, "button", "primary", "Publish context");
+    this._publishCtxBtn.type = "submit";
+    this._publishCtxBtn.id = "wbPublishContextBtn";
+    ctxActions.appendChild(this._publishCtxBtn);
+
+    ctxForm.append(actorField, kindField, titleField, textField, ctxActions);
+    ctxForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      this._handlePublishContext();
+    });
+
+    this._contextListEl = createEl(this._doc, "div", "workbench-grid-list");
+    this._contextListEl.id = "wbContextList";
+
+    this._contextPane.append(ctxForm, this._contextListEl);
+
+    // --- Tab 4: Efficiency & Audit ---
+    this._efficiencyPane = createEl(this._doc, "div", "workbench-pane hidden");
+    this._efficiencyPane.id = "wbPane-efficiency";
+
+    body.append(
+      this._tasksPane,
+      this._agentsPane,
+      this._contextPane,
+      this._efficiencyPane
+    );
+    panel.appendChild(body);
+
+    if (this._refs.mainEl && this._refs.workspaceEl) {
+      this._refs.mainEl.insertBefore(panel, this._refs.workspaceEl);
+    } else if (this._doc.body) {
+      this._doc.body.appendChild(panel);
+    }
+  }
+
+  _initViews(options, initialSnap) {
+    this.graphView = new GraphView({
+      svgEl: this._refs.svgEl,
+      edgesLayerEl: this._refs.edgesLayerEl,
+      nodesLayerEl: this._refs.nodesLayerEl,
+      agents: initialSnap.agents,
+      nodePositions: this._nodePositions,
+      onSelectAgent: (id) => this.select("agent", id),
+      onSelectConnection: (id) => this.select("connection", id),
+      onNodeMove: (agentId, pos) => {
+        this._nodePositions[agentId] = pos;
+        this._renderGraph(this.workspace.getSnapshot());
+        this.animator.refreshGeometry();
+        this._syncLayoutResetButton(this.workspace.getSnapshot());
+      },
+    });
+
+    this.animator = new MessageAnimator({
+      layerEl: this._refs.messagesLayerEl,
+      documentObj: this._doc,
+      getRouteGeometry: (connId) => this.graphView.getRouteGeometry(connId),
+      onMessageComplete: (msgId) => {
+        const entry = this._inTransitById.get(msgId);
+        this._inTransitById.delete(msgId);
+        if (entry) {
+          const stillAllowed = this.policyStore.canSend(entry.from, entry.to);
+          const stats = this._connectionStats.get(entry.connectionId) || {
+            delivered: 0,
+            inTransit: 0,
+            lastEventText: null,
+          };
+          if (stillAllowed) {
+            stats.delivered += 1;
+            stats.lastEventText = entry.text;
+          }
+          stats.inTransit = Math.max(0, stats.inTransit - 1);
+          this._connectionStats.set(entry.connectionId, stats);
+          this._recentConnections.set(entry.connectionId, Date.now());
+          this._renderGraph(this.workspace.getSnapshot());
+        }
+      },
+      requestFrame: options.requestFrame,
+      cancelFrame: options.cancelFrame,
+      reducedMotion: this._reducedMotion,
+    });
+
+    this.inspectorView = new InspectorView({
+      bodyEl: this._refs.inspectorBodyEl,
+      typeLabelEl: this._refs.inspectTypeEl,
+      agents: initialSnap.agents,
+      hideSimulatedLifecycle: true,
+      permissionNoteText:
+        "In-browser policy enforcement via PermissionEngine (client-side session model, not a host security boundary). Provider output is simulated.",
+      onSelectAgent: (id) => this.select("agent", id),
+      onSelectConnection: (id) => this.select("connection", id),
+      onOpenAddConnection: (seedAgentId) =>
+        this.openAddConnection(seedAgentId),
+      onStageRoute: (from, to, allowed) =>
+        this.policyStore.stageRoute(from, to, allowed),
+      onApplyPending: () => this.applyPolicyChanges(),
+      onCancelPending: () => this.cancelPolicyChanges(),
+      onResetPermissions: () => this.resetPermissionsToDefaults(),
+      onRemoveAgent: (agentId) => this._handleRemoveAgent(agentId),
+      onTestRoute: (from, to) => this._handleTestRoute(from, to),
+    });
+
+    this.matrixView = new MatrixView({
+      containerEl: this._refs.matrixTableEl,
+      toolbarEl: this._refs.matrixToolbarEl,
+      agents: initialSnap.agents,
+      onToggleCell: (from, to, nextAllowed) =>
+        this.policyStore.stageRoute(from, to, nextAllowed),
+      onInspectPair: (connId) => this.select("connection", connId),
+      onApplyPending: () => this.applyPolicyChanges(),
+      onCancelPending: () => this.cancelPolicyChanges(),
+      onResetPermissions: () => this.resetPermissionsToDefaults(),
+    });
+
+    this.activityView = new ActivityView({
+      listEl: this._refs.eventListEl,
+      countEl: this._refs.eventCountEl,
+      filtersEl: this._refs.activityFiltersEl,
+      agents: initialSnap.agents,
+      onSelectEvent: (eventId) => this.select("event", eventId),
+      onFilterChange: (filter) => {
+        this._activityFilter = filter;
+        this._renderActivity(this.workspace.getSnapshot());
+      },
+    });
+  }
+
+  _bindControls() {
+    this._refs.playBtn.addEventListener("click", () => {
+      void this.runExampleWorkflow();
+    });
+
+    this._refs.stepBtn.addEventListener("click", () => {
+      this.startEmptyWorkspace();
+    });
+
+    this._refs.resetBtn.addEventListener("click", () => {
+      this.resetWorkspace();
+    });
+
+    this._refs.editConnectionsBtn.addEventListener("click", () => {
+      if (this._selection.type === "add_connection") {
+        this.select("agent", "orchestrator");
+      } else {
+        this.openAddConnection();
+      }
+    });
+
+    this._refs.graphTab.addEventListener("click", () => this.setNetworkTab("graph"));
+    this._refs.matrixTab.addEventListener("click", () => this.setNetworkTab("matrix"));
+
+    this._refs.activeOnlyInput.addEventListener("change", () => {
+      this._filterMode = this._refs.activeOnlyInput.checked ? "active" : "all";
+      if (this._filterMode === "active") this._refs.recentOnlyInput.checked = false;
+      this._renderGraph(this.workspace.getSnapshot());
+    });
+
+    this._refs.recentOnlyInput.addEventListener("change", () => {
+      this._filterMode = this._refs.recentOnlyInput.checked ? "recent" : "all";
+      if (this._filterMode === "recent") this._refs.activeOnlyInput.checked = false;
+      this._renderGraph(this.workspace.getSnapshot());
+    });
+
+    this._refs.zoomOutBtn.addEventListener("click", () => {
+      this._zoom = this.graphView.setZoom(this._zoom - 0.15);
+      this._syncZoomLabel();
+    });
+
+    this._refs.zoomInBtn.addEventListener("click", () => {
+      this._zoom = this.graphView.setZoom(this._zoom + 0.15);
+      this._syncZoomLabel();
+    });
+
+    this._refs.zoomResetBtn.addEventListener("click", () => {
+      this._zoom = this.graphView.fitToView();
+      this._syncZoomLabel();
+    });
+
+    this._refs.resetLayoutBtn.addEventListener("click", () => {
+      const snap = this.workspace.getSnapshot();
+      this._nodePositions = buildDefaultPositions(snap.agents);
+      this.graphView.setNodePositions(this._nodePositions);
+      this._renderGraph(snap);
+      this.animator.refreshGeometry();
+      this._syncLayoutResetButton(snap);
+    });
+  }
+
+  _setFeedback(text, tone = "info") {
+    this._feedback = { text: text || "", tone };
+    if (!this._feedbackEl) return;
+    if (!text) {
+      this._feedbackEl.classList.add("hidden");
+      this._feedbackEl.textContent = "";
+      this._feedbackEl.setAttribute("data-tone", "");
+    } else {
+      this._feedbackEl.classList.remove("hidden");
+      this._feedbackEl.textContent = text;
+      this._feedbackEl.setAttribute("data-tone", tone);
+    }
+  }
+
+  _enqueueTransit(transit) {
+    const conn = this.policyStore.resolveAuthorizedConnection(
+      transit.from,
+      transit.to
+    );
+    if (!conn) return;
+    const stats = this._connectionStats.get(conn.id) || {
+      delivered: 0,
+      inTransit: 0,
+      lastEventText: null,
+    };
+    stats.inTransit += 1;
+    this._connectionStats.set(conn.id, stats);
+    this._recentConnections.set(conn.id, Date.now());
+    this._inTransitById.set(transit.id, {
+      id: transit.id,
+      connectionId: conn.id,
+      from: transit.from,
+      to: transit.to,
+      category: transit.category,
+      text: transit.text,
+    });
+    this.animator.syncMessages(Array.from(this._inTransitById.values()));
+    this._renderGraph(this.workspace.getSnapshot());
+  }
+
+  _syncAgentsToViews(snap) {
+    const activeIds = snap.agents.map((a) => a.id);
+    // Preserve moved positions for surviving agents, seed default positions for new ones.
+    const nextPositions = {};
+    for (const ag of snap.agents) {
+      nextPositions[ag.id] = this._nodePositions[ag.id] || { x: ag.x, y: ag.y };
+    }
+    this._nodePositions = nextPositions;
+
+    this.policyStore.syncAgents(activeIds, snap.directedRoutes);
+    this.graphView.setAgents(snap.agents, this._nodePositions);
+    this.inspectorView.setAgents(snap.agents);
+    this.matrixView.setAgents(snap.agents);
+    this.activityView.setAgents(snap.agents);
+
+    if (
+      this._selection.type === "agent" &&
+      !activeIds.includes(this._selection.id)
+    ) {
+      this._selection = { type: "agent", id: "orchestrator" };
+    }
+  }
+
+  _onWorkspaceSnapshot(snap) {
+    const currentGraphIds = Array.from(this.graphView._nodeElements.keys());
+    const nextIds = snap.agents.map((a) => a.id);
+    if (
+      currentGraphIds.length !== nextIds.length ||
+      nextIds.some((id, i) => currentGraphIds[i] !== id)
+    ) {
+      this._syncAgentsToViews(snap);
+    }
+    this._renderAll(snap);
+  }
+
+  select(type, id) {
+    this._selection = { type, id };
+    this._renderAll(this.workspace.getSnapshot());
+  }
+
+  openAddConnection(seedAgentId = null) {
+    this._selection = { type: "add_connection", seedAgentId };
+    this._renderAll(this.workspace.getSnapshot());
+  }
+
+  setNetworkTab(tab) {
+    this._activeNetworkTab = tab === "matrix" ? "matrix" : "graph";
+    const isGraph = this._activeNetworkTab === "graph";
+    this._refs.graphTab.setAttribute("aria-pressed", String(isGraph));
+    this._refs.matrixTab.setAttribute("aria-pressed", String(!isGraph));
+    this._refs.graphViewEl.classList.toggle("hidden", !isGraph);
+    this._refs.matrixViewEl.classList.toggle("hidden", isGraph);
+    this._renderAll(this.workspace.getSnapshot());
+  }
+
+  applyPolicyChanges() {
+    const snap = this.workspace.getSnapshot();
+    const names = Object.fromEntries(snap.agents.map((a) => [a.id, a.name]));
+    const record = this.policyStore.applyPending(names);
+    if (record) {
+      for (const [msgId, entry] of this._inTransitById.entries()) {
+        if (!this.policyStore.canSend(entry.from, entry.to)) {
+          this._inTransitById.delete(msgId);
+          const stats = this._connectionStats.get(entry.connectionId);
+          if (stats) {
+            stats.inTransit = Math.max(0, stats.inTransit - 1);
+          }
+        }
+      }
+      this.animator.syncMessages(Array.from(this._inTransitById.values()));
+      this.workspace.setDirectedRoutes(this.policyStore.exportRoutes());
+      this._setFeedback(record.summary, "good");
+    }
+  }
+
+  cancelPolicyChanges() {
+    this.policyStore.cancelPending();
+    this._renderAll(this.workspace.getSnapshot());
+  }
+
+  resetPermissionsToDefaults() {
+    const snap = this.workspace.getSnapshot();
+    const routes = snap.preset === "example" ? EXAMPLE_DIRECTED_ROUTES : [];
+    this.policyStore.syncAgents(
+      snap.agents.map((a) => a.id),
+      routes
+    );
+    this.workspace.setDirectedRoutes(this.policyStore.exportRoutes());
+    this._setFeedback("Communication routes restored to workspace defaults.", "info");
+  }
+
+  async runExampleWorkflow() {
+    if (this._busyForm) return;
+    this._busyForm = true;
+    this._inTransitById.clear();
+    this._connectionStats.clear();
+    this.animator.clear();
+    this._setFeedback(
+      "Running example workflow through TaskEngine, PermissionEngine, SharedContextStore, and EfficiencyEngine...",
+      "info"
+    );
+    try {
+      const res = await this.workspace.runExampleWorkflow();
+      if (!res.ok) {
+        this._setFeedback(res.reason, "bad");
+      } else {
+        this._setFeedback(
+          "Example workflow complete. Inspect the queued duplicate task to cancel before run or execute anyway, or edit routes and re-run.",
+          "good"
+        );
+      }
+    } finally {
+      this._busyForm = false;
+      this._renderAll(this.workspace.getSnapshot());
+    }
+  }
+
+  startEmptyWorkspace() {
+    this._inTransitById.clear();
+    this._connectionStats.clear();
+    this._recentConnections.clear();
+    this.animator.clear();
+    const snap = this.workspace.reset("empty");
+    this._nodePositions = buildDefaultPositions(snap.agents);
+    this._syncAgentsToViews(snap);
+    this._selection = { type: "agent", id: "orchestrator" };
+    this._activeWorkbenchTab = "agents";
+    this._setFeedback(
+      "Empty workspace ready. Add one or more worker agents, configure routes, and create your first task.",
+      "info"
+    );
+    this._renderAll(snap);
+  }
+
+  resetWorkspace() {
+    this._inTransitById.clear();
+    this._connectionStats.clear();
+    this._recentConnections.clear();
+    this.animator.clear();
+    const current = this.workspace.getSnapshot();
+    const snap = this.workspace.reset(current.preset, { preserveRoutes: true });
+    this._syncAgentsToViews(snap);
+    this._selection = { type: "agent", id: "orchestrator" };
+    this._setFeedback(
+      snap.preset === "empty"
+        ? "Custom workspace reset to clean initial state (Orchestrator ready)."
+        : "Workspace tasks and context cleared. Active communication permissions were preserved.",
+      "info"
+    );
+    this._renderAll(snap);
+  }
+
+  async _handleCreateTask(autoStart) {
+    if (this._busyForm) return;
+    const agentId = this._taskAgentSelect.value;
+    const description = this._taskDescInput.value.trim();
+    const priority = this._taskPrioritySelect.value || "normal";
+    const workEffect = this._taskEffectSelect.value || "pure_query";
+    const ctxRefRaw = this._taskCtxRefSelect.value;
+
+    if (!agentId) {
+      this._setFeedback("Add or select an active agent first.", "bad");
+      return;
+    }
+    if (!description) {
+      this._setFeedback("Enter a task description.", "bad");
+      return;
+    }
+
+    const contextRefs = [];
+    if (ctxRefRaw) {
+      const [scopeId, contextId, versionStr] = ctxRefRaw.split("|");
+      const version = Number(versionStr);
+      if (scopeId && contextId && Number.isInteger(version)) {
+        contextRefs.push({ scopeId, contextId, version });
+      }
+    }
+
+    this._busyForm = true;
+    this._renderWorkbench(this.workspace.getSnapshot());
+    try {
+      const res = await this.workspace.createTask({
+        description,
+        agentId,
+        priority,
+        workEffect,
+        contextRefs,
+        autoStart,
+      });
+      if (!res.ok) {
+        this._setFeedback(res.reason, "bad");
+        return;
+      }
+      this._taskDescInput.value = "";
+      this._selection = { type: "task", id: res.task.id };
+      if (
+        res.decision &&
+        (res.decision.kind === "reusable_result" ||
+          res.decision.kind === "potential_duplicate")
+      ) {
+        this._setFeedback(
+          `Advisory efficiency recommendation: ${res.decision.kind} (${res.decision.reason}, matches ${res.decision.candidateTaskId || "prior work"}). Nothing was skipped automatically.`,
+          "warn"
+        );
+      } else if (autoStart) {
+        const finalStatus = res.result?.status || res.task.status;
+        const tone =
+          finalStatus === "succeeded"
+            ? "good"
+            : finalStatus === "cancelled"
+              ? "warn"
+              : "bad";
+        this._setFeedback(`Task finished (${finalStatus}).`, tone);
+      } else {
+        this._setFeedback(`Task queued for ${agentId}.`, "good");
+      }
+    } finally {
+      this._busyForm = false;
+      this._renderAll(this.workspace.getSnapshot());
+    }
+  }
+
+  async _handleStartTask(taskId) {
+    if (this._busyForm) return;
+    this._busyForm = true;
+    this._renderWorkbench(this.workspace.getSnapshot());
+    try {
+      const res = await this.workspace.startTask(taskId);
+      if (!res.ok) {
+        this._setFeedback(res.reason, "bad");
+      } else {
+        this._selection = { type: "task", id: taskId };
+        this._setFeedback(
+          `Task ${taskId.slice(0, 8)} finished with status "${res.result.status}".`,
+          res.result.status === "succeeded" ? "good" : "warn"
+        );
+      }
+    } finally {
+      this._busyForm = false;
+      this._renderAll(this.workspace.getSnapshot());
+    }
+  }
+
+  _handleCancelTask(taskId) {
+    const res = this.workspace.cancelTask(taskId);
+    if (!res.ok) {
+      this._setFeedback(res.reason, "bad");
+      return;
+    }
+    this._setFeedback(`Task ${taskId.slice(0, 8)} cancelled.`, "warn");
+  }
+
+  _handleCloneTask(taskView) {
+    this._activeWorkbenchTab = "tasks";
+    if (taskView.task.assignedAgentId) {
+      this._taskAgentSelect.value = taskView.task.assignedAgentId;
+    }
+    this._taskPrioritySelect.value = taskView.task.priority || "normal";
+    const eq = taskView.task.metadata && taskView.task.metadata.equivalence;
+    this._taskEffectSelect.value =
+      eq && eq.taskType === "workspace-mutation" ? "mutates_state" : "pure_query";
+    if (taskView.contextRefs && taskView.contextRefs.length > 0) {
+      const ref = taskView.contextRefs[0];
+      this._taskCtxRefSelect.value = `${ref.scopeId}|${ref.contextId}|${ref.version}`;
+    } else {
+      this._taskCtxRefSelect.value = "";
+    }
+    this._taskDescInput.value = taskView.task.description;
+    this._setFeedback(
+      "Task form pre-filled with identical parameters. Click Queue task to observe advisory redundancy detection.",
+      "info"
+    );
+    this._renderWorkbench(this.workspace.getSnapshot());
+  }
+
+  _handleAddAgent() {
+    const name = this._agentNameInput.value.trim();
+    const specialty = this._agentRoleInput.value.trim();
+    const icon = this._agentIconSelect.value || "code";
+    const contextWriteAllowed = this._agentPolicySelect.value !== "readonly";
+
+    const res = this.workspace.addAgent({
+      name,
+      specialty,
+      icon,
+      contextWriteAllowed,
+    });
+    if (!res.ok) {
+      this._setFeedback(res.reason, "bad");
+      return;
+    }
+    this._agentNameInput.value = "";
+    this._agentRoleInput.value = "";
+    this._selection = { type: "agent", id: res.agent.id };
+    this._setFeedback(
+      `Registered worker "${res.agent.name}" in TaskEngine with orchestrator control channels.`,
+      "good"
+    );
+  }
+
+  _handleRemoveAgent(agentId) {
+    const res = this.workspace.removeAgent(agentId);
+    if (!res.ok) {
+      this._setFeedback(res.reason, "bad");
+      return;
+    }
+    this._setFeedback(
+      res.cancelledTaskIds.length > 0
+        ? `Removed agent "${agentId}" and cancelled ${res.cancelledTaskIds.length} queued task(s).`
+        : `Removed agent "${agentId}" from active workspace.`,
+      "warn"
+    );
+  }
+
+  _handleTestRoute(from, to) {
+    const res = this.workspace.sendAgentMessage({
+      from,
+      to,
+      text: `Policy-checked test handoff (${from} → ${to}).`,
+    });
+    if (!res.ok) {
+      this._setFeedback(res.reason, "bad");
+    } else {
+      this._setFeedback(
+        `Delivered ${from} → ${to} (${res.decision.reasonCode}).`,
+        "good"
+      );
+    }
+  }
+
+  _handlePublishContext() {
+    const actorRaw = this._ctxActorSelect.value;
+    const actorAgentId = actorRaw === "operator" ? undefined : actorRaw;
+    const kind = this._ctxKindSelect.value || "technical_decision";
+    const title = this._ctxTitleInput.value.trim();
+    const text = this._ctxTextInput.value.trim();
+
+    const res = this.workspace.publishContext({
+      actorAgentId,
+      kind,
+      title,
+      text,
+    });
+    if (!res.ok) {
+      this._setFeedback(res.reason, res.denied ? "bad" : "warn");
+      return;
+    }
+    this._ctxTitleInput.value = "";
+    this._ctxTextInput.value = "";
+    this._setFeedback(
+      `Published shared context "${res.record.title}" (${res.record.scopeId}/${res.record.id} v${res.record.version}).`,
+      "good"
+    );
+  }
+
+  _handleUpdateContext(ctxView) {
+    const nextVersion = ctxView.current.version + 1;
+    const baseText =
+      ctxView.current.content.kind === "text"
+        ? ctxView.current.content.text
+        : "";
+    const res = this.workspace.updateContext({
+      scopeId: ctxView.current.scopeId,
+      contextId: ctxView.current.id,
+      expectedVersion: ctxView.current.version,
+      title: `${ctxView.current.title.replace(/\s*\(v\d+\)$/, "")} (v${nextVersion})`,
+      text: `${baseText} [Revised in v${nextVersion}]`,
+    });
+    if (!res.ok) {
+      this._setFeedback(res.reason, "bad");
+      return;
+    }
+    this._setFeedback(
+      `Updated ${res.record.id} to v${res.record.version}. Existing task references to older versions are now marked stale.`,
+      "good"
+    );
+  }
+
+  _handleInvalidateContext(ctxView) {
+    const res = this.workspace.invalidateContext({
+      scopeId: ctxView.current.scopeId,
+      contextId: ctxView.current.id,
+      expectedVersion: ctxView.current.version,
+      reason: "Invalidated from browser workbench",
+    });
+    if (!res.ok) {
+      this._setFeedback(res.reason, "bad");
+      return;
+    }
+    this._setFeedback(
+      `Invalidated ${ctxView.current.id}. Referencing tasks are flagged stale and further updates are blocked.`,
+      "warn"
+    );
+  }
+
+  _syncZoomLabel() {
+    this._refs.zoomResetBtn.textContent = `${Math.round(this._zoom * 100)}%`;
+  }
+
+  _syncLayoutResetButton(snap) {
+    const moved = !isDefaultLayout(this._nodePositions, snap.agents);
+    this._refs.resetLayoutBtn.classList.toggle("hidden", !moved);
+  }
+
+  _toViewSnapshot(snap) {
+    const connStats = {};
+    for (const [id, st] of this._connectionStats.entries()) {
+      connStats[id] = st;
+    }
+    return {
+      status: snap.executionState.busy ? "Running" : "Ready",
+      policyRevision: snap.policyRevision,
+      agentStatuses: snap.agentStatuses,
+      agentStats: snap.agentStats,
+      connectionStats: connStats,
+      events: snap.events,
+    };
+  }
+
+  _renderAll(snap) {
+    this._renderHeader(snap);
+    this._renderWorkbench(snap);
+    this._renderGraph(snap);
+    this._renderInspector(snap);
+    this._renderActivity(snap);
+    this._renderSummary(snap);
+    this._renderFooter(snap);
+  }
+
+  _renderHeader(snap) {
+    this._refs.workspaceLabel.textContent = snap.workspaceLabel;
+    this._refs.modeIndicator.setAttribute("data-mode", "browser_core");
+    this._refs.modeDot.setAttribute("data-tone", "warn");
+    this._refs.modeLabel.textContent = "Browser engine · Simulated";
+
+    this._refs.runObjective.textContent =
+      "In-browser TaskEngine, PermissionEngine & SharedContext";
+    this._refs.runLabel.textContent = `${snap.executionState.busy ? "Running" : "Idle"} · ${snap.tasks.length} task${snap.tasks.length === 1 ? "" : "s"} · ${snap.agents.length} agent${snap.agents.length === 1 ? "" : "s"}`;
+
+    this._refs.playBtn.disabled = this._busyForm || snap.exampleRunning;
+    this._refs.editConnectionsBtn.setAttribute(
+      "aria-pressed",
+      String(this._selection.type === "add_connection")
+    );
+  }
+
+  _renderWorkbench(snap) {
+    for (const [tabId, btn] of Object.entries(this._wbTabBtns)) {
+      btn.setAttribute("aria-pressed", String(tabId === this._activeWorkbenchTab));
+    }
+    this._tasksPane.classList.toggle("hidden", this._activeWorkbenchTab !== "tasks");
+    this._agentsPane.classList.toggle("hidden", this._activeWorkbenchTab !== "agents");
+    this._contextPane.classList.toggle("hidden", this._activeWorkbenchTab !== "context");
+    this._efficiencyPane.classList.toggle(
+      "hidden",
+      this._activeWorkbenchTab !== "efficiency"
+    );
+
+    const eff = snap.efficiencySummary;
+    this._wbMetaEl.textContent = `Slot: ${snap.executionState.phase} · ${eff.executed} executed · ${eff.pending} queued · ${snap.contexts.length} context`;
+
+    this._renderTasksTab(snap);
+    this._renderAgentsTab(snap);
+    this._renderContextTab(snap);
+    this._renderEfficiencyTab(snap);
+  }
+
+  _renderTasksTab(snap) {
+    // Sync agent selector while preserving current selection.
+    const prevAgent = this._taskAgentSelect.value;
+    this._taskAgentSelect.replaceChildren();
+    const workers = snap.agents.filter((a) => a.id !== "orchestrator");
+    const selectable = workers.length > 0 ? workers : snap.agents;
+    for (const ag of selectable) {
+      const opt = createEl(this._doc, "option", "", `${ag.name} (${ag.role})`);
+      opt.value = ag.id;
+      this._taskAgentSelect.appendChild(opt);
+    }
+    if (prevAgent && selectable.some((a) => a.id === prevAgent)) {
+      this._taskAgentSelect.value = prevAgent;
+    } else if (selectable.length > 0) {
+      this._taskAgentSelect.value = selectable[0].id;
+    }
+
+    // Sync active context reference selector.
+    const prevCtx = this._taskCtxRefSelect.value;
+    this._taskCtxRefSelect.replaceChildren();
+    const noneOpt = createEl(this._doc, "option", "", "None");
+    noneOpt.value = "";
+    this._taskCtxRefSelect.appendChild(noneOpt);
+    const activeCtxValues = new Set([""]);
+    for (const ctx of snap.contexts) {
+      if (ctx.current.status !== "active") continue;
+      for (const ver of ctx.history) {
+        const val = `${ver.scopeId}|${ver.id}|${ver.version}`;
+        activeCtxValues.add(val);
+        const opt = createEl(
+          this._doc,
+          "option",
+          "",
+          `${ver.id} v${ver.version} (${ver.status})`
+        );
+        opt.value = val;
+        this._taskCtxRefSelect.appendChild(opt);
+      }
+    }
+    this._taskCtxRefSelect.value = activeCtxValues.has(prevCtx) ? prevCtx : "";
+
+    const disableSubmit = this._busyForm || snap.exampleRunning;
+    this._queueTaskBtn.disabled = disableSubmit;
+    this._runTaskBtn.disabled = disableSubmit || snap.executionState.busy;
+
+    this._taskListEl.replaceChildren();
+    if (snap.tasks.length === 0) {
+      this._taskListEl.appendChild(
+        createEl(
+          this._doc,
+          "div",
+          "empty",
+          "No tasks yet. Click Try example workflow above, or create a task in the form."
+        )
+      );
+      return;
+    }
+
+    const agentNames = Object.fromEntries(snap.agents.map((a) => [a.id, a.name]));
+    const ordered = snap.tasks.slice().reverse();
+
+    for (const item of ordered) {
+      const { task, telemetry, efficiencyDecision, contextRefs } = item;
+      const row = createEl(this._doc, "div", "local-task-row");
+      row.setAttribute("data-task-id", task.id);
+      if (this._selection.type === "task" && this._selection.id === task.id) {
+        row.classList.add("selected");
+      }
+
+      const selectBtn = createEl(this._doc, "button", "local-task-select");
+      selectBtn.type = "button";
+      selectBtn.addEventListener("click", () => this.select("task", task.id));
+
+      const titleWrap = createEl(this._doc, "div", "local-task-title");
+      const badge = createEl(
+        this._doc,
+        "span",
+        `task-status-badge mono status-${task.status}`,
+        task.status
+      );
+      const desc = createEl(this._doc, "span", "local-task-desc", task.description);
+      titleWrap.append(badge, desc);
+
+      if (
+        efficiencyDecision &&
+        (efficiencyDecision.kind === "reusable_result" ||
+          efficiencyDecision.kind === "potential_duplicate")
+      ) {
+        titleWrap.appendChild(
+          createEl(
+            this._doc,
+            "span",
+            "wb-badge-reuse mono",
+            efficiencyDecision.kind === "reusable_result"
+              ? "Reuse recommended (advisory)"
+              : "Potential duplicate"
+          )
+        );
+      }
+
+      if (contextRefs.some((r) => r.stale)) {
+        titleWrap.appendChild(
+          createEl(this._doc, "span", "wb-badge-stale mono", "Stale context ref")
+        );
+      }
+
+      const metaWrap = createEl(this._doc, "div", "local-task-meta small mono muted");
+      metaWrap.appendChild(
+        createEl(
+          this._doc,
+          "span",
+          "",
+          agentNames[task.assignedAgentId] || task.assignedAgentId || "unassigned"
+        )
+      );
+      metaWrap.appendChild(createEl(this._doc, "span", "", task.priority));
+      metaWrap.appendChild(
+        createEl(
+          this._doc,
+          "span",
+          "",
+          telemetry ? formatDurationMs(telemetry.executionMs) : "—"
+        )
+      );
+
+      selectBtn.append(titleWrap, metaWrap);
+
+      const actions = createEl(this._doc, "div", "local-task-actions");
+      if (task.status === "queued") {
+        const startBtn = createEl(this._doc, "button", "primary", "Run");
+        startBtn.type = "button";
+        startBtn.disabled = this._busyForm || snap.executionState.busy;
+        startBtn.addEventListener("click", () => {
+          void this._handleStartTask(task.id);
+        });
+        actions.appendChild(startBtn);
+      }
+      if (task.status === "queued" || task.status === "running" || task.status === "pending") {
+        const cancelBtn = createEl(this._doc, "button", "btn-danger", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => this._handleCancelTask(task.id));
+        actions.appendChild(cancelBtn);
+      }
+      if (task.status === "succeeded") {
+        const cloneBtn = createEl(this._doc, "button", "", "Clone");
+        cloneBtn.type = "button";
+        cloneBtn.title = "Pre-fill form with identical task to test redundancy detection";
+        cloneBtn.addEventListener("click", () => this._handleCloneTask(item));
+        actions.appendChild(cloneBtn);
+      }
+
+      row.append(selectBtn, actions);
+      this._taskListEl.appendChild(row);
+    }
+  }
+
+  _renderAgentsTab(snap) {
+    this._agentListEl.replaceChildren();
+    for (const ag of snap.agents) {
+      const card = createEl(this._doc, "div", "workbench-card");
+      card.setAttribute("data-agent-card", ag.id);
+
+      const top = createEl(this._doc, "div", "workbench-card-head");
+      const title = createEl(this._doc, "strong", "", ag.name);
+      const st = snap.agentStatuses[ag.id] || "Ready";
+      const statusBadge = createEl(
+        this._doc,
+        "span",
+        `small mono status-text-${st.toLowerCase()}`,
+        st
+      );
+      top.append(title, statusBadge);
+
+      const sub = createEl(this._doc, "p", "small muted", ag.role);
+      const policyLine = createEl(
+        this._doc,
+        "p",
+        "small mono muted",
+        ag.contextWriteAllowed
+          ? "Context: read & publish own"
+          : "Context: read-only (writes denied)"
+      );
+
+      const rowActions = createEl(this._doc, "div", "local-task-actions");
+      const inspectBtn = createEl(this._doc, "button", "", "Inspect");
+      inspectBtn.type = "button";
+      inspectBtn.addEventListener("click", () => this.select("agent", ag.id));
+      rowActions.appendChild(inspectBtn);
+
+      if (ag.removable) {
+        const removeBtn = createEl(this._doc, "button", "btn-danger", "Remove");
+        removeBtn.type = "button";
+        removeBtn.disabled = st === "Working";
+        removeBtn.addEventListener("click", () => this._handleRemoveAgent(ag.id));
+        rowActions.appendChild(removeBtn);
+      } else {
+        rowActions.appendChild(
+          createEl(this._doc, "span", "tag-required", "Required")
+        );
+      }
+
+      card.append(top, sub, policyLine, rowActions);
+      this._agentListEl.appendChild(card);
+    }
+  }
+
+  _renderContextTab(snap) {
+    const prevActor = this._ctxActorSelect.value;
+    this._ctxActorSelect.replaceChildren();
+    const opOpt = createEl(this._doc, "option", "", "operator:workspace (full)");
+    opOpt.value = "operator";
+    this._ctxActorSelect.appendChild(opOpt);
+    const validActors = new Set(["operator"]);
+    for (const ag of snap.agents) {
+      validActors.add(ag.id);
+      const suffix = ag.contextWriteAllowed ? "read/write" : "read-only — denied";
+      const opt = createEl(
+        this._doc,
+        "option",
+        "",
+        `agent:${ag.id} (${suffix})`
+      );
+      opt.value = ag.id;
+      this._ctxActorSelect.appendChild(opt);
+    }
+    this._ctxActorSelect.value = validActors.has(prevActor) ? prevActor : "operator";
+
+    this._contextListEl.replaceChildren();
+    if (snap.contexts.length === 0) {
+      this._contextListEl.appendChild(
+        createEl(
+          this._doc,
+          "div",
+          "empty",
+          "No shared context entries yet. Publish a specification above or run the example workflow."
+        )
+      );
+      return;
+    }
+
+    for (const ctxView of snap.contexts) {
+      const rec = ctxView.current;
+      const card = createEl(this._doc, "div", "workbench-card");
+      card.setAttribute("data-context-id", rec.id);
+
+      const top = createEl(this._doc, "div", "workbench-card-head");
+      top.append(
+        createEl(this._doc, "strong", "", rec.title),
+        createEl(
+          this._doc,
+          "span",
+          `task-status-badge mono ${rec.status === "active" ? "status-succeeded" : "status-cancelled"}`,
+          `v${rec.version} · ${rec.status}`
+        )
+      );
+
+      const meta = createEl(
+        this._doc,
+        "p",
+        "small mono muted",
+        `${rec.scopeId}/${rec.id} · ${rec.kind} · owner=${rec.ownerSubjectId} · ${ctxView.history.length} version${ctxView.history.length === 1 ? "" : "s"}`
+      );
+      const bodyText =
+        rec.content.kind === "text" ? rec.content.text : JSON.stringify(rec.content);
+      const contentEl = createEl(this._doc, "p", "small", bodyText);
+
+      const actions = createEl(this._doc, "div", "local-task-actions");
+      if (rec.status === "active") {
+        const updateBtn = createEl(this._doc, "button", "", `Update to v${rec.version + 1}`);
+        updateBtn.type = "button";
+        updateBtn.addEventListener("click", () => this._handleUpdateContext(ctxView));
+
+        const invBtn = createEl(this._doc, "button", "btn-danger", "Invalidate");
+        invBtn.type = "button";
+        invBtn.addEventListener("click", () => this._handleInvalidateContext(ctxView));
+        actions.append(updateBtn, invBtn);
+      }
+
+      card.append(top, meta, contentEl, actions);
+      this._contextListEl.appendChild(card);
+    }
+  }
+
+  _renderEfficiencyTab(snap) {
+    this._efficiencyPane.replaceChildren();
+    const grid = createEl(this._doc, "div", "workbench-eff-grid");
+
+    // Card 1: Real EfficiencySummary
+    const effCard = createEl(this._doc, "div", "workbench-card");
+    effCard.appendChild(createEl(this._doc, "h3", "workbench-card-title", "EfficiencySummary (TaskEngine)"));
+    const effDl = createEl(this._doc, "dl", "facts compact");
+    const eff = snap.efficiencySummary;
+    addFact(this._doc, effDl, "Executed tasks", String(eff.executed), "mono");
+    addFact(this._doc, effDl, "Pending / queued tasks", String(eff.pending), "mono");
+    addFact(
+      this._doc,
+      effDl,
+      "Cancelled before invocation",
+      String(eff.cancelledWithoutInvocation),
+      "mono"
+    );
+    addFact(this._doc, effDl, "Evaluated tasks", String(eff.evaluated), "mono");
+    addFact(
+      this._doc,
+      effDl,
+      "Detected redundancy",
+      String(eff.redundancyDetected),
+      eff.redundancyDetected > 0 ? "mono text-warn" : "mono"
+    );
+    addFact(
+      this._doc,
+      effDl,
+      "Recommended reuse (advisory)",
+      String(eff.reuseRecommended),
+      eff.reuseRecommended > 0 ? "mono text-good" : "mono"
+    );
+    addFact(
+      this._doc,
+      effDl,
+      "Stale recommendations",
+      String(eff.staleRecommendations),
+      "mono"
+    );
+    addFact(this._doc, effDl, "Automatically applied", `${eff.applied} (advisory only)`, "mono");
+    addFact(this._doc, effDl, "Measured savings", "Unknown (no automatic skip)", "mono muted");
+    effCard.appendChild(effDl);
+
+    // Card 2: Real ExecutionMetrics & ScopeTelemetry
+    const telCard = createEl(this._doc, "div", "workbench-card");
+    telCard.appendChild(createEl(this._doc, "h3", "workbench-card-title", "Telemetry (Browser performance.now)"));
+    const telDl = createEl(this._doc, "dl", "facts compact");
+    const m = snap.executionMetrics;
+    const sc = snap.scopeTelemetry;
+    addFact(this._doc, telDl, "Provider provenance", m.includesSimulations ? "Simulated" : "None yet", "mono text-warn");
+    addFact(this._doc, telDl, "Summed execution", formatDurationMs(m.summedExecutionMs), "mono");
+    addFact(this._doc, telDl, "Elapsed execution", formatDurationMs(m.elapsedExecutionMs), "mono");
+    addFact(this._doc, telDl, "Occupied engine slot", formatDurationMs(m.occupiedMs), "mono");
+    addFact(this._doc, telDl, "Effective human activity", "Unknown", "mono muted");
+    addFact(this._doc, telDl, "Tokens / Cost / Quota", "Unknown", "mono muted");
+    addFact(this._doc, telDl, "Telemetry coverage", m.coverage, "mono");
+    addFact(
+      this._doc,
+      telDl,
+      "Scope context (pub / upd / inv)",
+      `${sc.published} / ${sc.updated} / ${sc.invalidated}`,
+      "mono"
+    );
+    telCard.appendChild(telDl);
+
+    // Card 3: Real PermissionAuditLog (opaque HMAC-SHA256 refs)
+    const auditCard = createEl(this._doc, "div", "workbench-card");
+    auditCard.appendChild(
+      createEl(
+        this._doc,
+        "h3",
+        "workbench-card-title",
+        `PermissionAuditLog (${snap.auditSnapshot.totalRecorded} decisions)`
+      )
+    );
+    auditCard.appendChild(
+      createEl(
+        this._doc,
+        "p",
+        "small muted",
+        "Opaque per-session HMAC-SHA256 references protect raw subject/entity IDs."
+      )
+    );
+    const auditList = createEl(this._doc, "div", "local-obs-list");
+    const recentEntries = snap.auditSnapshot.entries.slice(-8).reverse();
+    if (recentEntries.length === 0) {
+      auditList.appendChild(createEl(this._doc, "div", "small muted", "No audit decisions yet."));
+    } else {
+      for (const entry of recentEntries) {
+        const cls = entry.allowed ? "small mono local-obs-row" : "small mono text-bad";
+        auditList.appendChild(
+          createEl(
+            this._doc,
+            "div",
+            cls,
+            `#${entry.sequence} ${entry.effect.toUpperCase()} ${entry.action} (${entry.reasonCode}) · ${entry.subjectId}`
+          )
+        );
+      }
+    }
+    auditCard.appendChild(auditList);
+
+    grid.append(effCard, telCard, auditCard);
+    this._efficiencyPane.appendChild(grid);
+  }
+
+  _renderGraph(snap) {
+    const connections = this.policyStore.getVisibleConnections();
+    const activeConnectionIds = new Set(
+      Array.from(this._inTransitById.values()).map((m) => m.connectionId)
+    );
+    const recentConnectionIds = new Set(this._recentConnections.keys());
+    const pendingPairIds = new Set();
+    for (const ch of this.policyStore.getPendingChanges()) {
+      const conn = this.policyStore.getConnectionForPair(ch.from, ch.to);
+      if (conn) pendingPairIds.add(conn.id);
+    }
+
+    this.graphView.render({
+      connections,
+      selection: this._selection,
+      agentStatuses: snap.agentStatuses,
+      activeConnectionIds,
+      recentConnectionIds,
+      filterMode: this._filterMode,
+      pendingPairIds,
+    });
+
+    if (this._activeNetworkTab === "matrix") {
+      this.matrixView.render({
+        policyStore: this.policyStore,
+        snapshot: this._toViewSnapshot(snap),
+      });
+    }
+    this._syncLayoutResetButton(snap);
+  }
+
+  _renderInspector(snap) {
+    if (this._selection.type === "task") {
+      this._renderTaskInspector(this._selection.id, snap);
+      return;
+    }
+    this.inspectorView.render({
+      selection: this._selection,
+      snapshot: this._toViewSnapshot(snap),
+      policyStore: this.policyStore,
+    });
+  }
+
+  _renderTaskInspector(taskId, snap) {
+    this._refs.inspectTypeEl.textContent = "task";
+    this._refs.inspectorBodyEl.replaceChildren();
+    const item = snap.tasks.find((t) => t.task.id === taskId);
+    if (!item) {
+      this._refs.inspectorBodyEl.appendChild(
+        createEl(this._doc, "p", "detail-desc", "Selected task was cleared.")
+      );
+      return;
+    }
+
+    const { task, result, telemetry, efficiencyDecision, contextRefs } = item;
+    const header = createEl(this._doc, "div", "detail-name");
+    header.appendChild(createEl(this._doc, "h3", "", task.description));
+    this._refs.inspectorBodyEl.appendChild(header);
+    this._refs.inspectorBodyEl.appendChild(
+      createEl(this._doc, "p", "muted small mono", `id: ${task.id}`)
+    );
+
+    const dl = createEl(this._doc, "dl", "facts");
+    addFact(this._doc, dl, "Status", task.status, "mono");
+    addFact(this._doc, dl, "Agent", task.assignedAgentId || "Unassigned", "mono");
+    addFact(this._doc, dl, "Priority", task.priority, "mono");
+    if (telemetry) {
+      addFact(this._doc, dl, "Execution (browser)", formatDurationMs(telemetry.executionMs), "mono");
+      addFact(this._doc, dl, "Queue wait", formatDurationMs(telemetry.queueMs), "mono");
+      addFact(this._doc, dl, "Lifetime", formatDurationMs(telemetry.lifetimeMs), "mono");
+      addFact(this._doc, dl, "Provider", telemetry.simulated ? "Simulated" : "Real", "mono text-warn");
+      addFact(this._doc, dl, "Tokens / Cost / Quota", "Unknown", "mono muted");
+      addFact(this._doc, dl, "Human activity", "Unknown", "mono muted");
+    }
+    this._refs.inspectorBodyEl.appendChild(dl);
+
+    if (efficiencyDecision) {
+      this._refs.inspectorBodyEl.appendChild(
+        createEl(this._doc, "div", "section-label", "Efficiency evaluation (advisory)")
+      );
+      const edl = createEl(this._doc, "dl", "facts compact");
+      addFact(this._doc, edl, "Recommendation", efficiencyDecision.kind, "mono");
+      addFact(this._doc, edl, "Reason", efficiencyDecision.reason, "mono");
+      if (efficiencyDecision.candidateTaskId) {
+        addFact(this._doc, edl, "Matches task", efficiencyDecision.candidateTaskId, "mono");
+      }
+      addFact(this._doc, edl, "Applied automatically", "No (advisory)", "mono");
+      addFact(this._doc, edl, "Measured savings", "Unknown", "mono muted");
+      this._refs.inspectorBodyEl.appendChild(edl);
+    }
+
+    if (contextRefs.length > 0) {
+      this._refs.inspectorBodyEl.appendChild(
+        createEl(this._doc, "div", "section-label", "Referenced context")
+      );
+      const rlist = createEl(this._doc, "div", "local-obs-list");
+      for (const ref of contextRefs) {
+        rlist.appendChild(
+          createEl(
+            this._doc,
+            "div",
+            ref.stale ? "small mono text-warn" : "small mono local-obs-row",
+            `${ref.scopeId}/${ref.contextId} v${ref.version} · ${ref.status}${ref.stale ? ` (stale — latest v${ref.latestVersion})` : ""}`
+          )
+        );
+      }
+      this._refs.inspectorBodyEl.appendChild(rlist);
+    }
+
+    if (result) {
+      this._refs.inspectorBodyEl.appendChild(
+        createEl(this._doc, "div", "section-label", "Provider output (simulated)")
+      );
+      const text =
+        result.output !== null
+          ? result.output
+          : result.error
+            ? `[${result.error.code}] ${result.error.message}`
+            : "(no output)";
+      this._refs.inspectorBodyEl.appendChild(
+        createEl(this._doc, "pre", "local-result-pre mono", text)
+      );
+    }
+  }
+
+  _renderActivity(snap) {
+    this.activityView.render({
+      events: snap.events,
+      filter: this._activityFilter,
+      selectedEventId:
+        this._selection.type === "event" ? this._selection.id : null,
+    });
+  }
+
+  _renderSummary(snap) {
+    if (!this._refs.summaryBodyEl) return;
+    if (this._refs.summaryModeEl) {
+      this._refs.summaryModeEl.textContent = "Browser engine · Simulated";
+    }
+    const eff = snap.efficiencySummary;
+    const m = snap.executionMetrics;
+    const activeAgents = snap.agents.filter(
+      (a) => snap.agentStatuses[a.id] === "Working"
+    ).length;
+
+    const dl = createEl(this._doc, "dl", "facts");
+    addFact(this._doc, dl, "Executed tasks", String(eff.executed), "mono");
+    addFact(this._doc, dl, "Pending / queued", String(eff.pending), "mono");
+    addFact(
+      this._doc,
+      dl,
+      "Cancelled before run",
+      String(eff.cancelledWithoutInvocation),
+      "mono"
+    );
+    addFact(this._doc, dl, "Denied by policy", String(snap.counts.denied), "mono");
+    addFact(this._doc, dl, "Redundancy detected", String(eff.redundancyDetected), "mono");
+    addFact(this._doc, dl, "Reuse recommended", String(eff.reuseRecommended), "mono");
+    addFact(this._doc, dl, "Active agents", String(activeAgents), "mono");
+    addFact(
+      this._doc,
+      dl,
+      "Browser execution time",
+      formatDurationMs(m.summedExecutionMs),
+      "mono"
+    );
+    addFact(this._doc, dl, "Effective human activity", "Unknown", "mono muted");
+    addFact(this._doc, dl, "Tokens / cost / quota", "Unknown", "mono muted");
+    addFact(this._doc, dl, "Measured savings", "Unknown (advisory)", "mono muted");
+
+    const progress = createEl(this._doc, "div", "progress");
+    const total = snap.tasks.length;
+    const terminal = snap.tasks.filter(
+      (t) =>
+        t.task.status === "succeeded" ||
+        t.task.status === "failed" ||
+        t.task.status === "cancelled"
+    ).length;
+    const pct = total > 0 ? Math.round((terminal / total) * 100) : 0;
+    const bar = createEl(this._doc, "div");
+    bar.style.width = `${pct}%`;
+    progress.appendChild(bar);
+
+    const footerNote = createEl(
+      this._doc,
+      "p",
+      "small muted mono",
+      `${terminal} / ${total} terminal tasks · ${eff.evaluated} evaluated · ${snap.contexts.length} shared context`
+    );
+    footerNote.style.marginTop = "8px";
+
+    this._refs.summaryBodyEl.replaceChildren(dl, progress, footerNote);
+  }
+
+  _renderFooter(snap) {
+    this._refs.footerStatusEl.textContent =
+      "Browser engine (TaskEngine + PermissionEngine) · Simulated deterministic provider · No backend, keys, or external calls";
+    const routeCount = this.policyStore.getDirectedPermissionCount();
+    this._refs.footerPolicyEl.textContent = `Policy v${snap.policyRevision} · ${routeCount} directed routes · ${snap.auditSnapshot.totalRecorded} audit entries`;
+  }
+
+  dispose() {
+    this.animator.clear();
+    if (this._unsubWorkspace) this._unsubWorkspace();
+    if (this._unsubPolicy) this._unsubPolicy();
+  }
+}

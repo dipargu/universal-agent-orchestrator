@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { platformRandomUUID } from "./platform.js";
 
 import type { IsoTimestamp, Provider, TokenUsage } from "../contracts/index.js";
 
@@ -11,7 +11,7 @@ export type IdGenerator = () => string;
 
 export const systemClock: Clock = () => new Date().toISOString();
 
-export const defaultIdGenerator: IdGenerator = () => randomUUID();
+export const defaultIdGenerator: IdGenerator = () => platformRandomUUID();
 
 const ISO_UTC_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
