@@ -7,9 +7,11 @@ import { fileURLToPath } from "node:url";
 import { MockProvider } from "../adapters/mock-provider.js";
 import type {
   Agent,
+  AgentId,
   Event,
   ExecutionMetrics,
   Policy,
+  ProviderExecuteOptions,
   ProviderId,
   Subject,
   Task,
@@ -20,6 +22,7 @@ import type {
 import {
   AgentDisabledError,
   EngineBusyError,
+  InvalidExecutionRecoveryError,
   InvalidTaskTransitionError,
   PermissionDeniedError,
   PermissionEngine,
@@ -31,17 +34,33 @@ import {
   type ProviderProvenance,
   type ProviderSummary,
 } from "../core/index.js";
+import { createSanitizedTaskError } from "../core/sanitization.js";
+import {
+  APPROVED_WSL_SMOKE_PROMPT,
+  AntigravityWslSmokeProvider,
+  DEFAULT_WSL_SMOKE_TIMEOUT_MS,
+  type LiveExecutionContainmentProvider,
+  type LiveProviderContainmentState,
+  type WslProbeOptions,
+  type WslRuntimeChecks,
+  type WslRuntimeProbeResult,
+  type WslSmokeExecutionRecord,
+} from "../providers/wsl/index.js";
 
 export const DEFAULT_CONTROL_CENTER_HOST = "127.0.0.1";
 export const DEFAULT_CONTROL_CENTER_PORT = 4173;
 export const MAX_REQUEST_BYTES = 16_384;
 export const MAX_RESPONSE_BYTES = 512_000;
+export const MAX_TASK_PREVIEW_JSON_BYTES = 4_096;
 export const MAX_DESCRIPTION_LENGTH = 2_000;
 export const MAX_STORED_EVENTS = 200;
 export const MAX_RETURNED_TASKS = 100;
 
-export const APPROVED_LIVE_SMOKE_PROMPT = "Reply with exactly: UAO_ACP_OK";
+export const APPROVED_LIVE_SMOKE_PROMPT = APPROVED_WSL_SMOKE_PROMPT;
 export const LIVE_SMOKE_CONFIRMATION_PHRASE = "RUN_UAO_ACP_SMOKE";
+export const LIVE_SMOKE_AGENT_ID: AgentId = "antigravity-live-smoke";
+export const LIVE_SMOKE_PROVIDER_ID: ProviderId = "antigravity-wsl-smoke";
+export const LIVE_SMOKE_CONFIRMATION_TTL_MS = 120_000;
 
 export const LOCAL_SYSTEM_SUBJECT: Subject = Object.freeze({
   id: "system:local-control-center",
@@ -62,6 +81,10 @@ const STATIC_ASSET_ALLOWLIST: ReadonlyMap<
   [
     "/styles/dashboard.css",
     { relPath: "styles/dashboard.css", contentType: "text/css; charset=utf-8" },
+  ],
+  [
+    "/styles/local.css",
+    { relPath: "styles/local.css", contentType: "text/css; charset=utf-8" },
   ],
   [
     "/src/dom-utils.js",
@@ -113,13 +136,21 @@ const STATIC_ASSET_ALLOWLIST: ReadonlyMap<
   ],
 ]);
 
+export type LiveSmokeMode =
+  | "disabled"
+  | "blocked-native-windows"
+  | "wsl-bridge"
+  | "linux-local";
+
 export interface LiveSmokeCapability {
   readonly available: boolean;
+  readonly mode: LiveSmokeMode;
   readonly platform: string;
   readonly reason: string;
   readonly approvedPrompt: string;
   readonly requiredConfirmation: string;
   readonly runtimeHint: string;
+  readonly checks: WslRuntimeChecks | null;
 }
 
 export interface LiveSmokeRunResult {
@@ -137,6 +168,8 @@ export interface ControlCenterTaskView {
   readonly task: Task;
   readonly result: TaskResult | null;
   readonly telemetry: TaskTelemetry | null;
+  readonly previewTruncated: boolean;
+  readonly liveExecution: WslSmokeExecutionRecord | null;
 }
 
 export interface ControlCenterStateResponse {
@@ -147,6 +180,7 @@ export interface ControlCenterStateResponse {
   readonly providers: readonly ControlCenterProviderInfo[];
   readonly agents: readonly Agent[];
   readonly tasks: readonly ControlCenterTaskView[];
+  readonly omittedTaskCount: number;
   readonly metrics: ExecutionMetrics;
   readonly events: readonly Event[];
 }
@@ -161,7 +195,7 @@ export interface DefaultLocalRuntime {
   readonly engine: TaskEngine;
   readonly provider: MockProvider;
   readonly operatorSubject: Subject;
-  readonly providerProvenance: ReadonlyMap<ProviderId, ProviderProvenance>;
+  readonly providerProvenance: Map<ProviderId, ProviderProvenance>;
 }
 
 export interface ControlCenterServerOptions {
@@ -169,12 +203,25 @@ export interface ControlCenterServerOptions {
   readonly port?: number;
   readonly engine?: TaskEngine;
   readonly operatorSubject?: Subject;
+  readonly systemSubject?: Subject;
   readonly providerProvenance?: ReadonlyMap<ProviderId, ProviderProvenance>;
   readonly mockDelayMs?: number;
   readonly dashboardDir?: string;
   readonly workspaceLabel?: string;
+  /** Legacy/Linux explicit opt-in for injected live smoke runner. Disabled by default. */
   readonly liveSmokeEnabled?: boolean;
   readonly liveSmokeRunner?: LiveSmokeRunner;
+  /** Explicit host opt-in for the restricted Windows-to-WSL2 Antigravity smoke bridge. Disabled by default. */
+  readonly liveSmokeBridgeEnabled?: boolean;
+  readonly wslSmokeProvider?: AntigravityWslSmokeProvider;
+  readonly wslRuntimeProbe?: WslRuntimeProbeResult;
+  /** Optional read-only runtime probe used to re-verify WSL2 isolation before prepare/execute. */
+  readonly probeWslRuntime?: (
+    options?: WslProbeOptions,
+  ) => Promise<WslRuntimeProbeResult>;
+  readonly liveSmokeTimeoutMs?: number;
+  readonly maxResponseBytes?: number;
+  readonly maxTaskPreviewBytes?: number;
   readonly platform?: NodeJS.Platform;
   readonly authToken?: string;
   readonly csrfToken?: string;
@@ -347,7 +394,6 @@ function assertLoopbackHost(host: string): void {
 
 function defaultDashboardDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  // Works from both dist/control-center and dist-test/src/control-center.
   const candidates = [
     path.resolve(here, "..", "..", "dashboard"),
     path.resolve(here, "..", "..", "..", "dashboard"),
@@ -363,54 +409,345 @@ function defaultDashboardDir(): string {
   return path.resolve(process.cwd(), "dashboard");
 }
 
-function computeLiveCapability(
-  platform: NodeJS.Platform,
-  liveSmokeEnabled: boolean,
-): LiveSmokeCapability {
-  if (platform === "win32") {
+/**
+ * Truncates a string so its JSON-serialized UTF-8 representation fits within
+ * `maxJsonBytes`, accounting for multi-byte UTF-8 characters and JSON escaping
+ * without splitting UTF-16 surrogate pairs.
+ */
+export function truncateJsonStringToBytes(
+  value: string,
+  maxJsonBytes: number,
+): { readonly value: string; readonly truncated: boolean } {
+  const budget = Math.max(2, Math.floor(maxJsonBytes));
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") <= budget) {
+    return { value, truncated: false };
+  }
+
+  let lo = 0;
+  let hi = value.length;
+  while (lo < hi) {
+    let mid = Math.ceil((lo + hi) / 2);
+    if (mid > 0 && mid < value.length) {
+      const code = value.charCodeAt(mid - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        mid -= 1;
+      }
+    }
+    if (mid <= lo) {
+      break;
+    }
+    const candidate = value.slice(0, mid);
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= budget) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  let end = lo;
+  if (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return { value: value.slice(0, end), truncated: true };
+}
+
+function isValidPositiveRuntimeProbe(
+  probe: WslRuntimeProbeResult | undefined,
+): boolean {
+  if (probe === undefined || probe === null || typeof probe !== "object") {
+    return false;
+  }
+  if (probe.available !== true || !probe.checks || typeof probe.checks !== "object") {
+    return false;
+  }
+  const c = probe.checks;
+  return (
+    c.wslBinaryPresent === true &&
+    c.userIsUaosmoke === true &&
+    c.notRoot === true &&
+    c.runtimeDirPresent === true &&
+    c.smokeScriptPresent === true &&
+    c.agyExecutablePresent === true &&
+    c.windowsDrivesUnmounted === true &&
+    c.wslInteropDisabled === true
+  );
+}
+
+function computeLiveCapability(options: {
+  readonly platform: NodeJS.Platform;
+  readonly liveSmokeEnabled: boolean;
+  readonly liveSmokeBridgeEnabled: boolean;
+  readonly wslRuntimeProbe: WslRuntimeProbeResult | undefined;
+  readonly hasLiveProvider: boolean;
+  readonly liveContainment: LiveProviderContainmentState | null;
+  readonly liveStartInProgress: boolean;
+}): LiveSmokeCapability {
+  const runtimeHint =
+    "WSL2 Ubuntu · user uaosmoke (/home/uaosmoke/uao-smoke, /usr/local/bin/agy)";
+
+  if (options.liveSmokeBridgeEnabled) {
+    const probe = options.wslRuntimeProbe;
+    if (!isValidPositiveRuntimeProbe(probe) || probe === undefined) {
+      return Object.freeze({
+        available: false,
+        mode: "wsl-bridge",
+        platform: options.platform,
+        reason:
+          probe?.reason ??
+          "Isolated WSL2 runtime probe is missing, incomplete, or failed positive verification.",
+        approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
+        requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
+        runtimeHint,
+        checks: probe?.checks ?? null,
+      });
+    }
+    if (!options.hasLiveProvider) {
+      return Object.freeze({
+        available: false,
+        mode: "wsl-bridge",
+        platform: options.platform,
+        reason: "Isolated WSL2 bridge provider is not registered on this host.",
+        approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
+        requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
+        runtimeHint,
+        checks: probe.checks,
+      });
+    }
+    if (
+      options.liveStartInProgress ||
+      (options.liveContainment !== null &&
+        (options.liveContainment.inFlight || options.liveContainment.unsettled))
+    ) {
+      return Object.freeze({
+        available: false,
+        mode: "wsl-bridge",
+        platform: options.platform,
+        reason:
+          options.liveContainment?.reason ??
+          "Live execution is blocked while a previous live execution remains active or unsettled.",
+        approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
+        requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
+        runtimeHint,
+        checks: probe.checks,
+      });
+    }
     return Object.freeze({
-      available: false,
-      platform,
-      reason:
-        "Blocked on native Windows: insufficient OS isolation. Live smoke must run under isolated WSL2 user uaosmoke.",
+      available: true,
+      mode: "wsl-bridge",
+      platform: options.platform,
+      reason: probe.reason,
       approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
       requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
-      runtimeHint:
-        "WSL2 user uaosmoke (/home/uaosmoke/uao-smoke, /usr/local/bin/agy)",
+      runtimeHint,
+      checks: probe.checks,
     });
   }
-  if (!liveSmokeEnabled) {
+
+  if (options.platform === "win32") {
     return Object.freeze({
       available: false,
-      platform,
+      mode: "blocked-native-windows",
+      platform: options.platform,
+      reason:
+        "Blocked on native Windows: insufficient OS isolation. Start with UAO_ENABLE_LIVE_WSL_SMOKE=1 to opt in via isolated WSL2 user uaosmoke.",
+      approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
+      requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
+      runtimeHint,
+      checks: options.wslRuntimeProbe?.checks ?? null,
+    });
+  }
+
+  if (!options.liveSmokeEnabled) {
+    return Object.freeze({
+      available: false,
+      mode: "disabled",
+      platform: options.platform,
       reason:
         "Live smoke execution is disabled by default. Host must explicitly enable it before per-request authorization.",
       approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
       requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
-      runtimeHint:
-        "WSL2 user uaosmoke (/home/uaosmoke/uao-smoke, /usr/local/bin/agy)",
+      runtimeHint,
+      checks: null,
     });
   }
+
+  if (!options.hasLiveProvider) {
+    return Object.freeze({
+      available: false,
+      mode: "linux-local",
+      platform: options.platform,
+      reason: "No isolated live smoke runner is wired to this host instance.",
+      approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
+      requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
+      runtimeHint,
+      checks: null,
+    });
+  }
+
+  if (
+    options.liveStartInProgress ||
+    (options.liveContainment !== null &&
+      (options.liveContainment.inFlight || options.liveContainment.unsettled))
+  ) {
+    return Object.freeze({
+      available: false,
+      mode: "linux-local",
+      platform: options.platform,
+      reason:
+        options.liveContainment?.reason ??
+        "Live execution is blocked while a previous live execution remains active or unsettled.",
+      approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
+      requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
+      runtimeHint,
+      checks: null,
+    });
+  }
+
   return Object.freeze({
     available: true,
-    platform,
+    mode: "linux-local",
+    platform: options.platform,
     reason:
       "Ready for approved fixed text-only smoke task (requires explicit per-request confirmation).",
     approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
     requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
-    runtimeHint:
-      "WSL2 user uaosmoke (/home/uaosmoke/uao-smoke, /usr/local/bin/agy)",
+    runtimeHint,
+    checks: null,
   });
+}
+
+function createLiveRunnerProviderAdapter(
+  runner: LiveSmokeRunner,
+): LiveExecutionContainmentProvider {
+  let inFlight = false;
+  let unsettled = false;
+  let activeTaskId: TaskId | null = null;
+  let unsettledTaskId: TaskId | null = null;
+  let unsettledReason: string | null = null;
+
+  return {
+    id: LIVE_SMOKE_PROVIDER_ID,
+    name: "Antigravity ACP (Isolated Live Runner)",
+    get containmentState(): LiveProviderContainmentState {
+      return Object.freeze({
+        inFlight,
+        unsettled,
+        activeTaskId,
+        unsettledTaskId,
+        reason: unsettledReason,
+      });
+    },
+    async execute(
+      task: Task,
+      agent: Agent,
+      options?: ProviderExecuteOptions,
+    ): Promise<TaskResult> {
+      const startedAt = new Date().toISOString();
+      if (task.description !== APPROVED_LIVE_SMOKE_PROMPT) {
+        return Object.freeze({
+          taskId: task.id,
+          agentId: agent.id,
+          status: "failed",
+          output: null,
+          error: createSanitizedTaskError(
+            "unapproved_live_prompt",
+            "Only the approved fixed smoke prompt is permitted for live execution.",
+            false,
+          ),
+          startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+      }
+      if (inFlight || unsettled) {
+        return Object.freeze({
+          taskId: task.id,
+          agentId: agent.id,
+          status: "failed",
+          output: null,
+          error: createSanitizedTaskError(
+            "provider_busy",
+            "Live smoke runner already has an active or unsettled execution.",
+            false,
+          ),
+          startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+      }
+      if (options?.signal?.aborted) {
+        return Object.freeze({
+          taskId: task.id,
+          agentId: agent.id,
+          status: "cancelled",
+          output: null,
+          error: null,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+      }
+
+      inFlight = true;
+      activeTaskId = task.id;
+      const onAbort = () => {
+        if (inFlight) {
+          unsettled = true;
+          unsettledTaskId = task.id;
+          unsettledReason =
+            "Live runner execution was cancelled while still in flight; settlement remains unconfirmed.";
+        }
+      };
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        const outcome = await runner();
+        const finishedAt = new Date().toISOString();
+        if (outcome.ok) {
+          return Object.freeze({
+            taskId: task.id,
+            agentId: agent.id,
+            status: "succeeded",
+            output: "UAO_ACP_OK",
+            error: null,
+            startedAt,
+            finishedAt,
+          });
+        }
+        return Object.freeze({
+          taskId: task.id,
+          agentId: agent.id,
+          status: "failed",
+          output: null,
+          error: createSanitizedTaskError(
+            "live_smoke_failed",
+            "Live smoke runner reported failure.",
+            false,
+          ),
+          startedAt,
+          finishedAt,
+        });
+      } finally {
+        options?.signal?.removeEventListener("abort", onAbort);
+        inFlight = false;
+        activeTaskId = null;
+        unsettled = false;
+        unsettledTaskId = null;
+        unsettledReason = null;
+      }
+    },
+  };
 }
 
 function sendJson(
   res: ServerResponse,
   statusCode: number,
   payload: unknown,
+  maxResponseBytes = MAX_RESPONSE_BYTES,
 ): void {
   const body = JSON.stringify(payload);
   const bytes = Buffer.byteLength(body, "utf8");
-  if (bytes > MAX_RESPONSE_BYTES) {
+  if (bytes > maxResponseBytes) {
     const fallback = JSON.stringify({
       error: {
         code: "response_too_large",
@@ -557,7 +894,8 @@ function mapCoreError(err: unknown): {
   }
   if (
     err instanceof InvalidTaskTransitionError ||
-    err instanceof AgentDisabledError
+    err instanceof AgentDisabledError ||
+    err instanceof InvalidExecutionRecoveryError
   ) {
     return {
       statusCode: 409,
@@ -594,14 +932,18 @@ export function createControlCenterServer(
     throw new RangeError("Port must be an integer between 0 and 65535.");
   }
 
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+  const maxTaskPreviewBytes =
+    options.maxTaskPreviewBytes ?? MAX_TASK_PREVIEW_JSON_BYTES;
+
   const runtime =
     options.engine !== undefined
       ? {
           engine: options.engine,
           operatorSubject: options.operatorSubject ?? LOCAL_OPERATOR_SUBJECT,
-          providerProvenance:
-            options.providerProvenance ??
-            new Map<ProviderId, ProviderProvenance>(),
+          providerProvenance: new Map<ProviderId, ProviderProvenance>(
+            options.providerProvenance ?? [],
+          ),
         }
       : createDefaultLocalRuntime({
           ...(options.mockDelayMs !== undefined
@@ -611,15 +953,103 @@ export function createControlCenterServer(
 
   const engine = runtime.engine;
   const operatorSubject = runtime.operatorSubject;
+  const systemSubject = options.systemSubject ?? LOCAL_SYSTEM_SUBJECT;
   const providerProvenance = runtime.providerProvenance;
   const dashboardDir = options.dashboardDir ?? defaultDashboardDir();
   const workspaceLabel = options.workspaceLabel ?? "local / TaskEngine";
   const platform = options.platform ?? process.platform;
   const liveSmokeEnabled = options.liveSmokeEnabled === true;
-  const liveSmokeRunner = options.liveSmokeRunner;
+  const liveSmokeBridgeEnabled = options.liveSmokeBridgeEnabled === true;
+  const liveSmokeTimeoutMs =
+    options.liveSmokeTimeoutMs ?? DEFAULT_WSL_SMOKE_TIMEOUT_MS;
+  let currentWslRuntimeProbe: WslRuntimeProbeResult | undefined =
+    options.wslRuntimeProbe;
+  const probeWslRuntime = options.probeWslRuntime ?? null;
+
+  // Wire live smoke provider into TaskEngine so ALL live runs share the single execution slot.
+  // Containment state is enforced in-memory per Control Center process / provider instance
+  // and does not provide cross-process or post-restart guarantees across server restarts or multiple instances.
+  let wslSmokeProvider: AntigravityWslSmokeProvider | null = null;
+  let liveContainmentProvider: LiveExecutionContainmentProvider | null = null;
+  let liveProviderId: ProviderId | null = null;
+  const liveProviderIds = new Set<ProviderId>([LIVE_SMOKE_PROVIDER_ID]);
+  if (options.wslSmokeProvider !== undefined) {
+    liveProviderIds.add(options.wslSmokeProvider.id);
+  }
+
+  const registerLiveProviderAndAgent = (
+    provider: LiveExecutionContainmentProvider,
+  ): void => {
+    try {
+      engine.registerProvider(systemSubject, provider, { provenance: "real" });
+    } catch {
+      // Allow pre-registered provider in custom engine setups.
+    }
+    providerProvenance.set(provider.id, "real");
+    liveProviderIds.add(provider.id);
+    try {
+      engine.registerAgent(systemSubject, {
+        id: LIVE_SMOKE_AGENT_ID,
+        name: "Antigravity Live Smoke (WSL2)",
+        providerId: provider.id,
+        role: "worker",
+        tier: "free",
+        enabled: true,
+        metadata: Object.freeze({
+          isolatedRuntime: "wsl2-ubuntu-uaosmoke",
+          fixedPromptOnly: true,
+        }),
+      });
+    } catch {
+      // Allow pre-registered live smoke agent in custom engine setups.
+    }
+    liveContainmentProvider = provider;
+    liveProviderId = provider.id;
+  };
+
+  if (
+    liveSmokeBridgeEnabled &&
+    isValidPositiveRuntimeProbe(currentWslRuntimeProbe)
+  ) {
+    wslSmokeProvider =
+      options.wslSmokeProvider ??
+      new AntigravityWslSmokeProvider({
+        id: LIVE_SMOKE_PROVIDER_ID,
+        authorized: true,
+        timeoutMs: liveSmokeTimeoutMs,
+        ...(probeWslRuntime !== null
+          ? {
+              verifyRuntimeIsolation: async (opts) => {
+                const latest = await probeWslRuntime({
+                  timeoutMs: opts.timeoutMs,
+                  ...(opts.signal ? { signal: opts.signal } : {}),
+                });
+                currentWslRuntimeProbe = latest;
+                return latest;
+              },
+            }
+          : {}),
+      });
+    registerLiveProviderAndAgent(wslSmokeProvider);
+  } else if (
+    !liveSmokeBridgeEnabled &&
+    platform !== "win32" &&
+    liveSmokeEnabled &&
+    typeof options.liveSmokeRunner === "function"
+  ) {
+    const adapter = createLiveRunnerProviderAdapter(options.liveSmokeRunner);
+    registerLiveProviderAndAgent(adapter);
+  }
 
   const authToken = options.authToken ?? randomBytes(32).toString("hex");
   const csrfToken = options.csrfToken ?? randomBytes(32).toString("hex");
+
+  // Single-use per-execution confirmation token state (never reusable).
+  let pendingLiveConfirmation: {
+    readonly token: string;
+    readonly expiresAt: number;
+  } | null = null;
+  let liveStartInProgress = false;
 
   const recordedEvents: Event[] = [];
   let unsubscribeEvents: (() => void) | null = null;
@@ -725,6 +1155,101 @@ export function createControlCenterServer(
     return true;
   }
 
+  function boundTaskResult(
+    rawResult: TaskResult | null,
+    previewBudgetBytes: number,
+  ): { readonly result: TaskResult | null; readonly previewTruncated: boolean } {
+    if (rawResult === null) {
+      return { result: null, previewTruncated: false };
+    }
+    if (typeof rawResult.output === "string") {
+      const clipped = truncateJsonStringToBytes(
+        rawResult.output,
+        previewBudgetBytes,
+      );
+      if (clipped.truncated) {
+        return {
+          result: Object.freeze({
+            ...rawResult,
+            output: clipped.value,
+          }),
+          previewTruncated: true,
+        };
+      }
+      return { result: rawResult, previewTruncated: false };
+    }
+    if (rawResult.error !== null) {
+      const clippedMsg = truncateJsonStringToBytes(
+        rawResult.error.message,
+        previewBudgetBytes,
+      );
+      if (clippedMsg.truncated) {
+        return {
+          result: Object.freeze({
+            ...rawResult,
+            error: Object.freeze({
+              ...rawResult.error,
+              message: clippedMsg.value,
+            }),
+          }),
+          previewTruncated: true,
+        };
+      }
+    }
+    return { result: rawResult, previewTruncated: false };
+  }
+
+  function buildBoundedTaskView(
+    task: Task,
+    previewBudgetBytes: number,
+    includeObservations = true,
+  ): ControlCenterTaskView {
+    let rawResult: TaskResult | null = null;
+    let rawTelemetry: TaskTelemetry | null = null;
+    try {
+      rawResult = engine.getResult(operatorSubject, task.id) ?? null;
+    } catch (err) {
+      if (!(err instanceof PermissionDeniedError)) {
+        throw err;
+      }
+    }
+    try {
+      rawTelemetry = engine.getTaskTelemetry(operatorSubject, task.id) ?? null;
+    } catch (err) {
+      if (!(err instanceof PermissionDeniedError)) {
+        throw err;
+      }
+    }
+
+    const { result: boundedResult, previewTruncated } = boundTaskResult(
+      rawResult,
+      previewBudgetBytes,
+    );
+
+    let boundedTelemetry: TaskTelemetry | null = rawTelemetry;
+    if (
+      rawTelemetry !== null &&
+      !includeObservations &&
+      rawTelemetry.observations.length > 0
+    ) {
+      boundedTelemetry = Object.freeze({
+        ...rawTelemetry,
+        observations: Object.freeze([]),
+      });
+    }
+
+    const liveExecution =
+      wslSmokeProvider?.getExecutionForTask(task.id) ?? null;
+
+    return Object.freeze({
+      task,
+      result: boundedResult,
+      telemetry: boundedTelemetry,
+      previewTruncated,
+      liveExecution,
+    });
+  }
+
   function buildStateResponse(): ControlCenterStateResponse {
     const executionState = engine.getExecutionState(operatorSubject);
     const providers = engine.providerRegistry
@@ -738,42 +1263,111 @@ export function createControlCenterServer(
       );
     const agents = engine.agentRegistry.list(operatorSubject);
     const allTasks = engine.taskRegistry.list(operatorSubject);
-    const recentTasks = allTasks.slice(-MAX_RETURNED_TASKS);
-    const taskIds = recentTasks.map((t) => t.id);
+    const activeTaskId =
+      executionState.taskId ??
+      allTasks.find((t) => t.status === "running")?.id;
 
-    const tasks: ControlCenterTaskView[] = recentTasks.map((task) => {
-      let result: TaskResult | null = null;
-      let telemetry: TaskTelemetry | null = null;
-      try {
-        result = engine.getResult(operatorSubject, task.id) ?? null;
-      } catch (err) {
-        if (!(err instanceof PermissionDeniedError)) {
-          throw err;
+    let selectedTasks = allTasks.slice(-MAX_RETURNED_TASKS);
+    if (
+      activeTaskId !== undefined &&
+      !selectedTasks.some((t) => t.id === activeTaskId)
+    ) {
+      const activeTask = allTasks.find((t) => t.id === activeTaskId);
+      if (activeTask !== undefined) {
+        if (selectedTasks.length >= MAX_RETURNED_TASKS) {
+          selectedTasks = [activeTask, ...selectedTasks.slice(1)];
+        } else {
+          selectedTasks = [activeTask, ...selectedTasks];
         }
       }
-      try {
-        telemetry = engine.getTaskTelemetry(operatorSubject, task.id) ?? null;
-      } catch (err) {
-        if (!(err instanceof PermissionDeniedError)) {
-          throw err;
-        }
+    }
+
+    const metricTaskIds = selectedTasks.map((t) => t.id);
+    const metrics = engine.getExecutionMetrics(operatorSubject, metricTaskIds);
+
+    const taskViews: ControlCenterTaskView[] = selectedTasks.map((task) =>
+      buildBoundedTaskView(task, maxTaskPreviewBytes, true),
+    );
+    const events: Event[] = recordedEvents.slice();
+    let omittedTaskCount = Math.max(0, allTasks.length - taskViews.length);
+
+    const liveCapability = computeLiveCapability({
+      platform,
+      liveSmokeEnabled,
+      liveSmokeBridgeEnabled,
+      wslRuntimeProbe: currentWslRuntimeProbe,
+      hasLiveProvider: liveProviderId !== null,
+      liveContainment: getLiveContainmentState(),
+      liveStartInProgress,
+    });
+
+    const assemble = (
+      currentTasks: readonly ControlCenterTaskView[],
+      currentEvents: readonly Event[],
+      currentOmitted: number,
+    ): ControlCenterStateResponse =>
+      Object.freeze({
+        mode: "local",
+        workspace: workspaceLabel,
+        liveCapability,
+        executionState,
+        providers,
+        agents,
+        tasks: currentTasks,
+        omittedTaskCount: currentOmitted,
+        metrics,
+        events: currentEvents,
+      });
+
+    let response = assemble(taskViews, events, omittedTaskCount);
+    const fits = (candidate: ControlCenterStateResponse): boolean =>
+      Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxResponseBytes;
+
+    // 1. Trim oldest non-active tasks first while preserving the active task and newest task.
+    const newestTaskId =
+      taskViews.length > 0 ? taskViews[taskViews.length - 1]!.task.id : undefined;
+    while (!fits(response) && taskViews.length > 1) {
+      const dropIndex = taskViews.findIndex(
+        (entry) =>
+          entry.task.id !== activeTaskId && entry.task.id !== newestTaskId,
+      );
+      if (dropIndex === -1) {
+        break;
       }
-      return Object.freeze({ task, result, telemetry });
-    });
+      taskViews.splice(dropIndex, 1);
+      omittedTaskCount += 1;
+      response = assemble(taskViews, events, omittedTaskCount);
+    }
 
-    const metrics = engine.getExecutionMetrics(operatorSubject, taskIds);
+    // 2. Trim oldest events before dropping the newest/active task.
+    while (!fits(response) && events.length > 0) {
+      const dropCount = Math.max(1, Math.ceil(events.length / 4));
+      events.splice(0, dropCount);
+      response = assemble(taskViews, events, omittedTaskCount);
+    }
 
-    return Object.freeze({
-      mode: "local",
-      workspace: workspaceLabel,
-      liveCapability: computeLiveCapability(platform, liveSmokeEnabled),
-      executionState,
-      providers,
-      agents,
-      tasks,
-      metrics,
-      events: recordedEvents.slice(),
-    });
+    // 3. If still over budget, drop non-active task(s) so only the active task remains.
+    while (!fits(response) && taskViews.length > 0) {
+      const dropIndex = taskViews.findIndex(
+        (entry) => entry.task.id !== activeTaskId,
+      );
+      if (dropIndex === -1) {
+        break;
+      }
+      taskViews.splice(dropIndex, 1);
+      omittedTaskCount += 1;
+      response = assemble(taskViews, events, omittedTaskCount);
+    }
+
+    // 4. If a single remaining task still exceeds budget, shrink its preview aggressively.
+    if (!fits(response) && taskViews.length === 1) {
+      const sole = taskViews[0]!;
+      const shrunk = buildBoundedTaskView(sole.task, 128, false);
+      taskViews[0] = shrunk;
+      response = assemble(taskViews, events, omittedTaskCount);
+    }
+
+    return response;
   }
 
   function serveLocalIndexHtml(res: ServerResponse): void {
@@ -787,6 +1381,10 @@ export function createControlCenterServer(
     }).replace(/</g, "\\u003c");
 
     const injected = rawHtml
+      .replace(
+        '<link rel="stylesheet" href="./styles/dashboard.css">',
+        '<link rel="stylesheet" href="./styles/dashboard.css">\n  <link rel="stylesheet" href="./styles/local.css">',
+      )
       .replace(
         '<script type="module" src="./src/main.js"></script>',
         `<script type="application/json" id="uao-local-config">${localConfig}</script>\n  <script type="module" src="./src/local-main.js"></script>`,
@@ -827,11 +1425,16 @@ export function createControlCenterServer(
 
   async function kickOffTaskStart(
     taskId: TaskId,
+    timeoutMs?: number,
   ): Promise<
     | { readonly state: "running"; readonly task: Task | undefined }
     | { readonly state: "settled"; readonly result: TaskResult; readonly task: Task | undefined }
   > {
-    const startPromise = engine.startTask(operatorSubject, taskId);
+    const startPromise = engine.startTask(
+      operatorSubject,
+      taskId,
+      timeoutMs !== undefined ? { timeoutMs } : undefined,
+    );
     // Attach a handler so background rejections never become unhandled rejections.
     const safeOutcome = startPromise.then(
       (result) => ({ kind: "settled" as const, result }),
@@ -869,6 +1472,166 @@ export function createControlCenterServer(
       runningTask = undefined;
     }
     return { state: "running", task: runningTask };
+  }
+
+  function getLiveContainmentState(): LiveProviderContainmentState | null {
+    return liveContainmentProvider?.containmentState ?? null;
+  }
+
+  function isLiveExecutionUnresolved(): boolean {
+    const containment = getLiveContainmentState();
+    return (
+      liveStartInProgress ||
+      (containment !== null && (containment.inFlight || containment.unsettled))
+    );
+  }
+
+  function isLiveProviderId(providerId: ProviderId): boolean {
+    return (
+      liveProviderIds.has(providerId) ||
+      providerProvenance.get(providerId) === "real"
+    );
+  }
+
+  async function refreshWslRuntimeProbeIfConfigured(): Promise<void> {
+    if (!liveSmokeBridgeEnabled || probeWslRuntime === null) {
+      return;
+    }
+    try {
+      currentWslRuntimeProbe = await probeWslRuntime();
+    } catch {
+      currentWslRuntimeProbe = Object.freeze({
+        available: false,
+        checkedAt: new Date().toISOString(),
+        reason: "WSL2 runtime isolation re-verification failed.",
+        checks: Object.freeze({
+          wslBinaryPresent: false,
+          userIsUaosmoke: false,
+          notRoot: false,
+          runtimeDirPresent: false,
+          smokeScriptPresent: false,
+          agyExecutablePresent: false,
+          windowsDrivesUnmounted: false,
+          wslInteropDisabled: false,
+        }),
+      });
+    }
+  }
+
+  function verifyOrdinaryAgentAllowed(
+    agentId: AgentId,
+    res: ServerResponse,
+  ): boolean {
+    if (agentId === LIVE_SMOKE_AGENT_ID) {
+      sendError(
+        res,
+        403,
+        "live_authorization_required",
+        "Live Antigravity agent cannot be invoked through ordinary task routes. Use the authorized live smoke flow.",
+      );
+      return false;
+    }
+
+    // Never swallow PermissionDeniedError: unreadable agent or provider identity
+    // must be rejected conservatively rather than bypassing live-execution controls.
+    const targetAgent = engine.agentRegistry.get(operatorSubject, agentId);
+    if (targetAgent === undefined) {
+      sendError(res, 404, "not_found", `Unknown agent: ${agentId}`);
+      return false;
+    }
+    if (!targetAgent.enabled) {
+      sendError(res, 409, "invalid_state", `Agent is disabled: ${agentId}`);
+      return false;
+    }
+
+    const targetProvider = engine.providerRegistry.get(
+      operatorSubject,
+      targetAgent.providerId,
+    );
+    if (targetProvider === undefined) {
+      sendError(
+        res,
+        403,
+        "live_authorization_required",
+        "Unable to verify provider identity for agent; execution denied conservatively.",
+      );
+      return false;
+    }
+
+    if (isLiveProviderId(targetAgent.providerId)) {
+      sendError(
+        res,
+        403,
+        "live_authorization_required",
+        "Agents backed by a live provider require the authorized live smoke flow.",
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  function validateLiveAvailability(
+    res: ServerResponse,
+    options: { readonly ignoreLiveStartInProgress?: boolean } = {},
+  ): boolean {
+    const containment = getLiveContainmentState();
+    const unresolved =
+      (!options.ignoreLiveStartInProgress && liveStartInProgress) ||
+      (containment !== null && (containment.inFlight || containment.unsettled));
+    if (unresolved) {
+      pendingLiveConfirmation = null;
+      sendError(
+        res,
+        409,
+        "live_execution_unsettled",
+        containment?.reason ??
+          "Live execution is blocked while a previous live execution remains active or unsettled.",
+      );
+      return false;
+    }
+    if (!liveSmokeBridgeEnabled && platform === "win32") {
+      sendError(
+        res,
+        403,
+        "windows_isolation_blocked",
+        "Native Windows live execution is blocked by insufficient isolation. Enable the isolated WSL2 uaosmoke bridge explicitly on host startup.",
+      );
+      return false;
+    }
+    if (!liveSmokeBridgeEnabled && !liveSmokeEnabled) {
+      sendError(
+        res,
+        403,
+        "live_not_authorized",
+        "Live smoke route is disabled by host configuration.",
+      );
+      return false;
+    }
+    if (
+      liveSmokeBridgeEnabled &&
+      !isValidPositiveRuntimeProbe(currentWslRuntimeProbe)
+    ) {
+      pendingLiveConfirmation = null;
+      sendError(
+        res,
+        503,
+        "live_runtime_unavailable",
+        currentWslRuntimeProbe?.reason ??
+          "Isolated WSL2 runtime probe is missing, incomplete, or failed positive verification.",
+      );
+      return false;
+    }
+    if (liveProviderId === null) {
+      sendError(
+        res,
+        501,
+        "live_runner_not_configured",
+        "No isolated live smoke provider is wired to this host instance.",
+      );
+      return false;
+    }
+    return true;
   }
 
   async function handleRequest(
@@ -914,7 +1677,7 @@ export function createControlCenterServer(
 
     try {
       if (method === "GET" && pathname === "/api/state") {
-        sendJson(res, 200, buildStateResponse());
+        sendJson(res, 200, buildStateResponse(), maxResponseBytes);
         return;
       }
 
@@ -974,6 +1737,34 @@ export function createControlCenterServer(
           return;
         }
 
+        // Never allow ordinary task creation to bypass the live authorization path,
+        // and never swallow PermissionDeniedError when verifying agent/provider identity.
+        if (!verifyOrdinaryAgentAllowed(agentId, res)) {
+          return;
+        }
+
+        if (autoStart) {
+          if (isLiveExecutionUnresolved()) {
+            sendError(
+              res,
+              409,
+              "live_execution_unsettled",
+              "Cannot auto-start tasks while a live execution remains active or unsettled.",
+            );
+            return;
+          }
+          const execState = engine.getExecutionState(operatorSubject);
+          if (execState.busy) {
+            sendError(
+              res,
+              409,
+              "engine_busy",
+              "TaskEngine is currently busy; cannot create and auto-start a new task.",
+            );
+            return;
+          }
+        }
+
         const created = engine.createTask(operatorSubject, {
           description: description.trim(),
           priority,
@@ -982,15 +1773,29 @@ export function createControlCenterServer(
 
         if (autoStart) {
           const started = await kickOffTaskStart(queued.id);
-          sendJson(res, 201, {
-            task: started.task ?? queued,
-            started: true,
-            ...(started.state === "settled" ? { result: started.result } : {}),
-          });
+          const bounded =
+            started.state === "settled"
+              ? boundTaskResult(started.result, maxTaskPreviewBytes)
+              : null;
+          sendJson(
+            res,
+            201,
+            {
+              task: started.task ?? queued,
+              started: true,
+              ...(bounded !== null
+                ? {
+                    result: bounded.result,
+                    previewTruncated: bounded.previewTruncated,
+                  }
+                : {}),
+            },
+            maxResponseBytes,
+          );
           return;
         }
 
-        sendJson(res, 201, { task: queued, started: false });
+        sendJson(res, 201, { task: queued, started: false }, maxResponseBytes);
         return;
       }
 
@@ -1002,12 +1807,56 @@ export function createControlCenterServer(
           sendError(res, 400, "invalid_request", "Unexpected fields in start request.");
           return;
         }
+        if (isLiveExecutionUnresolved()) {
+          sendError(
+            res,
+            409,
+            "live_execution_unsettled",
+            "Cannot start tasks while a live execution remains active or unsettled.",
+          );
+          return;
+        }
+        // Verify task and agent/provider identity conservatively before starting.
+        const existingTask = engine.getTask(operatorSubject, taskId);
+        if (existingTask === undefined) {
+          sendError(res, 404, "not_found", `Task not found: ${taskId}`);
+          return;
+        }
+        if (
+          existingTask.assignedAgentId === undefined ||
+          existingTask.assignedAgentId === null
+        ) {
+          sendError(
+            res,
+            409,
+            "invalid_state",
+            "Task has no assigned agent and cannot be started.",
+          );
+          return;
+        }
+        if (!verifyOrdinaryAgentAllowed(existingTask.assignedAgentId, res)) {
+          return;
+        }
         const outcome = await kickOffTaskStart(taskId);
-        sendJson(res, outcome.state === "settled" ? 200 : 202, {
-          task: outcome.task ?? null,
-          started: true,
-          ...(outcome.state === "settled" ? { result: outcome.result } : {}),
-        });
+        const bounded =
+          outcome.state === "settled"
+            ? boundTaskResult(outcome.result, maxTaskPreviewBytes)
+            : null;
+        sendJson(
+          res,
+          outcome.state === "settled" ? 200 : 202,
+          {
+            task: outcome.task ?? null,
+            started: true,
+            ...(bounded !== null
+              ? {
+                  result: bounded.result,
+                  previewTruncated: bounded.previewTruncated,
+                }
+              : {}),
+          },
+          maxResponseBytes,
+        );
         return;
       }
 
@@ -1020,13 +1869,85 @@ export function createControlCenterServer(
           return;
         }
         const cancelled = engine.cancelTask(operatorSubject, taskId);
-        sendJson(res, 200, { task: cancelled });
+        sendJson(res, 200, { task: cancelled }, maxResponseBytes);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/execution/recover") {
+        const body = await readJsonBody(req);
+        if (Object.keys(body).length > 0) {
+          sendError(res, 400, "invalid_request", "Unexpected fields in recover request.");
+          return;
+        }
+        if (isLiveExecutionUnresolved()) {
+          sendError(
+            res,
+            409,
+            "live_settlement_unconfirmed",
+            "Execution slot recovery is blocked while live process settlement remains unconfirmed.",
+          );
+          return;
+        }
+        const recovery = engine.recoverExecutionSlot(operatorSubject);
+        sendJson(res, 200, { recovery }, maxResponseBytes);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/live/smoke/prepare") {
+        const body = await readJsonBody(req);
+        if (Object.keys(body).length > 0) {
+          sendError(res, 400, "invalid_request", "Unexpected fields in prepare request.");
+          return;
+        }
+        if (isLiveExecutionUnresolved()) {
+          pendingLiveConfirmation = null;
+          sendError(
+            res,
+            409,
+            "live_execution_unsettled",
+            getLiveContainmentState()?.reason ??
+              "Cannot prepare a live smoke run while a previous live execution remains active or unsettled.",
+          );
+          return;
+        }
+        await refreshWslRuntimeProbeIfConfigured();
+        if (!validateLiveAvailability(res)) {
+          return;
+        }
+        const execState = engine.getExecutionState(operatorSubject);
+        if (execState.busy || isLiveExecutionUnresolved()) {
+          sendError(
+            res,
+            409,
+            "engine_busy",
+            "TaskEngine execution slot is busy; cannot prepare a live smoke run.",
+          );
+          return;
+        }
+        const token = randomBytes(16).toString("hex");
+        const expiresAt = Date.now() + LIVE_SMOKE_CONFIRMATION_TTL_MS;
+        pendingLiveConfirmation = Object.freeze({ token, expiresAt });
+        sendJson(
+          res,
+          200,
+          {
+            confirmationToken: token,
+            approvedPrompt: APPROVED_LIVE_SMOKE_PROMPT,
+            requiredConfirmation: LIVE_SMOKE_CONFIRMATION_PHRASE,
+            expiresAt: new Date(expiresAt).toISOString(),
+          },
+          maxResponseBytes,
+        );
         return;
       }
 
       if (method === "POST" && pathname === "/api/live/smoke") {
         const body = await readJsonBody(req);
-        const allowedKeys = new Set(["authorizeLiveExecution", "confirmation"]);
+        const allowedKeys = new Set([
+          "authorizeLiveExecution",
+          "confirmation",
+          "confirmationToken",
+        ]);
         for (const key of Object.keys(body)) {
           if (!allowedKeys.has(key)) {
             sendError(
@@ -1039,52 +1960,141 @@ export function createControlCenterServer(
           }
         }
 
-        if (platform === "win32") {
-          sendError(
-            res,
-            403,
-            "windows_isolation_blocked",
-            "Native Windows live execution is blocked by insufficient isolation. Use isolated WSL2 user uaosmoke.",
-          );
+        if (!validateLiveAvailability(res)) {
           return;
         }
-        if (!liveSmokeEnabled) {
-          sendError(
-            res,
-            403,
-            "live_not_authorized",
-            "Live smoke route is disabled by host configuration.",
-          );
-          return;
-        }
+
+        const providedToken = body["confirmationToken"];
         if (
           body["authorizeLiveExecution"] !== true ||
-          body["confirmation"] !== LIVE_SMOKE_CONFIRMATION_PHRASE
+          body["confirmation"] !== LIVE_SMOKE_CONFIRMATION_PHRASE ||
+          typeof providedToken !== "string" ||
+          providedToken.length === 0
         ) {
           sendError(
             res,
             403,
             "live_confirmation_required",
-            `Explicit per-request authorization is required (confirmation: ${LIVE_SMOKE_CONFIRMATION_PHRASE}).`,
-          );
-          return;
-        }
-        if (typeof liveSmokeRunner !== "function") {
-          sendError(
-            res,
-            501,
-            "live_runner_not_configured",
-            "No isolated live smoke runner is wired to this host instance.",
+            `Explicit per-execution authorization and single-use confirmation token are required (confirmation: ${LIVE_SMOKE_CONFIRMATION_PHRASE}).`,
           );
           return;
         }
 
-        const result = await liveSmokeRunner();
-        sendJson(res, result.ok ? 200 : 502, {
-          ok: result.ok,
-          report: result.report,
-        });
-        return;
+        // Validate and immediately consume the single-use confirmation token atomically
+        // before any asynchronous work so concurrent submissions cannot reuse it.
+        const currentPending = pendingLiveConfirmation;
+        if (
+          currentPending === null ||
+          Date.now() > currentPending.expiresAt ||
+          !safeTokenEqual(providedToken, currentPending.token)
+        ) {
+          sendError(
+            res,
+            403,
+            "live_confirmation_invalid",
+            "Confirmation token is missing, expired, or already used. Prepare a new confirmation.",
+          );
+          return;
+        }
+        pendingLiveConfirmation = null;
+
+        // Route through TaskEngine's single-slot lifecycle; never run concurrently.
+        const execStateBefore = engine.getExecutionState(operatorSubject);
+        if (execStateBefore.busy || isLiveExecutionUnresolved()) {
+          sendError(
+            res,
+            409,
+            "engine_busy",
+            "TaskEngine execution slot is busy or draining; concurrent live execution is denied.",
+          );
+          return;
+        }
+
+        liveStartInProgress = true;
+        try {
+          await refreshWslRuntimeProbeIfConfigured();
+          if (
+            !validateLiveAvailability(res, {
+              ignoreLiveStartInProgress: true,
+            })
+          ) {
+            return;
+          }
+          const execStateAfterProbe = engine.getExecutionState(operatorSubject);
+          if (execStateAfterProbe.busy) {
+            sendError(
+              res,
+              409,
+              "engine_busy",
+              "TaskEngine execution slot became busy during preflight; live execution denied.",
+            );
+            return;
+          }
+
+          const created = engine.createTask(operatorSubject, {
+            description: APPROVED_LIVE_SMOKE_PROMPT,
+            priority: "high",
+          });
+          const queued = engine.queueTask(
+            operatorSubject,
+            created.id,
+            LIVE_SMOKE_AGENT_ID,
+          );
+          let outcome:
+            | { readonly state: "running"; readonly task: Task | undefined }
+            | {
+                readonly state: "settled";
+                readonly result: TaskResult;
+                readonly task: Task | undefined;
+              };
+          try {
+            outcome = await kickOffTaskStart(queued.id, liveSmokeTimeoutMs);
+          } catch (dispatchErr) {
+            // Never leave an orphaned queued live task behind if dispatch fails.
+            try {
+              engine.cancelTask(operatorSubject, queued.id);
+            } catch {
+              // Best-effort cleanup if task already transitioned.
+            }
+            throw dispatchErr;
+          }
+          const liveExecution =
+            wslSmokeProvider?.getExecutionForTask(queued.id) ?? null;
+
+          if (outcome.state === "running") {
+            sendJson(
+              res,
+              202,
+              {
+                ok: true,
+                started: true,
+                task: outcome.task ?? queued,
+                liveExecution,
+              },
+              maxResponseBytes,
+            );
+            return;
+          }
+
+          const ok = outcome.result.status === "succeeded";
+          const bounded = boundTaskResult(outcome.result, maxTaskPreviewBytes);
+          sendJson(
+            res,
+            ok ? 200 : 502,
+            {
+              ok,
+              started: true,
+              task: outcome.task ?? queued,
+              result: bounded.result,
+              previewTruncated: bounded.previewTruncated,
+              liveExecution,
+            },
+            maxResponseBytes,
+          );
+          return;
+        } finally {
+          liveStartInProgress = false;
+        }
       }
 
       sendError(res, 404, "not_found", "API route not found.");

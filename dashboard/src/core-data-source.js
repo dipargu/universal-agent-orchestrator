@@ -205,6 +205,26 @@ export class CoreDataSource {
     return result;
   }
 
+  async prepareLiveSmoke() {
+    return this._request("/live/smoke/prepare", {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  async runLiveSmoke({ confirmation, confirmationToken }) {
+    const result = await this._request("/live/smoke", {
+      method: "POST",
+      body: {
+        authorizeLiveExecution: true,
+        confirmation,
+        confirmationToken,
+      },
+    });
+    await this.refresh();
+    return result;
+  }
+
   getState() {
     return this._rawState;
   }

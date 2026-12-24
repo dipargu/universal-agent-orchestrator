@@ -1,0 +1,85 @@
+/* Local Control Center extensions (never bundled into standalone demo/). */
+
+.local-real-tag {
+  color: var(--good);
+  font-size: 11px;
+}
+
+.local-truncated-note {
+  margin: 4px 0 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--warn);
+  border-radius: 5px;
+  background: rgba(212, 178, 114, 0.08);
+  color: var(--warn);
+  font-size: 11.5px;
+}
+
+.local-live-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.local-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.local-live-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.local-live-prompt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--graph-bg);
+  font-size: 12px;
+}
+
+.local-live-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: var(--graph-bg);
+  font-size: 12px;
+}
+
+.local-live-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.local-live-confirm-row input[type="text"] {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-size: 12px;
+  min-width: 200px;
+}
+
+.local-live-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}

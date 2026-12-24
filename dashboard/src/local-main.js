@@ -55,6 +55,10 @@ export class LocalControlCenterApp {
     this._busyAction = false;
     this._errorMessage = "";
     this._selectedAgentInput = "";
+    this._liveConfirm = null;
+    this._liveConfirmChecked = false;
+    this._liveConfirmText = "";
+    this._liveSubmitting = false;
 
     this._refs = this._queryRefs();
     this._configureLocalChrome();
@@ -224,8 +228,8 @@ export class LocalControlCenterApp {
     this._taskListEl.id = "localTaskList";
     body.appendChild(this._taskListEl);
 
-    // Live Antigravity smoke status strip
-    this._liveBannerEl = createEl(this._doc, "div", "local-live-strip");
+    // Live Antigravity smoke control section
+    this._liveBannerEl = createEl(this._doc, "div", "local-live-box");
     this._liveBannerEl.id = "localLiveStatus";
     body.appendChild(this._liveBannerEl);
 
@@ -313,8 +317,75 @@ export class LocalControlCenterApp {
       this._renderCurrent();
     } catch (err) {
       this._setError(err instanceof Error ? err.message : "Failed to create task.");
+      void this._dataSource.refresh();
     } finally {
       this._busyAction = false;
+    }
+  }
+
+  async _prepareLiveSmoke() {
+    if (this._busyAction || this._liveSubmitting) return;
+    this._liveSubmitting = true;
+    this._setError("");
+    try {
+      const prepared = await this._dataSource.prepareLiveSmoke();
+      this._liveConfirm = prepared;
+      this._liveConfirmChecked = false;
+      this._liveConfirmText = "";
+      this._renderCurrent();
+    } catch (err) {
+      this._liveConfirm = null;
+      this._setError(
+        err instanceof Error ? err.message : "Failed to prepare live execution confirmation."
+      );
+      void this._dataSource.refresh();
+    } finally {
+      this._liveSubmitting = false;
+    }
+  }
+
+  _cancelLiveConfirm() {
+    this._liveConfirm = null;
+    this._liveConfirmChecked = false;
+    this._liveConfirmText = "";
+    this._renderCurrent();
+  }
+
+  async _executeLiveSmoke() {
+    if (this._busyAction || this._liveSubmitting || !this._liveConfirm) return;
+    const token = this._liveConfirm.confirmationToken;
+    const confirmation = this._liveConfirmText.trim();
+    const expected = this._liveConfirm.requiredConfirmation;
+    if (!this._liveConfirmChecked || confirmation !== expected) {
+      this._setError(`Check confirmation and type ${expected} to authorize one live run.`);
+      return;
+    }
+
+    // Consume client-side confirmation state immediately so it cannot be reused or double-submitted.
+    this._liveConfirm = null;
+    this._liveConfirmChecked = false;
+    this._liveConfirmText = "";
+    this._liveSubmitting = true;
+    this._setError("");
+    this._renderCurrent();
+
+    try {
+      const res = await this._dataSource.runLiveSmoke({
+        confirmation,
+        confirmationToken: token,
+      });
+      if (res && res.task && res.task.id) {
+        this._selection = { type: "task", id: res.task.id };
+      }
+      this._renderCurrent();
+    } catch (err) {
+      this._setError(
+        err instanceof Error ? err.message : "Live Antigravity execution failed."
+      );
+      void this._dataSource.refresh();
+    } finally {
+      this._liveSubmitting = false;
+      this._renderCurrent();
     }
   }
 
@@ -403,11 +474,11 @@ export class LocalControlCenterApp {
     if (state) {
       this._renderProvidersAndAgents(state);
       this._renderTasks(state);
-      this._renderLiveStatus(state.liveCapability);
+      this._renderLiveStatus(state.liveCapability, state.executionState);
       this._renderInspector(state, snapshot);
       this._renderSummary(state);
       this._refs.footerStatusEl.textContent =
-        "LOCAL mode · Real TaskEngine + PermissionEngine · MockProvider results are explicitly labelled simulated";
+        "LOCAL mode · Real TaskEngine + PermissionEngine · Simulated and real providers are explicitly labelled";
       this._refs.footerPolicyEl.textContent = `Providers: ${state.providers.length} · Agents: ${state.agents.length}`;
     }
   }
@@ -420,9 +491,12 @@ export class LocalControlCenterApp {
     this._providerStripEl.textContent =
       summaryParts.length > 0 ? summaryParts.join(" · ") : "No providers registered";
 
+    const regularAgents = state.agents.filter(
+      (a) => a.id !== "antigravity-live-smoke"
+    );
     const currentValue = this._selectedAgentInput || this._agentSelectEl.value;
     this._agentSelectEl.replaceChildren();
-    for (const agent of state.agents) {
+    for (const agent of regularAgents) {
       const prov = provById.get(agent.providerId);
       const provTag = prov?.provenance === "simulated" ? "Simulated" : "Real";
       const opt = createEl(
@@ -437,17 +511,23 @@ export class LocalControlCenterApp {
     }
     if (
       currentValue &&
-      state.agents.some((a) => a.id === currentValue && a.enabled)
+      regularAgents.some((a) => a.id === currentValue && a.enabled)
     ) {
       this._agentSelectEl.value = currentValue;
-    } else if (state.agents.length > 0) {
-      const firstEnabled = state.agents.find((a) => a.enabled) || state.agents[0];
+    } else if (regularAgents.length > 0) {
+      const firstEnabled = regularAgents.find((a) => a.enabled) || regularAgents[0];
       this._agentSelectEl.value = firstEnabled.id;
       this._selectedAgentInput = firstEnabled.id;
     }
 
     const slot = state.executionState;
     this._engineSlotEl.textContent = `Slot: ${slot.phase}${slot.taskId ? ` (${slot.taskId})` : ""} · Orphaned: ${slot.orphanedExecutions}`;
+    if (this._createAndRunBtnEl) {
+      this._createAndRunBtnEl.disabled = Boolean(slot.busy);
+      this._createAndRunBtnEl.title = slot.busy
+        ? "Execution slot is busy; use Queue task or wait for the active task to finish"
+        : "Create, queue, and immediately start this task";
+    }
   }
 
   _renderTasks(state) {
@@ -508,7 +588,7 @@ export class LocalControlCenterApp {
       const provSpan = createEl(
         this._doc,
         "span",
-        "local-sim-tag",
+        telemetry?.simulated ? "local-sim-tag" : "local-real-tag",
         telemetry?.simulated ? "Simulated" : "Real"
       );
       metaLine.append(statusBadge, agentSpan, durSpan, provSpan);
@@ -542,14 +622,23 @@ export class LocalControlCenterApp {
     }
   }
 
-  _renderLiveStatus(liveCap) {
+  _renderLiveStatus(liveCap, executionState) {
     this._liveBannerEl.replaceChildren();
     if (!liveCap) return;
+    const slotBusy = Boolean(executionState?.busy);
+
+    const head = createEl(this._doc, "div", "local-live-head");
+    const meta = createEl(this._doc, "div", "local-live-meta");
+    const badgeLabel = liveCap.available
+      ? "LIVE ANTIGRAVITY (WSL2): READY (OPT-IN)"
+      : liveCap.mode === "disabled"
+        ? "LIVE ANTIGRAVITY: DISABLED"
+        : "LIVE ANTIGRAVITY: UNAVAILABLE";
     const badge = createEl(
       this._doc,
       "span",
       liveCap.available ? "local-live-badge ready" : "local-live-badge blocked",
-      liveCap.available ? "LIVE SMOKE: READY (OPT-IN)" : "LIVE SMOKE: BLOCKED"
+      badgeLabel
     );
     const text = createEl(
       this._doc,
@@ -557,7 +646,105 @@ export class LocalControlCenterApp {
       "small muted",
       `${liveCap.reason} Runtime: ${liveCap.runtimeHint}.`
     );
-    this._liveBannerEl.append(badge, text);
+    meta.append(badge, text);
+    head.appendChild(meta);
+
+    if (liveCap.available && !this._liveConfirm) {
+      const prepareBtn = createEl(
+        this._doc,
+        "button",
+        "btn-inline",
+        slotBusy ? "Slot busy" : "Authorize 1 live run"
+      );
+      prepareBtn.type = "button";
+      prepareBtn.id = "livePrepareBtn";
+      prepareBtn.disabled = slotBusy || this._liveSubmitting;
+      prepareBtn.addEventListener("click", () => {
+        void this._prepareLiveSmoke();
+      });
+      head.appendChild(prepareBtn);
+    }
+    this._liveBannerEl.appendChild(head);
+
+    const promptRow = createEl(this._doc, "div", "local-live-prompt");
+    promptRow.append(
+      createEl(this._doc, "span", "small muted", "Fixed prompt (read-only):"),
+      createEl(this._doc, "code", "mono", liveCap.approvedPrompt || "Reply with exactly: UAO_ACP_OK")
+    );
+    this._liveBannerEl.appendChild(promptRow);
+
+    if (liveCap.available && this._liveConfirm) {
+      const box = createEl(this._doc, "div", "local-live-confirm-box");
+      box.id = "liveConfirmBox";
+      box.appendChild(
+        createEl(
+          this._doc,
+          "div",
+          "small",
+          `Single-use authorization: confirm 1 real Antigravity execution in isolated WSL2 (${liveCap.runtimeHint}). Confirmation is consumed immediately on submit.`
+        )
+      );
+
+      const checkLabel = createEl(this._doc, "label", "local-live-check");
+      const checkbox = createEl(this._doc, "input");
+      checkbox.type = "checkbox";
+      checkbox.id = "liveConfirmCheckbox";
+      checkbox.checked = this._liveConfirmChecked;
+      checkbox.addEventListener("change", () => {
+        this._liveConfirmChecked = Boolean(checkbox.checked);
+        if (execBtn) {
+          execBtn.disabled =
+            slotBusy ||
+            this._liveSubmitting ||
+            !this._liveConfirmChecked ||
+            this._liveConfirmText.trim() !== this._liveConfirm.requiredConfirmation;
+        }
+      });
+      checkLabel.append(
+        checkbox,
+        createEl(this._doc, "span", "", "I authorize exactly 1 live execution of the fixed prompt above")
+      );
+      box.appendChild(checkLabel);
+
+      const row = createEl(this._doc, "div", "local-live-confirm-row");
+      const phraseInput = createEl(this._doc, "input");
+      phraseInput.type = "text";
+      phraseInput.id = "liveConfirmInput";
+      phraseInput.placeholder = `Type ${this._liveConfirm.requiredConfirmation}`;
+      phraseInput.value = this._liveConfirmText;
+
+      const execBtn = createEl(this._doc, "button", "primary", "Execute 1 live run");
+      execBtn.type = "button";
+      execBtn.id = "liveExecuteBtn";
+      execBtn.disabled =
+        slotBusy ||
+        this._liveSubmitting ||
+        !this._liveConfirmChecked ||
+        this._liveConfirmText.trim() !== this._liveConfirm.requiredConfirmation;
+      execBtn.addEventListener("click", () => {
+        void this._executeLiveSmoke();
+      });
+
+      phraseInput.addEventListener("input", () => {
+        this._liveConfirmText = phraseInput.value;
+        execBtn.disabled =
+          slotBusy ||
+          this._liveSubmitting ||
+          !this._liveConfirmChecked ||
+          this._liveConfirmText.trim() !== this._liveConfirm.requiredConfirmation;
+      });
+
+      const cancelBtn = createEl(this._doc, "button", "btn-inline", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.id = "liveCancelConfirmBtn";
+      cancelBtn.addEventListener("click", () => {
+        this._cancelLiveConfirm();
+      });
+
+      row.append(phraseInput, execBtn, cancelBtn);
+      box.appendChild(row);
+      this._liveBannerEl.appendChild(box);
+    }
   }
 
   _renderInspector(state, snapshot) {
@@ -571,7 +758,7 @@ export class LocalControlCenterApp {
         body.appendChild(createEl(this._doc, "p", "muted small", "Task not found."));
         return;
       }
-      const { task, result, telemetry } = entry;
+      const { task, result, telemetry, previewTruncated, liveExecution } = entry;
       body.appendChild(createEl(this._doc, "h3", "", task.id));
       body.appendChild(createEl(this._doc, "p", "detail-desc", task.description));
 
@@ -599,7 +786,46 @@ export class LocalControlCenterApp {
       }
       body.appendChild(dl);
 
+      if (liveExecution) {
+        body.appendChild(createEl(this._doc, "div", "section-label", "Isolated WSL2 bridge"));
+        const liveDl = createEl(this._doc, "dl", "facts");
+        addFact(this._doc, liveDl, "Windows bridge round-trip", formatDurationMs(liveExecution.bridgeDurationMs), "mono");
+        addFact(this._doc, liveDl, "Linux provider execution", formatDurationMs(liveExecution.linuxExecutionMs), "mono");
+        addFact(this._doc, liveDl, "Logical status", liveExecution.logicalStatus, "mono");
+        addFact(this._doc, liveDl, "Windows wsl.exe exited", liveExecution.bridgeProcessExited ? "Yes" : "No", "mono");
+        addFact(
+          this._doc,
+          liveDl,
+          "Linux process settlement",
+          `${liveExecution.linuxProcessSettled ? "Confirmed" : "Uncertain"} (${liveExecution.settlementEvidence})`,
+          liveExecution.linuxProcessSettled ? "text-good mono" : "text-warn mono"
+        );
+        addFact(this._doc, liveDl, "Exact match", liveExecution.exactMatch ? "Yes" : "No", "mono");
+        addFact(
+          this._doc,
+          liveDl,
+          "Temp dir cleaned",
+          liveExecution.tempDirCleaned === true
+            ? "Yes"
+            : liveExecution.tempDirCleaned === false
+              ? "Preserved"
+              : "Unknown",
+          "mono"
+        );
+        body.appendChild(liveDl);
+      }
+
       body.appendChild(createEl(this._doc, "div", "section-label", "Execution result"));
+      if (previewTruncated) {
+        body.appendChild(
+          createEl(
+            this._doc,
+            "div",
+            "local-truncated-note",
+            "Preview truncated for bounded state response — full result is preserved in TaskEngine."
+          )
+        );
+      }
       if (!result) {
         body.appendChild(
           createEl(this._doc, "div", "latest", "No terminal result yet.")
