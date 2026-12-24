@@ -24,10 +24,10 @@ function addFact(doc, dl, label, value, valueClass = "") {
 }
 
 function directionSummary(aToB, bToA, nameA, nameB) {
-  if (aToB && bToA) return `${nameA} ↔ ${nameB} (Bidirectional)`;
-  if (aToB) return `${nameA} → ${nameB} (Send only)`;
-  if (bToA) return `${nameB} → ${nameA} (Send only)`;
-  return "No direct communication";
+  if (aToB && bToA) return `${nameA} ↔ ${nameB} (Both directions)`;
+  if (aToB) return `${nameA} → ${nameB} (${nameA} can send)`;
+  if (bToA) return `${nameB} → ${nameA} (${nameB} can send)`;
+  return "No connection";
 }
 
 export class InspectorView {
@@ -223,13 +223,14 @@ export class InspectorView {
       const out = policyStore.canSend(agent.id, peer.id);
       const inc = policyStore.canSend(peer.id, agent.id);
       const symbol = out && inc ? "↔" : out ? "→" : "←";
+      const label =
+        out && inc ? "Both directions" : out ? "Can send" : "Can receive";
       const btn = createEl(this._doc, "button", "connection");
       btn.type = "button";
-      btn.title =
-        out && inc ? "Send and receive" : out ? "Send only" : "Receive only";
+      btn.title = `${label}: ${agent.name} ${out && inc ? "and" : out ? "→" : "←"} ${peer.name}. Click to edit.`;
       btn.append(
         createEl(this._doc, "span", "", peer.name),
-        createEl(this._doc, "span", "dir", symbol)
+        createEl(this._doc, "span", "dir", `${symbol} ${label}`)
       );
       btn.addEventListener("click", () => this._onSelectConnection(conn.id));
       list.appendChild(btn);
@@ -550,7 +551,7 @@ export class InspectorView {
 
     // Directed permission editor (two independent send toggles)
     this._body.appendChild(
-      createEl(this._doc, "div", "section-label", "Edit directed permissions")
+      createEl(this._doc, "div", "section-label", "Direction (applies when you press Apply)")
     );
     const editor = createEl(this._doc, "div", "route-editor");
 
@@ -576,6 +577,28 @@ export class InspectorView {
       }
       return label;
     };
+
+    // One-click direction presets; the checkboxes below remain for fine control.
+    const presets = createEl(this._doc, "div", "dir-presets");
+    presets.setAttribute("role", "group");
+    presets.setAttribute("aria-label", "Connection direction");
+    for (const [label, ab, ba] of [
+      [`${nameA} can send`, true, false],
+      [`${nameA} can receive`, false, true],
+      ["Both directions", true, true],
+      ["No connection", false, false],
+    ]) {
+      const btn = createEl(this._doc, "button", "", label);
+      btn.type = "button";
+      btn.disabled = conn.required;
+      btn.setAttribute("aria-pressed", String(stagedAB === ab && stagedBA === ba));
+      btn.addEventListener("click", () => {
+        if (stagedAB !== ab) this._onStageRoute(conn.agentA, conn.agentB, ab);
+        if (stagedBA !== ba) this._onStageRoute(conn.agentB, conn.agentA, ba);
+      });
+      presets.appendChild(btn);
+    }
+    editor.appendChild(presets);
 
     editor.appendChild(
       buildToggle(conn.agentA, conn.agentB, stagedAB, "toggleRouteAB")
@@ -643,15 +666,15 @@ export class InspectorView {
 
     if (this._onTestRoute) {
       this._body.appendChild(
-        createEl(this._doc, "div", "section-label", "Test permission decision")
+        createEl(this._doc, "div", "section-label", "Try it: send a test message")
       );
       const testRow = createEl(this._doc, "div", "editor-actions");
-      const testAB = createEl(this._doc, "button", "", `Send ${nameA} → ${nameB}`);
+      const testAB = createEl(this._doc, "button", "", `Test ${nameA} → ${nameB}`);
       testAB.type = "button";
       testAB.id = "testRouteABBtn";
       testAB.addEventListener("click", () => this._onTestRoute(conn.agentA, conn.agentB));
 
-      const testBA = createEl(this._doc, "button", "", `Send ${nameB} → ${nameA}`);
+      const testBA = createEl(this._doc, "button", "", `Test ${nameB} → ${nameA}`);
       testBA.type = "button";
       testBA.id = "testRouteBABtn";
       testBA.addEventListener("click", () => this._onTestRoute(conn.agentB, conn.agentA));
@@ -708,7 +731,7 @@ export class InspectorView {
         this._doc,
         "p",
         "detail-desc",
-        "Choose any two distinct agents to inspect, create, or edit their direct communication routes."
+        "Pick two agents to choose who can send messages to whom. Applying changes enforces them immediately."
       )
     );
 

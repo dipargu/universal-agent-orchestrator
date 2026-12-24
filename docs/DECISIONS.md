@@ -933,3 +933,32 @@ Tras implementar `0.8.0` ([ADR-039](#adr-039)), quedaba pendiente un fallo en `t
 - **Validación ejecutada:** `git diff --check`, `npm run build`, `npm run typecheck`, `npm test` (**255/255** pruebas en 47 suites, incluidas **8/8** en `tests/browser-edition.test.ts` y **9/9** en `tests/wsl-smoke-bridge.test.ts` verificadas en ejecuciones repetidas), `node dashboard/scripts/build-demo.mjs` y `node --test dashboard/tests/dashboard.test.js` (**21/21** pruebas en 8 suites) — **276/276** pruebas automatizadas en verde. Aceptación en Google Chrome headless bajo `/universal-agent-orchestrator/` superada en los cinco bloques (flujo de ejemplo, workspace personalizado, permisos y contexto, eficiencia consultiva y despliegue estático) con `0` errores de consola, `0` excepciones y solo 3 peticiones estáticas locales (`index.html`, `dashboard.css`, `demo-bundle.js`).
 - **Limitaciones vigentes en navegador:** proveedor determinista simulado sin inferencia LLM real; evaluación de permisos en cliente como modelo funcional de sesión (no frontera de seguridad frente a manipulación del propio navegador); `platformIsProxy` en `false` en navegador (preservado en Node.js vía `node:util/types.isProxy`); estado efímero en memoria por pestaña; hasta 8 agentes activos en el grafo; y tokens, coste, cuota, actividad humana y ahorro medido mantenidos en `Unknown`.
 - **Prerrequisitos antes de publicar:** (1) decidir y aplicar licencia open source definitiva cerrando [ADR-007](#adr-007), (2) alinear metadatos de `package.json` cuando se autorice el empaquetado/lanzamiento, y (3) revisión final, commit, push y habilitación expresa de GitHub Pages bajo `/universal-agent-orchestrator/` con autorización del propietario.
+
+<a id="adr-041"></a>
+
+## ADR-041 — Usabilidad, primera experiencia en la Edición Web Pública y metodología de desarrollo revisada (0.8.2)
+
+**24 de diciembre de 2026 · Implementada y verificada (277/277 pruebas + Chromium escritorio y pantalla reducida)**
+
+### Contexto
+
+Las pruebas manuales del propietario sobre la Edición Web Pública (`0.8.1`) confirmaron que, aunque el núcleo real en navegador funcionaba técnicamente, un visitante nuevo tenía dificultades para descubrir las acciones principales (ver resultados de tareas, editar permisos de conexión, crear y adjuntar contexto compartido, observar recomendaciones consultivas de redundancia y entender etiquetas técnicas). Asimismo, se acordó simplificar la metodología de desarrollo del MVP para priorizar el ritmo de entrega antes del 31 de diciembre de 2026.
+
+### Decisión
+
+1. **Primera experiencia guiada y descartable (`dashboard/src/web-workbench.js`):**
+   - Se presenta una barra de bienvenida no intrusiva con dos puntos de partida explícitos (*Try example workflow* y *Start from scratch*), descartable y recuperable desde el botón *Guide* de la cabecera.
+   - El recorrido interactivo guía al visitante por 5 acciones reales del motor: seleccionar un agente, crear y ejecutar una tarea, inspeccionar su resultado en el *Inspector*, editar una conexión y comprobar el permiso, y compartir contexto + duplicar una tarea para observar la recomendación de redundancia.
+2. **Jerarquía visual, divulgación progresiva y flujos simplificados (`dashboard/src/web-workbench.js`, `dashboard/src/inspector-view.js`, `dashboard/styles/dashboard.css`):**
+   - Formularios de tareas, agentes y contexto reducidos a los campos esenciales, con valores por defecto razonables y opciones técnicas agrupadas bajo secciones desplegables (`<details>`).
+   - Acciones contextuales directas desde el *Inspector* (resultado primero en tareas, botones *New task* / *Edit connections* en agentes y *View result* / *Duplicate* en la lista de tareas y en la barra de realimentación).
+   - Preajustes de dirección legibles en conexiones (*Can send*, *Can receive*, *Both directions*, *No connection*) preservando `PermissionEngine`, los selectores individuales y la vista avanzada *Permissions* (matriz).
+   - Edición versionada en línea de contexto compartido con explicación clara de accesos denegados y referencias obsoletas (*outdated*), más explicaciones en inglés sencillo de recomendaciones consultivas de redundancia sin estimar ahorros ni omitir tareas automáticamente.
+   - Ritmo de ejecución simulada ajustado (`providerDelayMs: 900`) para que las animaciones de mensajes reales sean fáciles de seguir en el grafo.
+3. **Metodología de desarrollo revisada (`AGENTS.md` y `docs/ROADMAP.md`):**
+   - Validación automatizada obligatoria tras cada implementación; auditorías independientes reservadas para hitos mayores; sin LLM Council para el MVP; versionado pre-lanzamiento flexible (`0.x.y`) según trabajo y tiempo restantes; y versión `1.0.0` reservada para la entrega final de Hack Club Clanker.
+
+### Validación
+
+- `git diff --check`, `npm run build`, `npm run typecheck`, `npm test` (`255/255`), `node dashboard/scripts/build-demo.mjs` y `node --test dashboard/tests/dashboard.test.js` (`22/22`) — **277/277** pruebas automatizadas en verde.
+- Aceptación interactiva en Google Chrome headless sobre `demo/` servido en `/universal-agent-orchestrator/` en escritorio (`1440×900`) y pantalla reducida (`760×900`): todos los flujos A–G superados (`0` fallos, `0` desbordamientos horizontales ni recortes visuales).

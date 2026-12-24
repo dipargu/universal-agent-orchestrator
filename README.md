@@ -65,7 +65,7 @@ UAO parte de la idea opuesta:
 | **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
 | **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
 | **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 / 0.8.1** | **Edición Web Pública Funcional y estabilización** en navegador (núcleo real + proveedor determinista simulado, verificada con `276/276` pruebas y Chromium bajo `/universal-agent-orchestrator/`) | **Completada y estabilizada** (pendiente licencia y publicación autorizada en Pages) |
+| **0.8.0 – 0.8.2** | **Edición Web Pública Funcional, estabilización y usabilidad** en navegador (núcleo real + proveedor determinista simulado, guía interactiva de primera visita, divulgación progresiva y preajustes de conexiones; verificada con `277/277` pruebas y Chromium en escritorio y móvil bajo `/universal-agent-orchestrator/`) | **Completada y verificada** (pendiente licencia y publicación autorizada en Pages) |
 | **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
 | **0.9** | Estabilización y preparación del lanzamiento | Planificada |
 | **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |
@@ -144,7 +144,7 @@ npm run typecheck                             # verificación estricta de tipos 
 npm test                                      # compila pruebas a dist-test/ y ejecuta node --test
 npm run control-center                        # inicia el Control Center local en loopback (modo LOCAL; LIVE deshabilitado por defecto)
 node dashboard/scripts/build-demo.mjs         # genera dashboard/src/uao-browser-core.js y demo/ de forma determinista (LF)
-node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (21 pruebas)
+node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (22 pruebas)
 ```
 
 Para previsualizar la edición web pública estática localmente (compatible con el subdirectorio `/universal-agent-orchestrator/` de GitHub Pages):

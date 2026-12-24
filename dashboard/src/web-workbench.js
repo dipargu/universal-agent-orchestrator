@@ -41,6 +41,66 @@ function buildDefaultPositions(agents) {
   return map;
 }
 
+const STATUS_LABEL = {
+  pending: "Pending",
+  queued: "Queued",
+  running: "Running",
+  succeeded: "Succeeded",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+const STATUS_HELP = {
+  pending: "Created but not started yet",
+  queued: "Waiting for you to press Run",
+  running: "The agent is working on it",
+  succeeded: "Finished with a result",
+  failed: "Finished with an error",
+  cancelled: "Stopped before it finished",
+};
+
+function statusLabel(status) {
+  return STATUS_LABEL[status] || status;
+}
+
+function shortText(text, max) {
+  const value = String(text || "");
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+// Plain-English wording for advisory efficiency decisions (never claims anything was applied).
+function explainDecision(decision, descById, ownDescription = "") {
+  const candidateDesc = decision.candidateTaskId
+    ? descById[decision.candidateTaskId]
+    : undefined;
+  const match =
+    decision.candidateTaskId && candidateDesc && candidateDesc !== ownDescription
+      ? ` ("${shortText(candidateDesc, 40)}")`
+      : "";
+  if (decision.kind === "reusable_result") {
+    return {
+      title: "Reuse recommended",
+      body: `An identical read-only task already succeeded${match}. Reusing its result would avoid repeating the work. Nothing was skipped automatically; you decide whether to run or cancel this one.`,
+    };
+  }
+  if (decision.kind === "in_flight_equivalent") {
+    return {
+      title: "Already in progress",
+      body: `An equivalent task is already running or queued${match}. Waiting for it would avoid duplicate work. Nothing was changed automatically.`,
+    };
+  }
+  if (decision.kind === "potential_duplicate") {
+    return {
+      title: "Possible duplicate",
+      body: `This looks like work that already exists${match}. Check whether it is still needed. Nothing was merged or skipped automatically.`,
+    };
+  }
+  return {
+    title: "No recommendation",
+    body: "UAO found no safe reason to reuse earlier work for this task.",
+  };
+}
+
 export class BrowserWorkbenchApp {
   /**
    * @param {{
@@ -70,6 +130,11 @@ export class BrowserWorkbenchApp {
     this._zoom = 1;
     this._feedback = { tone: "", text: "" };
     this._busyForm = false;
+    this._preferredAgent = null;
+    this._editingContextId = null;
+    this._ctxEditDraft = "";
+    this._effOpen = { metrics: false, audit: false };
+    this._tour = { kind: "welcome", hidden: false, flags: {} };
     this._inTransitById = new Map();
     this._recentConnections = new Map();
     this._connectionStats = new Map();
@@ -79,7 +144,7 @@ export class BrowserWorkbenchApp {
       providerDelayMs:
         typeof options.providerDelayMs === "number"
           ? options.providerDelayMs
-          : 360,
+          : 900,
       onTransit: (transit) => this._enqueueTransit(transit),
     });
 
@@ -164,28 +229,42 @@ export class BrowserWorkbenchApp {
       this._refs.speedControlsEl.classList.add("hidden");
     }
 
-    // Configure primary starting actions clearly in header.
-    if (this._refs.playBtn) {
-      const span = this._refs.playBtn.querySelector("span");
-      if (span) span.textContent = "Try example workflow";
-      this._refs.playBtn.title =
-        "Run the guided example through TaskEngine, PermissionEngine, SharedContextStore, and EfficiencyEngine";
-    }
-    if (this._refs.stepBtn) {
-      this._refs.stepBtn.textContent = "Start empty workspace";
-      this._refs.stepBtn.title =
-        "Clear the team to Orchestrator only and build your own agents and tasks";
-    }
-    if (this._refs.resetBtn) {
-      this._refs.resetBtn.textContent = "Reset";
-      this._refs.resetBtn.title =
-        "Reset tasks, context, and state while preserving custom communication routes";
-    }
+    // The two starting choices live in the guide; the header keeps everyday actions only.
+    this._refs.playBtn.classList.add("hidden");
+    this._refs.stepBtn.classList.add("hidden");
+    this._refs.playBtn.title =
+      "Load the example team and start the guided tour";
+    this._refs.stepBtn.title =
+      "Clear the team to the Orchestrator only and build your own agents and tasks";
+
+    this._refs.editConnectionsBtn.title =
+      "Choose who each agent can send messages to or receive them from";
+    this._refs.resetBtn.textContent = "Reset workspace";
+    this._refs.resetBtn.title =
+      "Clear tasks and shared context. Custom connections are kept.";
+
+    this._guideToggleBtn = createEl(this._doc, "button", "toggle-btn", "Guide");
+    this._guideToggleBtn.type = "button";
+    this._guideToggleBtn.id = "guideToggle";
+    this._guideToggleBtn.title = "Show or hide the getting-started guide";
+    this._guideToggleBtn.setAttribute("aria-pressed", "true");
+    this._guideToggleBtn.addEventListener("click", () => {
+      this._tour.hidden = !this._tour.hidden;
+      this._renderGuide(this.workspace.getSnapshot());
+    });
+    this._refs.editConnectionsBtn.parentNode.insertBefore(
+      this._guideToggleBtn,
+      this._refs.editConnectionsBtn
+    );
 
     const graphNote = this._root.querySelector(".graph-note");
     if (graphNote) {
       graphNote.textContent =
-        "Communication animations correspond strictly to actual TaskEngine dispatches, completions, context publishes, and PermissionEngine-authorized messages.";
+        "Select an agent or a line to inspect it. Moving dots are real messages: task hand-offs, results and context updates.";
+    }
+    const emptyActivity = this._root.querySelector("#eventList .empty");
+    if (emptyActivity) {
+      emptyActivity.textContent = "No activity yet. Run a task to see messages between agents.";
     }
   }
 
@@ -203,8 +282,8 @@ export class BrowserWorkbenchApp {
     const tabDefs = [
       { id: "tasks", label: "Tasks" },
       { id: "agents", label: "Agents" },
-      { id: "context", label: "Shared Context" },
-      { id: "efficiency", label: "Efficiency & Audit" },
+      { id: "context", label: "Shared context" },
+      { id: "efficiency", label: "Efficiency" },
     ];
     for (const def of tabDefs) {
       const btn = createEl(this._doc, "button", "", def.label);
@@ -225,7 +304,7 @@ export class BrowserWorkbenchApp {
       this._doc,
       "span",
       "small mono muted",
-      "Real TaskEngine · Simulated provider"
+      "Simulated inference"
     );
     head.append(tabsWrap, this._wbMetaEl);
     panel.appendChild(head);
@@ -235,6 +314,7 @@ export class BrowserWorkbenchApp {
     this._feedbackEl.setAttribute("role", "status");
     this._feedbackEl.setAttribute("aria-live", "polite");
     panel.appendChild(this._feedbackEl);
+    this._feedbackTextEl = null;
 
     const body = createEl(this._doc, "div", "workbench-body");
 
@@ -242,8 +322,17 @@ export class BrowserWorkbenchApp {
     this._tasksPane = createEl(this._doc, "div", "workbench-pane");
     this._tasksPane.id = "wbPane-tasks";
 
-    const taskForm = createEl(this._doc, "form", "local-task-form");
+    const taskForm = createEl(this._doc, "form", "wb-form");
     taskForm.id = "wbTaskForm";
+
+    const descField = createEl(this._doc, "label", "local-field");
+    descField.appendChild(createEl(this._doc, "span", "small muted", "Task description"));
+    this._taskDescInput = createEl(this._doc, "input");
+    this._taskDescInput.type = "text";
+    this._taskDescInput.id = "wbTaskDescription";
+    this._taskDescInput.maxLength = 500;
+    this._taskDescInput.placeholder = "e.g. Summarize the settings form requirements";
+    descField.appendChild(this._taskDescInput);
 
     const agentField = createEl(this._doc, "label", "local-field");
     agentField.appendChild(createEl(this._doc, "span", "small muted", "Agent"));
@@ -251,90 +340,80 @@ export class BrowserWorkbenchApp {
     this._taskAgentSelect.id = "wbTaskAgent";
     agentField.appendChild(this._taskAgentSelect);
 
-    const priorityField = createEl(this._doc, "label", "local-field local-field-sm");
+    this._taskCtxField = createEl(this._doc, "label", "local-field hidden");
+    this._taskCtxField.appendChild(
+      createEl(this._doc, "span", "small muted", "Attach context (optional)")
+    );
+    this._taskCtxRefSelect = createEl(this._doc, "select");
+    this._taskCtxRefSelect.id = "wbTaskContextRef";
+    this._taskCtxField.appendChild(this._taskCtxRefSelect);
+
+    const taskActions = createEl(this._doc, "div", "local-form-actions");
+    this._runTaskBtn = createEl(this._doc, "button", "primary", "Run task");
+    this._runTaskBtn.type = "submit";
+    this._runTaskBtn.id = "wbCreateAndRunBtn";
+    this._queueTaskBtn = createEl(this._doc, "button", "", "Queue for later");
+    this._queueTaskBtn.type = "button";
+    this._queueTaskBtn.id = "wbQueueTaskBtn";
+    this._queueTaskBtn.title = "Create the task without running it; press Run on the task when ready";
+    this._queueTaskBtn.addEventListener("click", () => {
+      void this._handleCreateTask(false);
+    });
+    taskActions.append(this._runTaskBtn, this._queueTaskBtn);
+
+    const taskOptions = createEl(this._doc, "details", "wb-options");
+    taskOptions.appendChild(createEl(this._doc, "summary", "", "More options"));
+    const optionsRow = createEl(this._doc, "div", "wb-options-row");
+
+    const priorityField = createEl(this._doc, "label", "local-field");
     priorityField.appendChild(createEl(this._doc, "span", "small muted", "Priority"));
     this._taskPrioritySelect = createEl(this._doc, "select");
     this._taskPrioritySelect.id = "wbTaskPriority";
-    for (const p of ["normal", "high", "low"]) {
-      const opt = createEl(this._doc, "option", "", p);
-      opt.value = p;
+    for (const [val, label] of [
+      ["normal", "Normal"],
+      ["high", "High"],
+      ["low", "Low"],
+    ]) {
+      const opt = createEl(this._doc, "option", "", label);
+      opt.value = val;
       this._taskPrioritySelect.appendChild(opt);
     }
     priorityField.appendChild(this._taskPrioritySelect);
 
-    const effectField = createEl(this._doc, "label", "local-field local-field-md");
-    effectField.appendChild(createEl(this._doc, "span", "small muted", "Work effect"));
+    const effectField = createEl(this._doc, "label", "local-field");
+    effectField.appendChild(createEl(this._doc, "span", "small muted", "Task type"));
     this._taskEffectSelect = createEl(this._doc, "select");
     this._taskEffectSelect.id = "wbTaskEffect";
     for (const [val, label] of [
-      ["pure_query", "pure_query (reusable)"],
-      ["mutates_state", "mutates_state (non-reusable)"],
+      ["pure_query", "Read-only query (result can be reused)"],
+      ["mutates_state", "Changes state (never reused)"],
     ]) {
       const opt = createEl(this._doc, "option", "", label);
       opt.value = val;
       this._taskEffectSelect.appendChild(opt);
     }
     effectField.appendChild(this._taskEffectSelect);
+    optionsRow.append(priorityField, effectField);
+    taskOptions.appendChild(optionsRow);
 
-    const ctxRefField = createEl(this._doc, "label", "local-field local-field-md");
-    ctxRefField.appendChild(createEl(this._doc, "span", "small muted", "Context ref"));
-    this._taskCtxRefSelect = createEl(this._doc, "select");
-    this._taskCtxRefSelect.id = "wbTaskContextRef";
-    ctxRefField.appendChild(this._taskCtxRefSelect);
-
-    const descField = createEl(this._doc, "label", "local-field local-field-grow");
-    descField.appendChild(createEl(this._doc, "span", "small muted", "Task description"));
-    this._taskDescInput = createEl(this._doc, "input");
-    this._taskDescInput.type = "text";
-    this._taskDescInput.id = "wbTaskDescription";
-    this._taskDescInput.maxLength = 500;
-    this._taskDescInput.placeholder =
-      "Describe a task (repeat a pure_query task to trigger redundancy detection)...";
-    descField.appendChild(this._taskDescInput);
-
-    const taskActions = createEl(this._doc, "div", "local-form-actions");
-    this._queueTaskBtn = createEl(this._doc, "button", "", "Queue task");
-    this._queueTaskBtn.type = "button";
-    this._queueTaskBtn.id = "wbQueueTaskBtn";
-    this._queueTaskBtn.addEventListener("click", () => {
-      void this._handleCreateTask(false);
-    });
-
-    this._runTaskBtn = createEl(this._doc, "button", "primary", "Create & run");
-    this._runTaskBtn.type = "submit";
-    this._runTaskBtn.id = "wbCreateAndRunBtn";
-
-    taskActions.append(this._queueTaskBtn, this._runTaskBtn);
-    taskForm.append(
-      agentField,
-      priorityField,
-      effectField,
-      ctxRefField,
-      descField,
-      taskActions
-    );
+    taskForm.append(descField, agentField, this._taskCtxField, taskActions, taskOptions);
     taskForm.addEventListener("submit", (ev) => {
       ev.preventDefault();
       void this._handleCreateTask(true);
     });
 
-    const taskHint = createEl(
-      this._doc,
-      "p",
-      "small muted workbench-hint",
-      "Simulated deterministic provider (not real LLM inference). Include [simulate:fail] to test failure transitions."
-    );
+    this._taskHintEl = createEl(this._doc, "p", "small muted workbench-hint");
 
     this._taskListEl = createEl(this._doc, "div", "local-task-list");
     this._taskListEl.id = "wbTaskList";
 
-    this._tasksPane.append(taskForm, taskHint, this._taskListEl);
+    this._tasksPane.append(taskForm, this._taskHintEl, this._taskListEl);
 
     // --- Tab 2: Agents ---
     this._agentsPane = createEl(this._doc, "div", "workbench-pane hidden");
     this._agentsPane.id = "wbPane-agents";
 
-    const agentForm = createEl(this._doc, "form", "local-task-form");
+    const agentForm = createEl(this._doc, "form", "wb-form wb-form-agent");
     agentForm.id = "wbAgentForm";
 
     const nameField = createEl(this._doc, "label", "local-field");
@@ -346,8 +425,8 @@ export class BrowserWorkbenchApp {
     this._agentNameInput.placeholder = "e.g. Security Auditor";
     nameField.appendChild(this._agentNameInput);
 
-    const roleField = createEl(this._doc, "label", "local-field local-field-grow");
-    roleField.appendChild(createEl(this._doc, "span", "small muted", "Role / specialty"));
+    const roleField = createEl(this._doc, "label", "local-field");
+    roleField.appendChild(createEl(this._doc, "span", "small muted", "Role (optional)"));
     this._agentRoleInput = createEl(this._doc, "input");
     this._agentRoleInput.type = "text";
     this._agentRoleInput.id = "wbAgentRole";
@@ -355,7 +434,17 @@ export class BrowserWorkbenchApp {
     this._agentRoleInput.placeholder = "e.g. Static security review";
     roleField.appendChild(this._agentRoleInput);
 
-    const iconField = createEl(this._doc, "label", "local-field local-field-sm");
+    const addAgentActions = createEl(this._doc, "div", "local-form-actions");
+    this._addAgentBtn = createEl(this._doc, "button", "primary", "Add agent");
+    this._addAgentBtn.type = "submit";
+    this._addAgentBtn.id = "wbAddAgentBtn";
+    addAgentActions.appendChild(this._addAgentBtn);
+
+    const agentOptions = createEl(this._doc, "details", "wb-options");
+    agentOptions.appendChild(createEl(this._doc, "summary", "", "Advanced settings"));
+    const agentOptionsRow = createEl(this._doc, "div", "wb-options-row");
+
+    const iconField = createEl(this._doc, "label", "local-field");
     iconField.appendChild(createEl(this._doc, "span", "small muted", "Icon"));
     this._agentIconSelect = createEl(this._doc, "select");
     this._agentIconSelect.id = "wbAgentIcon";
@@ -371,27 +460,25 @@ export class BrowserWorkbenchApp {
     }
     iconField.appendChild(this._agentIconSelect);
 
-    const ctxPolicyField = createEl(this._doc, "label", "local-field local-field-md");
-    ctxPolicyField.appendChild(createEl(this._doc, "span", "small muted", "Context permission"));
+    const ctxPolicyField = createEl(this._doc, "label", "local-field");
+    ctxPolicyField.appendChild(
+      createEl(this._doc, "span", "small muted", "Shared context access")
+    );
     this._agentPolicySelect = createEl(this._doc, "select");
     this._agentPolicySelect.id = "wbAgentContextPolicy";
     for (const [val, label] of [
-      ["readwrite", "Read & publish own"],
-      ["readonly", "Read-only (writes denied)"],
+      ["readwrite", "Read and publish its own"],
+      ["readonly", "Read only (publishing is denied)"],
     ]) {
       const opt = createEl(this._doc, "option", "", label);
       opt.value = val;
       this._agentPolicySelect.appendChild(opt);
     }
     ctxPolicyField.appendChild(this._agentPolicySelect);
+    agentOptionsRow.append(iconField, ctxPolicyField);
+    agentOptions.appendChild(agentOptionsRow);
 
-    const addAgentActions = createEl(this._doc, "div", "local-form-actions");
-    this._addAgentBtn = createEl(this._doc, "button", "primary", "Add agent");
-    this._addAgentBtn.type = "submit";
-    this._addAgentBtn.id = "wbAddAgentBtn";
-    addAgentActions.appendChild(this._addAgentBtn);
-
-    agentForm.append(nameField, roleField, iconField, ctxPolicyField, addAgentActions);
+    agentForm.append(nameField, roleField, addAgentActions, agentOptions);
     agentForm.addEventListener("submit", (ev) => {
       ev.preventDefault();
       this._handleAddAgent();
@@ -406,31 +493,8 @@ export class BrowserWorkbenchApp {
     this._contextPane = createEl(this._doc, "div", "workbench-pane hidden");
     this._contextPane.id = "wbPane-context";
 
-    const ctxForm = createEl(this._doc, "form", "local-task-form");
+    const ctxForm = createEl(this._doc, "form", "wb-form wb-form-context");
     ctxForm.id = "wbContextForm";
-
-    const actorField = createEl(this._doc, "label", "local-field local-field-md");
-    actorField.appendChild(createEl(this._doc, "span", "small muted", "Publish as subject"));
-    this._ctxActorSelect = createEl(this._doc, "select");
-    this._ctxActorSelect.id = "wbContextActor";
-    actorField.appendChild(this._ctxActorSelect);
-
-    const kindField = createEl(this._doc, "label", "local-field local-field-md");
-    kindField.appendChild(createEl(this._doc, "span", "small muted", "Kind"));
-    this._ctxKindSelect = createEl(this._doc, "select");
-    this._ctxKindSelect.id = "wbContextKind";
-    for (const kind of [
-      "component_contract",
-      "requirement",
-      "technical_decision",
-      "finding",
-      "constraint",
-    ]) {
-      const opt = createEl(this._doc, "option", "", kind);
-      opt.value = kind;
-      this._ctxKindSelect.appendChild(opt);
-    }
-    kindField.appendChild(this._ctxKindSelect);
 
     const titleField = createEl(this._doc, "label", "local-field");
     titleField.appendChild(createEl(this._doc, "span", "small muted", "Title"));
@@ -441,32 +505,67 @@ export class BrowserWorkbenchApp {
     this._ctxTitleInput.placeholder = "e.g. API contract";
     titleField.appendChild(this._ctxTitleInput);
 
-    const textField = createEl(this._doc, "label", "local-field local-field-grow");
+    const textField = createEl(this._doc, "label", "local-field");
     textField.appendChild(createEl(this._doc, "span", "small muted", "Content"));
     this._ctxTextInput = createEl(this._doc, "input");
     this._ctxTextInput.type = "text";
     this._ctxTextInput.id = "wbContextText";
     this._ctxTextInput.maxLength = 1000;
-    this._ctxTextInput.placeholder =
-      "Shared context value (secret patterns are rejected by core validation)...";
+    this._ctxTextInput.placeholder = "A fact, decision or requirement agents should share";
     textField.appendChild(this._ctxTextInput);
 
     const ctxActions = createEl(this._doc, "div", "local-form-actions");
-    this._publishCtxBtn = createEl(this._doc, "button", "primary", "Publish context");
+    this._publishCtxBtn = createEl(this._doc, "button", "primary", "Add context");
     this._publishCtxBtn.type = "submit";
     this._publishCtxBtn.id = "wbPublishContextBtn";
     ctxActions.appendChild(this._publishCtxBtn);
 
-    ctxForm.append(actorField, kindField, titleField, textField, ctxActions);
+    const ctxOptions = createEl(this._doc, "details", "wb-options");
+    ctxOptions.appendChild(createEl(this._doc, "summary", "", "Advanced settings"));
+    const ctxOptionsRow = createEl(this._doc, "div", "wb-options-row");
+
+    const actorField = createEl(this._doc, "label", "local-field");
+    actorField.appendChild(createEl(this._doc, "span", "small muted", "Add as"));
+    this._ctxActorSelect = createEl(this._doc, "select");
+    this._ctxActorSelect.id = "wbContextActor";
+    actorField.appendChild(this._ctxActorSelect);
+
+    const kindField = createEl(this._doc, "label", "local-field");
+    kindField.appendChild(createEl(this._doc, "span", "small muted", "Kind"));
+    this._ctxKindSelect = createEl(this._doc, "select");
+    this._ctxKindSelect.id = "wbContextKind";
+    for (const kind of [
+      "technical_decision",
+      "requirement",
+      "component_contract",
+      "finding",
+      "constraint",
+    ]) {
+      const opt = createEl(this._doc, "option", "", kind.replace(/_/g, " "));
+      opt.value = kind;
+      this._ctxKindSelect.appendChild(opt);
+    }
+    kindField.appendChild(this._ctxKindSelect);
+    ctxOptionsRow.append(actorField, kindField);
+    ctxOptions.appendChild(ctxOptionsRow);
+
+    ctxForm.append(titleField, textField, ctxActions, ctxOptions);
     ctxForm.addEventListener("submit", (ev) => {
       ev.preventDefault();
       this._handlePublishContext();
     });
 
+    const ctxHint = createEl(
+      this._doc,
+      "p",
+      "small muted workbench-hint",
+      "Shared context is versioned notes that agents can read. Attach one to a task so the task records which version it used."
+    );
+
     this._contextListEl = createEl(this._doc, "div", "workbench-grid-list");
     this._contextListEl.id = "wbContextList";
 
-    this._contextPane.append(ctxForm, this._contextListEl);
+    this._contextPane.append(ctxForm, ctxHint, this._contextListEl);
 
     // --- Tab 4: Efficiency & Audit ---
     this._efficiencyPane = createEl(this._doc, "div", "workbench-pane hidden");
@@ -485,6 +584,7 @@ export class BrowserWorkbenchApp {
     } else if (this._doc.body) {
       this._doc.body.appendChild(panel);
     }
+    this._buildGuide();
   }
 
   _initViews(options, initialSnap) {
@@ -595,7 +695,8 @@ export class BrowserWorkbenchApp {
       if (this._selection.type === "add_connection") {
         this.select("agent", "orchestrator");
       } else {
-        this.openAddConnection();
+        const seed = this._selection.type === "agent" ? this._selection.id : null;
+        this._openConnections(seed);
       }
     });
 
@@ -639,18 +740,29 @@ export class BrowserWorkbenchApp {
     });
   }
 
-  _setFeedback(text, tone = "info") {
+  // Optional `action` ({ label, run }) renders a button next to the message.
+  _setFeedback(text, tone = "info", action = null) {
     this._feedback = { text: text || "", tone };
     if (!this._feedbackEl) return;
+    this._feedbackEl.replaceChildren();
     if (!text) {
       this._feedbackEl.classList.add("hidden");
-      this._feedbackEl.textContent = "";
       this._feedbackEl.setAttribute("data-tone", "");
-    } else {
-      this._feedbackEl.classList.remove("hidden");
-      this._feedbackEl.textContent = text;
-      this._feedbackEl.setAttribute("data-tone", tone);
+      return;
     }
+    this._feedbackEl.classList.remove("hidden");
+    this._feedbackEl.setAttribute("data-tone", tone);
+    this._feedbackEl.appendChild(createEl(this._doc, "span", "wb-feedback-text", text));
+    if (action) {
+      const btn = createEl(this._doc, "button", "wb-feedback-action", action.label);
+      btn.type = "button";
+      btn.addEventListener("click", action.run);
+      this._feedbackEl.appendChild(btn);
+    }
+    const close = createEl(this._doc, "button", "btn-quiet wb-feedback-close", "Dismiss");
+    close.type = "button";
+    close.addEventListener("click", () => this._setFeedback(""));
+    this._feedbackEl.appendChild(close);
   }
 
   _enqueueTransit(transit) {
@@ -716,6 +828,19 @@ export class BrowserWorkbenchApp {
 
   select(type, id) {
     this._selection = { type, id };
+    if (type === "agent" && id !== "orchestrator") {
+      this._preferredAgent = id;
+      if (this._tour.kind === "example" && !this._tour.flags.agentSelected) {
+        this._tourMark("agentSelected");
+        if (!this._taskDescInput.value) {
+          this._taskDescInput.value = "Summarize the settings form requirements";
+        }
+      }
+    }
+    if (type === "task") {
+      const item = this.workspace.getSnapshot().tasks.find((t) => t.task.id === id);
+      if (item && item.result) this._tourMark("resultViewed");
+    }
     this._renderAll(this.workspace.getSnapshot());
   }
 
@@ -749,8 +874,12 @@ export class BrowserWorkbenchApp {
         }
       }
       this.animator.syncMessages(Array.from(this._inTransitById.values()));
+      this._tourMark("routeApplied");
       this.workspace.setDirectedRoutes(this.policyStore.exportRoutes());
-      this._setFeedback(record.summary, "good");
+      this._setFeedback(
+        `Connection updated: ${record.summary} Press a Test button below to see the permission outcome.`,
+        "good"
+      );
     }
   }
 
@@ -777,7 +906,7 @@ export class BrowserWorkbenchApp {
     this._connectionStats.clear();
     this.animator.clear();
     this._setFeedback(
-      "Running example workflow through TaskEngine, PermissionEngine, SharedContextStore, and EfficiencyEngine...",
+      "Auto-playing the demo: tasks, shared context and a duplicate run through the real core. Watch the map and Activity.",
       "info"
     );
     try {
@@ -786,7 +915,7 @@ export class BrowserWorkbenchApp {
         this._setFeedback(res.reason, "bad");
       } else {
         this._setFeedback(
-          "Example workflow complete. Inspect the queued duplicate task to cancel before run or execute anyway, or edit routes and re-run.",
+          "Demo finished. A duplicate task is queued with a reuse recommendation. You can cancel it or run it anyway.",
           "good"
         );
       }
@@ -797,35 +926,28 @@ export class BrowserWorkbenchApp {
   }
 
   startEmptyWorkspace() {
-    this._inTransitById.clear();
-    this._connectionStats.clear();
-    this._recentConnections.clear();
-    this.animator.clear();
+    this._resetTransientState();
     const snap = this.workspace.reset("empty");
     this._nodePositions = buildDefaultPositions(snap.agents);
     this._syncAgentsToViews(snap);
     this._selection = { type: "agent", id: "orchestrator" };
     this._activeWorkbenchTab = "agents";
-    this._setFeedback(
-      "Empty workspace ready. Add one or more worker agents, configure routes, and create your first task.",
-      "info"
-    );
+    this._tour = { kind: "scratch", hidden: false, flags: {} };
+    this._setFeedback("");
     this._renderAll(snap);
   }
 
   resetWorkspace() {
-    this._inTransitById.clear();
-    this._connectionStats.clear();
-    this._recentConnections.clear();
-    this.animator.clear();
+    this._resetTransientState();
+    if (this._tour.kind !== "welcome") this._tour.flags = {};
     const current = this.workspace.getSnapshot();
     const snap = this.workspace.reset(current.preset, { preserveRoutes: true });
     this._syncAgentsToViews(snap);
     this._selection = { type: "agent", id: "orchestrator" };
     this._setFeedback(
       snap.preset === "empty"
-        ? "Custom workspace reset to clean initial state (Orchestrator ready)."
-        : "Workspace tasks and context cleared. Active communication permissions were preserved.",
+        ? "Workspace reset. Only the Orchestrator remains."
+        : "Workspace reset: tasks and shared context cleared. Your connection changes were kept.",
       "info"
     );
     this._renderAll(snap);
@@ -840,11 +962,12 @@ export class BrowserWorkbenchApp {
     const ctxRefRaw = this._taskCtxRefSelect.value;
 
     if (!agentId) {
-      this._setFeedback("Add or select an active agent first.", "bad");
+      this._setFeedback("Add an agent first (Agents tab), then create a task for it.", "bad");
       return;
     }
     if (!description) {
-      this._setFeedback("Enter a task description.", "bad");
+      this._setFeedback("Describe the task first, for example \"Summarize the requirements\".", "bad");
+      if (typeof this._taskDescInput.focus === "function") this._taskDescInput.focus();
       return;
     }
 
@@ -873,32 +996,72 @@ export class BrowserWorkbenchApp {
         return;
       }
       this._taskDescInput.value = "";
-      this._selection = { type: "task", id: res.task.id };
-      if (
-        res.decision &&
-        (res.decision.kind === "reusable_result" ||
-          res.decision.kind === "potential_duplicate")
-      ) {
-        this._setFeedback(
-          `Advisory efficiency recommendation: ${res.decision.kind} (${res.decision.reason}, matches ${res.decision.candidateTaskId || "prior work"}). Nothing was skipped automatically.`,
-          "warn"
-        );
-      } else if (autoStart) {
-        const finalStatus = res.result?.status || res.task.status;
-        const tone =
-          finalStatus === "succeeded"
-            ? "good"
-            : finalStatus === "cancelled"
-              ? "warn"
-              : "bad";
-        this._setFeedback(`Task finished (${finalStatus}).`, tone);
-      } else {
-        this._setFeedback(`Task queued for ${agentId}.`, "good");
-      }
+      this._afterTaskCreated(res, autoStart, contextRefs.length > 0);
     } finally {
       this._busyForm = false;
       this._renderAll(this.workspace.getSnapshot());
     }
+  }
+
+  _isRecommendation(decision) {
+    return (
+      !!decision &&
+      (decision.kind === "reusable_result" ||
+        decision.kind === "potential_duplicate" ||
+        decision.kind === "in_flight_equivalent")
+    );
+  }
+
+  // True while a tour step still expects the visitor to open the result themselves.
+  _awaitingResultClick() {
+    return (
+      !this._tour.hidden && this._tour.kind !== "welcome" && !this._tour.flags.resultViewed
+    );
+  }
+
+  // Shared feedback and selection after a task is created, run or duplicated.
+  _afterTaskCreated(res, autoStart, hadContext, duplicate = false) {
+    const snap = this.workspace.getSnapshot();
+    const agentName =
+      snap.agents.find((a) => a.id === res.task.assignedAgentId)?.name || "the agent";
+    const label = `"${shortText(res.task.description, 40)}"`;
+    const taskId = res.task.id;
+    const finalStatus = res.result?.status || res.task.status;
+    const advisory = this._isRecommendation(res.decision);
+
+    if (hadContext) this._tourMark("ctxAttached");
+    if (advisory) this._tourMark("redundancy");
+    if (autoStart && res.result) this._tourMark("taskRun");
+
+    if (advisory || !this._awaitingResultClick()) {
+      this._selection = { type: "task", id: taskId };
+    }
+
+    let text;
+    let tone;
+    let action;
+    if (autoStart && res.result) {
+      text = `${label} ${finalStatus} on ${agentName}.`;
+      tone = finalStatus === "succeeded" ? "good" : finalStatus === "cancelled" ? "warn" : "bad";
+      action = {
+        label: finalStatus === "failed" ? "View error" : "View result",
+        run: () => this._openTaskResult(taskId),
+      };
+    } else {
+      text = duplicate
+        ? `Duplicate of ${label} queued for ${agentName}.`
+        : `Queued ${label} for ${agentName}. Press Run on the task when you are ready.`;
+      tone = "good";
+      action = { label: "Run now", run: () => void this._handleStartTask(taskId) };
+    }
+    if (advisory) {
+      const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
+      const exp = explainDecision(res.decision, descById, res.task.description);
+      text += ` ${exp.title}: ${exp.body}`;
+      tone = "warn";
+      action = { label: "See recommendation", run: () => this._openTaskResult(taskId) };
+    }
+    this._setFeedback(text, tone, action);
   }
 
   async _handleStartTask(taskId) {
@@ -910,11 +1073,15 @@ export class BrowserWorkbenchApp {
       if (!res.ok) {
         this._setFeedback(res.reason, "bad");
       } else {
-        this._selection = { type: "task", id: taskId };
-        this._setFeedback(
-          `Task ${taskId.slice(0, 8)} finished with status "${res.result.status}".`,
-          res.result.status === "succeeded" ? "good" : "warn"
-        );
+        this._tourMark("taskRun");
+        const status = res.result.status;
+        this._setFeedback(`Task ${status}.`, status === "succeeded" ? "good" : "warn", {
+          label: "View result",
+          run: () => this._openTaskResult(taskId),
+        });
+        if (!this._awaitingResultClick()) {
+          this._selection = { type: "task", id: taskId };
+        }
       }
     } finally {
       this._busyForm = false;
@@ -928,44 +1095,60 @@ export class BrowserWorkbenchApp {
       this._setFeedback(res.reason, "bad");
       return;
     }
-    this._setFeedback(`Task ${taskId.slice(0, 8)} cancelled.`, "warn");
+    this._setFeedback("Task cancelled. It will not run, and its history is kept.", "warn");
   }
 
-  _handleCloneTask(taskView) {
-    this._activeWorkbenchTab = "tasks";
-    if (taskView.task.assignedAgentId) {
-      this._taskAgentSelect.value = taskView.task.assignedAgentId;
+  async _handleDuplicateTask(taskView) {
+    if (this._busyForm) return;
+    const task = taskView.task;
+    const eq = task.metadata && task.metadata.equivalence;
+    const contextRefs = (taskView.contextRefs || []).map((r) => ({
+      scopeId: r.scopeId,
+      contextId: r.contextId,
+      version: r.version,
+    }));
+    this._busyForm = true;
+    try {
+      const res = await this.workspace.createTask({
+        description: task.description,
+        agentId: task.assignedAgentId,
+        priority: task.priority || "normal",
+        workEffect: eq && eq.taskType === "workspace-mutation" ? "mutates_state" : "pure_query",
+        contextRefs,
+        autoStart: false,
+      });
+      if (!res.ok) {
+        this._setFeedback(res.reason, "bad");
+        return;
+      }
+      this._activeWorkbenchTab = "tasks";
+      this._afterTaskCreated(res, false, false, true);
+      this._selection = { type: "task", id: res.task.id };
+      if (!this._isRecommendation(res.decision)) {
+        this._setFeedback(
+          "Duplicate queued. UAO made no reuse recommendation for it (for example, tasks that change state are never reused).",
+          "info",
+          { label: "Run now", run: () => void this._handleStartTask(res.task.id) }
+        );
+      }
+    } finally {
+      this._busyForm = false;
+      this._renderAll(this.workspace.getSnapshot());
     }
-    this._taskPrioritySelect.value = taskView.task.priority || "normal";
-    const eq = taskView.task.metadata && taskView.task.metadata.equivalence;
-    this._taskEffectSelect.value =
-      eq && eq.taskType === "workspace-mutation" ? "mutates_state" : "pure_query";
-    if (taskView.contextRefs && taskView.contextRefs.length > 0) {
-      const ref = taskView.contextRefs[0];
-      this._taskCtxRefSelect.value = `${ref.scopeId}|${ref.contextId}|${ref.version}`;
-    } else {
-      this._taskCtxRefSelect.value = "";
-    }
-    this._taskDescInput.value = taskView.task.description;
-    this._setFeedback(
-      "Task form pre-filled with identical parameters. Click Queue task to observe advisory redundancy detection.",
-      "info"
-    );
-    this._renderWorkbench(this.workspace.getSnapshot());
   }
 
   _handleAddAgent() {
     const name = this._agentNameInput.value.trim();
-    const specialty = this._agentRoleInput.value.trim();
+    const specialty = this._agentRoleInput.value.trim() || "Custom agent";
     const icon = this._agentIconSelect.value || "code";
     const contextWriteAllowed = this._agentPolicySelect.value !== "readonly";
 
-    const res = this.workspace.addAgent({
-      name,
-      specialty,
-      icon,
-      contextWriteAllowed,
-    });
+    if (!name) {
+      this._setFeedback("Give the agent a name, for example \"Security Auditor\".", "bad");
+      if (typeof this._agentNameInput.focus === "function") this._agentNameInput.focus();
+      return;
+    }
+    const res = this.workspace.addAgent({ name, specialty, icon, contextWriteAllowed });
     if (!res.ok) {
       this._setFeedback(res.reason, "bad");
       return;
@@ -973,13 +1156,17 @@ export class BrowserWorkbenchApp {
     this._agentNameInput.value = "";
     this._agentRoleInput.value = "";
     this._selection = { type: "agent", id: res.agent.id };
+    this._tourMark("agentAdded");
     this._setFeedback(
-      `Registered worker "${res.agent.name}" in TaskEngine with orchestrator control channels.`,
-      "good"
+      `Added "${res.agent.name}". It can already exchange messages with the Orchestrator.`,
+      "good",
+      { label: "Create a task for it", run: () => this._openNewTask(res.agent.id) }
     );
   }
 
   _handleRemoveAgent(agentId) {
+    const snap = this.workspace.getSnapshot();
+    const name = snap.agents.find((a) => a.id === agentId)?.name || agentId;
     const res = this.workspace.removeAgent(agentId);
     if (!res.ok) {
       this._setFeedback(res.reason, "bad");
@@ -987,23 +1174,37 @@ export class BrowserWorkbenchApp {
     }
     this._setFeedback(
       res.cancelledTaskIds.length > 0
-        ? `Removed agent "${agentId}" and cancelled ${res.cancelledTaskIds.length} queued task(s).`
-        : `Removed agent "${agentId}" from active workspace.`,
+        ? `Removed "${name}" and cancelled ${res.cancelledTaskIds.length} queued task(s).`
+        : `Removed "${name}".`,
       "warn"
     );
   }
 
   _handleTestRoute(from, to) {
+    const snap = this.workspace.getSnapshot();
+    const nameOf = (id) => snap.agents.find((a) => a.id === id)?.name || id;
     const res = this.workspace.sendAgentMessage({
       from,
       to,
       text: `Policy-checked test handoff (${from} → ${to}).`,
     });
     if (!res.ok) {
-      this._setFeedback(res.reason, "bad");
+      if (/denied/i.test(res.reason)) {
+        const conn = this.policyStore.getConnectionForPair(from, to);
+        this._setFeedback(
+          `Denied: ${nameOf(from)} is not allowed to send to ${nameOf(to)}. Choose "${nameOf(from)} can send" or "Both directions" on the connection, then Apply.`,
+          "bad",
+          {
+            label: "Edit connection",
+            run: () => (conn ? this.select("connection", conn.id) : this.openAddConnection(from)),
+          }
+        );
+      } else {
+        this._setFeedback(res.reason, "bad");
+      }
     } else {
       this._setFeedback(
-        `Delivered ${from} → ${to} (${res.decision.reasonCode}).`,
+        `Allowed: ${nameOf(from)} → ${nameOf(to)} was delivered (${res.decision.reasonCode}).`,
         "good"
       );
     }
@@ -1016,43 +1217,54 @@ export class BrowserWorkbenchApp {
     const title = this._ctxTitleInput.value.trim();
     const text = this._ctxTextInput.value.trim();
 
-    const res = this.workspace.publishContext({
-      actorAgentId,
-      kind,
-      title,
-      text,
-    });
+    const res = this.workspace.publishContext({ actorAgentId, kind, title, text });
     if (!res.ok) {
-      this._setFeedback(res.reason, res.denied ? "bad" : "warn");
+      if (res.denied) {
+        const name =
+          this.workspace.getSnapshot().agents.find((a) => a.id === actorAgentId)?.name ||
+          "That publisher";
+        this._setFeedback(
+          `Denied: ${name} has read-only access to shared context, so it cannot add or change entries. Pick "You (operator)" under Advanced settings, or use an agent with publish access.`,
+          "bad"
+        );
+      } else {
+        this._setFeedback(res.reason, "warn");
+      }
       return;
     }
     this._ctxTitleInput.value = "";
     this._ctxTextInput.value = "";
     this._setFeedback(
-      `Published shared context "${res.record.title}" (${res.record.scopeId}/${res.record.id} v${res.record.version}).`,
-      "good"
+      `Added context "${res.record.title}" (v${res.record.version}). Attach it to a task to share it.`,
+      "good",
+      {
+        label: "Use in task",
+        run: () =>
+          this._openNewTask(null, `${res.record.scopeId}|${res.record.id}|${res.record.version}`),
+      }
     );
   }
 
-  _handleUpdateContext(ctxView) {
-    const nextVersion = ctxView.current.version + 1;
-    const baseText =
-      ctxView.current.content.kind === "text"
-        ? ctxView.current.content.text
-        : "";
+  _handleUpdateContext(ctxView, text) {
+    const nextText = (text || "").trim();
+    if (!nextText) {
+      this._setFeedback("Context content cannot be empty.", "bad");
+      return;
+    }
     const res = this.workspace.updateContext({
       scopeId: ctxView.current.scopeId,
       contextId: ctxView.current.id,
       expectedVersion: ctxView.current.version,
-      title: `${ctxView.current.title.replace(/\s*\(v\d+\)$/, "")} (v${nextVersion})`,
-      text: `${baseText} [Revised in v${nextVersion}]`,
+      title: ctxView.current.title,
+      text: nextText,
     });
     if (!res.ok) {
       this._setFeedback(res.reason, "bad");
       return;
     }
+    this._editingContextId = null;
     this._setFeedback(
-      `Updated ${res.record.id} to v${res.record.version}. Existing task references to older versions are now marked stale.`,
+      `Saved "${res.record.title}" as v${res.record.version}. Tasks attached to an older version are now marked outdated.`,
       "good"
     );
   }
@@ -1069,9 +1281,225 @@ export class BrowserWorkbenchApp {
       return;
     }
     this._setFeedback(
-      `Invalidated ${ctxView.current.id}. Referencing tasks are flagged stale and further updates are blocked.`,
+      `Invalidated "${ctxView.current.title}". It can no longer be attached or edited, and tasks using it are flagged.`,
       "warn"
     );
+  }
+
+  // --- Navigation helpers ---
+
+  _revealInspector() {
+    const el = this._root.querySelector(".inspector");
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+
+  _openTaskResult(taskId) {
+    this._activeWorkbenchTab = "tasks";
+    this.select("task", taskId);
+    this._revealInspector();
+  }
+
+  _openNewTask(agentId, ctxValue = null) {
+    this._activeWorkbenchTab = "tasks";
+    if (agentId) {
+      this._preferredAgent = agentId;
+      this._selection = { type: "agent", id: agentId };
+    }
+    this._renderAll(this.workspace.getSnapshot());
+    if (ctxValue) this._taskCtxRefSelect.value = ctxValue;
+    if (typeof this._taskDescInput.focus === "function") this._taskDescInput.focus();
+    const panel = this._root.querySelector("#webWorkbenchPanel");
+    if (panel && typeof panel.scrollIntoView === "function") {
+      panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+
+  _openConnections(agentId) {
+    this.openAddConnection(agentId);
+    this._revealInspector();
+  }
+
+  // --- Guided tour ---
+
+  _tourSteps() {
+    const f = this._tour.flags;
+    if (this._tour.kind === "scratch") {
+      return [
+        { done: !!f.agentAdded, label: "Add an agent", hint: "Type a name in the Agents tab and press Add agent." },
+        { done: !!f.taskRun, label: "Run a task", hint: "Open the Tasks tab, describe a task and press Run task." },
+        { done: !!f.resultViewed, label: "Open the result", hint: "Press View result in the message bar or on the task row." },
+        { done: !!f.routeApplied, label: "Change a connection", hint: "Select an agent, press Edit connections, pick a direction and Apply." },
+      ];
+    }
+    return [
+      { done: !!f.agentSelected, label: "Select an agent", hint: "Click an agent in the map, for example Frontend." },
+      { done: !!f.taskRun, label: "Run a task", hint: "Press Run task. The description is prefilled and the selected agent is chosen for you." },
+      { done: !!f.resultViewed, label: "Open the result", hint: "Press View result in the message bar or on the task row. The output opens in the Inspector." },
+      { done: !!f.routeApplied, label: "Change a connection", hint: "Press Edit connections, pick a direction, Apply, then press a Send test button." },
+      {
+        done: !!(f.ctxAttached && f.redundancy),
+        label: "Share context, then duplicate",
+        hint: !f.ctxAttached
+          ? "Open the Shared context tab, add context, press Use in task and run it."
+          : "Press Duplicate on a finished task to see the redundancy recommendation.",
+      },
+    ];
+  }
+
+  _tourMark(flag) {
+    if (this._tour.kind === "welcome") return;
+    this._tour.flags[flag] = true;
+  }
+
+  _buildGuide() {
+    this._guideEl = createEl(this._doc, "section", "guide");
+    this._guideEl.id = "uaoGuide";
+    this._guideEl.setAttribute("aria-label", "Getting started guide");
+    const anchor = this._root.querySelector("#webWorkbenchPanel");
+    if (this._refs.mainEl && anchor) this._refs.mainEl.insertBefore(this._guideEl, anchor);
+  }
+
+  _renderGuide(snap) {
+    const el = this._guideEl;
+    if (!el) return;
+    el.replaceChildren();
+    el.classList.toggle("hidden", this._tour.hidden);
+    if (this._guideToggleBtn) {
+      this._guideToggleBtn.setAttribute("aria-pressed", String(!this._tour.hidden));
+    }
+    if (this._tour.hidden) return;
+
+    const mkBtn = (label, cls, id, handler, title) => {
+      const b = createEl(this._doc, "button", cls, label);
+      b.type = "button";
+      if (id) b.id = id;
+      if (title) b.title = title;
+      b.addEventListener("click", handler);
+      return b;
+    };
+    const hideBtn = mkBtn(
+      "Hide guide",
+      "btn-quiet",
+      "guideCloseBtn",
+      () => {
+        this._tour.hidden = true;
+        this._renderGuide(this.workspace.getSnapshot());
+      },
+      "Hide this guide. Reopen it with the Guide button."
+    );
+
+    if (this._tour.kind === "welcome") {
+      const text = createEl(this._doc, "div", "guide-text");
+      text.append(
+        createEl(this._doc, "strong", "", "New to UAO? Pick a starting point."),
+        createEl(
+          this._doc,
+          "span",
+          "muted",
+          "Agents exchange messages under explicit permissions and share versioned context. It runs in your browser; model output is simulated."
+        )
+      );
+      const actions = createEl(this._doc, "div", "guide-actions");
+      actions.append(
+        mkBtn(
+          "Try example workflow",
+          "primary",
+          "guideExampleBtn",
+          () => this.startExampleTour(),
+          "Load a ready-made team and follow a short guided tour"
+        ),
+        mkBtn(
+          "Start from scratch",
+          "",
+          "guideScratchBtn",
+          () => this.startEmptyWorkspace(),
+          "Begin with only the Orchestrator and add your own agents"
+        ),
+        hideBtn
+      );
+      el.append(text, actions);
+      return;
+    }
+
+    const steps = this._tourSteps();
+    const doneCount = steps.filter((s) => s.done).length;
+    const current = steps.find((s) => !s.done);
+
+    const head = createEl(this._doc, "div", "guide-head");
+    head.append(
+      createEl(
+        this._doc,
+        "strong",
+        "",
+        this._tour.kind === "example" ? "Example tour" : "Getting started"
+      ),
+      createEl(this._doc, "span", "small mono muted", `${doneCount} of ${steps.length} done`)
+    );
+    const headActions = createEl(this._doc, "div", "guide-actions");
+    if (this._tour.kind === "example") {
+      const auto = mkBtn(
+        "Auto-play demo",
+        "",
+        "guideAutoplayBtn",
+        () => void this.runExampleWorkflow(),
+        "Run a scripted sequence of tasks and context changes through the real core"
+      );
+      auto.disabled = this._busyForm || snap.exampleRunning;
+      headActions.appendChild(auto);
+    }
+    headActions.append(
+      mkBtn(
+        "Change start",
+        "btn-quiet",
+        "guideRestartBtn",
+        () => {
+          this._tour = { kind: "welcome", hidden: false, flags: {} };
+          this._renderGuide(this.workspace.getSnapshot());
+        },
+        "Go back to the starting choices"
+      ),
+      hideBtn
+    );
+    head.appendChild(headActions);
+
+    const list = createEl(this._doc, "ol", "guide-steps");
+    for (const s of steps) {
+      const li = createEl(this._doc, "li", s.done ? "done" : s === current ? "current" : "", s.label);
+      if (s === current) li.setAttribute("aria-current", "step");
+      list.appendChild(li);
+    }
+    const hint = createEl(
+      this._doc,
+      "p",
+      "guide-hint small",
+      current
+        ? current.hint
+        : "Tour complete. Permissions, task lifecycle and context are enforced by the real core; only model output is simulated."
+    );
+    el.append(head, list, hint);
+  }
+
+  startExampleTour() {
+    this._resetTransientState();
+    const snap = this.workspace.reset("example");
+    this._nodePositions = buildDefaultPositions(snap.agents);
+    this._syncAgentsToViews(snap);
+    this._selection = { type: "agent", id: "orchestrator" };
+    this._activeWorkbenchTab = "tasks";
+    this._tour = { kind: "example", hidden: false, flags: {} };
+    this._taskDescInput.value = "";
+    this._setFeedback("");
+    this._renderAll(snap);
+  }
+
+  _resetTransientState() {
+    this._inTransitById.clear();
+    this._connectionStats.clear();
+    this._recentConnections.clear();
+    this.animator.clear();
+    this._editingContextId = null;
   }
 
   _syncZoomLabel() {
@@ -1100,6 +1528,7 @@ export class BrowserWorkbenchApp {
 
   _renderAll(snap) {
     this._renderHeader(snap);
+    this._renderGuide(snap);
     this._renderWorkbench(snap);
     this._renderGraph(snap);
     this._renderInspector(snap);
@@ -1115,7 +1544,7 @@ export class BrowserWorkbenchApp {
     this._refs.modeLabel.textContent = "Browser engine · Simulated";
 
     this._refs.runObjective.textContent =
-      "In-browser TaskEngine, PermissionEngine & SharedContext";
+      "Real UAO core in your browser · simulated model output";
     this._refs.runLabel.textContent = `${snap.executionState.busy ? "Running" : "Idle"} · ${snap.tasks.length} task${snap.tasks.length === 1 ? "" : "s"} · ${snap.agents.length} agent${snap.agents.length === 1 ? "" : "s"}`;
 
     this._refs.playBtn.disabled = this._busyForm || snap.exampleRunning;
@@ -1138,7 +1567,7 @@ export class BrowserWorkbenchApp {
     );
 
     const eff = snap.efficiencySummary;
-    this._wbMetaEl.textContent = `Slot: ${snap.executionState.phase} · ${eff.executed} executed · ${eff.pending} queued · ${snap.contexts.length} context`;
+    this._wbMetaEl.textContent = `Simulated inference · ${snap.executionState.busy ? "task running" : "idle"} · ${eff.executed} run · ${eff.pending} queued`;
 
     this._renderTasksTab(snap);
     this._renderAgentsTab(snap);
@@ -1147,13 +1576,14 @@ export class BrowserWorkbenchApp {
   }
 
   _renderTasksTab(snap) {
-    // Sync agent selector while preserving current selection.
-    const prevAgent = this._taskAgentSelect.value;
+    // Sync agent selector while preserving the current choice (or the agent the visitor just picked).
+    const prevAgent = this._preferredAgent || this._taskAgentSelect.value;
+    this._preferredAgent = null;
     this._taskAgentSelect.replaceChildren();
     const workers = snap.agents.filter((a) => a.id !== "orchestrator");
     const selectable = workers.length > 0 ? workers : snap.agents;
     for (const ag of selectable) {
-      const opt = createEl(this._doc, "option", "", `${ag.name} (${ag.role})`);
+      const opt = createEl(this._doc, "option", "", `${ag.name} — ${ag.role}`);
       opt.value = ag.id;
       this._taskAgentSelect.appendChild(opt);
     }
@@ -1163,7 +1593,7 @@ export class BrowserWorkbenchApp {
       this._taskAgentSelect.value = selectable[0].id;
     }
 
-    // Sync active context reference selector.
+    // Sync context attachment selector; older versions stay selectable but are labelled.
     const prevCtx = this._taskCtxRefSelect.value;
     this._taskCtxRefSelect.replaceChildren();
     const noneOpt = createEl(this._doc, "option", "", "None");
@@ -1175,21 +1605,37 @@ export class BrowserWorkbenchApp {
       for (const ver of ctx.history) {
         const val = `${ver.scopeId}|${ver.id}|${ver.version}`;
         activeCtxValues.add(val);
+        const outdated = ver.version !== ctx.current.version;
         const opt = createEl(
           this._doc,
           "option",
           "",
-          `${ver.id} v${ver.version} (${ver.status})`
+          `${ver.title} (v${ver.version}${outdated ? ", outdated" : ""})`
         );
         opt.value = val;
         this._taskCtxRefSelect.appendChild(opt);
       }
     }
     this._taskCtxRefSelect.value = activeCtxValues.has(prevCtx) ? prevCtx : "";
+    this._taskCtxField.classList.toggle("hidden", activeCtxValues.size <= 1);
 
     const disableSubmit = this._busyForm || snap.exampleRunning;
+    const engineBusy = snap.executionState.busy;
     this._queueTaskBtn.disabled = disableSubmit;
-    this._runTaskBtn.disabled = disableSubmit || snap.executionState.busy;
+    this._runTaskBtn.disabled = disableSubmit || engineBusy;
+    this._runTaskBtn.title = engineBusy
+      ? "Another task is running. Wait for it to finish, cancel it, or queue this one."
+      : "Create the task and run it now";
+
+    let hint =
+      "Inference is simulated (no real model). Add [simulate:fail] to a description to see a failed task.";
+    if (engineBusy) {
+      hint = "A task is running. Run is available when it finishes; you can queue tasks meanwhile.";
+    } else if (workers.length === 0) {
+      hint =
+        "No agents yet, so tasks go to the Orchestrator. Open the Agents tab to add one.";
+    }
+    this._taskHintEl.textContent = hint;
 
     this._taskListEl.replaceChildren();
     if (snap.tasks.length === 0) {
@@ -1198,7 +1644,7 @@ export class BrowserWorkbenchApp {
           this._doc,
           "div",
           "empty",
-          "No tasks yet. Click Try example workflow above, or create a task in the form."
+          "No tasks yet. Describe a task above and press Run task."
         )
       );
       return;
@@ -1211,12 +1657,14 @@ export class BrowserWorkbenchApp {
       const { task, telemetry, efficiencyDecision, contextRefs } = item;
       const row = createEl(this._doc, "div", "local-task-row");
       row.setAttribute("data-task-id", task.id);
+      row.setAttribute("data-status", task.status);
       if (this._selection.type === "task" && this._selection.id === task.id) {
         row.classList.add("selected");
       }
 
       const selectBtn = createEl(this._doc, "button", "local-task-select");
       selectBtn.type = "button";
+      selectBtn.title = "Show details in the Inspector";
       selectBtn.addEventListener("click", () => this.select("task", task.id));
 
       const titleWrap = createEl(this._doc, "div", "local-task-title");
@@ -1224,8 +1672,9 @@ export class BrowserWorkbenchApp {
         this._doc,
         "span",
         `task-status-badge mono status-${task.status}`,
-        task.status
+        statusLabel(task.status)
       );
+      badge.title = STATUS_HELP[task.status] || "";
       const desc = createEl(this._doc, "span", "local-task-desc", task.description);
       titleWrap.append(badge, desc);
 
@@ -1234,67 +1683,72 @@ export class BrowserWorkbenchApp {
         (efficiencyDecision.kind === "reusable_result" ||
           efficiencyDecision.kind === "potential_duplicate")
       ) {
-        titleWrap.appendChild(
-          createEl(
-            this._doc,
-            "span",
-            "wb-badge-reuse mono",
-            efficiencyDecision.kind === "reusable_result"
-              ? "Reuse recommended (advisory)"
-              : "Potential duplicate"
-          )
+        const tag = createEl(
+          this._doc,
+          "span",
+          "wb-badge-reuse mono",
+          efficiencyDecision.kind === "reusable_result"
+            ? "Reuse recommended"
+            : "Possible duplicate"
         );
+        tag.title = "Advisory only. Nothing was skipped automatically.";
+        titleWrap.appendChild(tag);
       }
 
       if (contextRefs.some((r) => r.stale)) {
-        titleWrap.appendChild(
-          createEl(this._doc, "span", "wb-badge-stale mono", "Stale context ref")
-        );
+        const tag = createEl(this._doc, "span", "wb-badge-stale mono", "Outdated context");
+        tag.title = "The context attached to this task has a newer version.";
+        titleWrap.appendChild(tag);
       }
 
-      const metaWrap = createEl(this._doc, "div", "local-task-meta small mono muted");
-      metaWrap.appendChild(
-        createEl(
-          this._doc,
-          "span",
-          "",
-          agentNames[task.assignedAgentId] || task.assignedAgentId || "unassigned"
-        )
-      );
-      metaWrap.appendChild(createEl(this._doc, "span", "", task.priority));
-      metaWrap.appendChild(
-        createEl(
-          this._doc,
-          "span",
-          "",
-          telemetry ? formatDurationMs(telemetry.executionMs) : "—"
-        )
+      const metaParts = [
+        agentNames[task.assignedAgentId] || task.assignedAgentId || "Unassigned",
+      ];
+      if (task.priority && task.priority !== "normal") metaParts.push(`${task.priority} priority`);
+      if (telemetry) metaParts.push(formatDurationMs(telemetry.executionMs));
+      const metaWrap = createEl(
+        this._doc,
+        "div",
+        "local-task-meta small mono muted",
+        metaParts.join(" · ")
       );
 
       selectBtn.append(titleWrap, metaWrap);
 
       const actions = createEl(this._doc, "div", "local-task-actions");
+      const addAction = (label, cls, handler, opts = {}) => {
+        const btn = createEl(this._doc, "button", cls, label);
+        btn.type = "button";
+        if (opts.title) btn.title = opts.title;
+        if (opts.disabled) btn.disabled = true;
+        btn.addEventListener("click", handler);
+        actions.appendChild(btn);
+      };
+
       if (task.status === "queued") {
-        const startBtn = createEl(this._doc, "button", "primary", "Run");
-        startBtn.type = "button";
-        startBtn.disabled = this._busyForm || snap.executionState.busy;
-        startBtn.addEventListener("click", () => {
-          void this._handleStartTask(task.id);
+        addAction("Run", "primary", () => void this._handleStartTask(task.id), {
+          disabled: this._busyForm || snap.executionState.busy,
+          title: snap.executionState.busy
+            ? "Another task is running. Wait for it to finish or cancel it."
+            : "Run this queued task",
         });
-        actions.appendChild(startBtn);
       }
       if (task.status === "queued" || task.status === "running" || task.status === "pending") {
-        const cancelBtn = createEl(this._doc, "button", "btn-danger", "Cancel");
-        cancelBtn.type = "button";
-        cancelBtn.addEventListener("click", () => this._handleCancelTask(task.id));
-        actions.appendChild(cancelBtn);
+        addAction("Cancel", "btn-danger", () => this._handleCancelTask(task.id), {
+          title: "Stop this task before it completes",
+        });
+      }
+      if (task.status === "succeeded" || task.status === "failed") {
+        addAction(
+          "View result",
+          task.status === "succeeded" ? "" : "btn-danger",
+          () => this._openTaskResult(task.id)
+        );
       }
       if (task.status === "succeeded") {
-        const cloneBtn = createEl(this._doc, "button", "", "Clone");
-        cloneBtn.type = "button";
-        cloneBtn.title = "Pre-fill form with identical task to test redundancy detection";
-        cloneBtn.addEventListener("click", () => this._handleCloneTask(item));
-        actions.appendChild(cloneBtn);
+        addAction("Duplicate", "", () => void this._handleDuplicateTask(item), {
+          title: "Queue an identical task and see UAO's redundancy recommendation",
+        });
       }
 
       row.append(selectBtn, actions);
@@ -1307,44 +1761,54 @@ export class BrowserWorkbenchApp {
     for (const ag of snap.agents) {
       const card = createEl(this._doc, "div", "workbench-card");
       card.setAttribute("data-agent-card", ag.id);
+      if (this._selection.type === "agent" && this._selection.id === ag.id) {
+        card.classList.add("selected");
+      }
 
-      const top = createEl(this._doc, "div", "workbench-card-head");
-      const title = createEl(this._doc, "strong", "", ag.name);
       const st = snap.agentStatuses[ag.id] || "Ready";
-      const statusBadge = createEl(
-        this._doc,
-        "span",
-        `small mono status-text-${st.toLowerCase()}`,
-        st
+      const top = createEl(this._doc, "div", "workbench-card-head");
+      const title = createEl(this._doc, "button", "wb-card-title-btn", ag.name);
+      title.type = "button";
+      title.title = "Select this agent";
+      title.addEventListener("click", () => this.select("agent", ag.id));
+      top.append(
+        title,
+        createEl(this._doc, "span", `small mono status-text-${st.toLowerCase()}`, st)
       );
-      top.append(title, statusBadge);
 
       const sub = createEl(this._doc, "p", "small muted", ag.role);
       const policyLine = createEl(
         this._doc,
         "p",
-        "small mono muted",
+        "small muted",
         ag.contextWriteAllowed
-          ? "Context: read & publish own"
-          : "Context: read-only (writes denied)"
+          ? "Shared context: can read and publish its own"
+          : "Shared context: read only"
       );
 
       const rowActions = createEl(this._doc, "div", "local-task-actions");
-      const inspectBtn = createEl(this._doc, "button", "", "Inspect");
-      inspectBtn.type = "button";
-      inspectBtn.addEventListener("click", () => this.select("agent", ag.id));
-      rowActions.appendChild(inspectBtn);
+      const taskBtn = createEl(this._doc, "button", "primary", "New task");
+      taskBtn.type = "button";
+      taskBtn.title = `Create a task for ${ag.name}`;
+      taskBtn.addEventListener("click", () => this._openNewTask(ag.id));
+      const connBtn = createEl(this._doc, "button", "", "Connections");
+      connBtn.type = "button";
+      connBtn.title = `Edit who ${ag.name} can send to and receive from`;
+      connBtn.addEventListener("click", () => this._openConnections(ag.id));
+      rowActions.append(taskBtn, connBtn);
 
       if (ag.removable) {
         const removeBtn = createEl(this._doc, "button", "btn-danger", "Remove");
         removeBtn.type = "button";
         removeBtn.disabled = st === "Working";
+        removeBtn.title =
+          st === "Working"
+            ? "Cancel the running task before removing this agent"
+            : `Remove ${ag.name}`;
         removeBtn.addEventListener("click", () => this._handleRemoveAgent(ag.id));
         rowActions.appendChild(removeBtn);
       } else {
-        rowActions.appendChild(
-          createEl(this._doc, "span", "tag-required", "Required")
-        );
+        rowActions.appendChild(createEl(this._doc, "span", "tag-required", "Required"));
       }
 
       card.append(top, sub, policyLine, rowActions);
@@ -1355,18 +1819,17 @@ export class BrowserWorkbenchApp {
   _renderContextTab(snap) {
     const prevActor = this._ctxActorSelect.value;
     this._ctxActorSelect.replaceChildren();
-    const opOpt = createEl(this._doc, "option", "", "operator:workspace (full)");
+    const opOpt = createEl(this._doc, "option", "", "You (operator)");
     opOpt.value = "operator";
     this._ctxActorSelect.appendChild(opOpt);
     const validActors = new Set(["operator"]);
     for (const ag of snap.agents) {
       validActors.add(ag.id);
-      const suffix = ag.contextWriteAllowed ? "read/write" : "read-only — denied";
       const opt = createEl(
         this._doc,
         "option",
         "",
-        `agent:${ag.id} (${suffix})`
+        ag.contextWriteAllowed ? ag.name : `${ag.name} (read only, will be denied)`
       );
       opt.value = ag.id;
       this._ctxActorSelect.appendChild(opt);
@@ -1380,7 +1843,7 @@ export class BrowserWorkbenchApp {
           this._doc,
           "div",
           "empty",
-          "No shared context entries yet. Publish a specification above or run the example workflow."
+          "No shared context yet. Add a title and content above, then attach it to a task."
         )
       );
       return;
@@ -1398,46 +1861,155 @@ export class BrowserWorkbenchApp {
           this._doc,
           "span",
           `task-status-badge mono ${rec.status === "active" ? "status-succeeded" : "status-cancelled"}`,
-          `v${rec.version} · ${rec.status}`
+          rec.status === "active" ? `v${rec.version}` : `v${rec.version} · invalidated`
         )
       );
 
-      const meta = createEl(
+      const users = snap.tasks.filter((t) =>
+        t.contextRefs.some((r) => r.contextId === rec.id)
+      );
+      const outdated = users.filter((t) =>
+        t.contextRefs.some((r) => r.contextId === rec.id && r.stale)
+      ).length;
+      const usage =
+        users.length === 0
+          ? "Not attached to any task yet."
+          : `Used by ${users.length} task${users.length === 1 ? "" : "s"}${outdated > 0 ? ` (${outdated} on an outdated version)` : ""}.`;
+      const meta = createEl(this._doc, "p", "small muted", usage);
+
+      const editing = this._editingContextId === rec.id && rec.status === "active";
+      let contentEl;
+      if (editing) {
+        contentEl = createEl(this._doc, "textarea", "wb-edit-text");
+        contentEl.rows = 3;
+        contentEl.maxLength = 1000;
+        contentEl.setAttribute("aria-label", "New context content");
+        contentEl.value = this._ctxEditDraft;
+        contentEl.addEventListener("input", () => {
+          this._ctxEditDraft = contentEl.value;
+        });
+      } else {
+        const bodyText =
+          rec.content.kind === "text" ? rec.content.text : JSON.stringify(rec.content);
+        contentEl = createEl(this._doc, "p", "small", bodyText);
+      }
+
+      const actions = createEl(this._doc, "div", "local-task-actions");
+      const addBtn = (label, cls, title, handler) => {
+        const b = createEl(this._doc, "button", cls, label);
+        b.type = "button";
+        if (title) b.title = title;
+        b.addEventListener("click", handler);
+        actions.appendChild(b);
+      };
+      if (editing) {
+        addBtn("Save as new version", "primary", "", () =>
+          this._handleUpdateContext(ctxView, this._ctxEditDraft)
+        );
+        addBtn("Cancel", "", "", () => {
+          this._editingContextId = null;
+          this._renderWorkbench(this.workspace.getSnapshot());
+        });
+      } else if (rec.status === "active") {
+        addBtn("Use in task", "primary", "Attach this context to a new task", () =>
+          this._openNewTask(null, `${rec.scopeId}|${rec.id}|${rec.version}`)
+        );
+        addBtn(
+          "Edit",
+          "",
+          "Publish a new version. Tasks that used the old version become outdated.",
+          () => {
+            this._editingContextId = rec.id;
+            this._ctxEditDraft = rec.content.kind === "text" ? rec.content.text : "";
+            this._renderWorkbench(this.workspace.getSnapshot());
+          }
+        );
+        addBtn("Invalidate", "btn-danger", "Mark as no longer valid; it cannot be attached again", () =>
+          this._handleInvalidateContext(ctxView)
+        );
+      }
+
+      const detail = createEl(
         this._doc,
         "p",
         "small mono muted",
-        `${rec.scopeId}/${rec.id} · ${rec.kind} · owner=${rec.ownerSubjectId} · ${ctxView.history.length} version${ctxView.history.length === 1 ? "" : "s"}`
+        `${rec.kind.replace(/_/g, " ")} · ${ctxView.history.length} version${ctxView.history.length === 1 ? "" : "s"} · owner ${rec.ownerSubjectId}`
       );
-      const bodyText =
-        rec.content.kind === "text" ? rec.content.text : JSON.stringify(rec.content);
-      const contentEl = createEl(this._doc, "p", "small", bodyText);
 
-      const actions = createEl(this._doc, "div", "local-task-actions");
-      if (rec.status === "active") {
-        const updateBtn = createEl(this._doc, "button", "", `Update to v${rec.version + 1}`);
-        updateBtn.type = "button";
-        updateBtn.addEventListener("click", () => this._handleUpdateContext(ctxView));
-
-        const invBtn = createEl(this._doc, "button", "btn-danger", "Invalidate");
-        invBtn.type = "button";
-        invBtn.addEventListener("click", () => this._handleInvalidateContext(ctxView));
-        actions.append(updateBtn, invBtn);
-      }
-
-      card.append(top, meta, contentEl, actions);
+      card.append(top, contentEl, meta, actions, detail);
       this._contextListEl.appendChild(card);
     }
   }
 
   _renderEfficiencyTab(snap) {
     this._efficiencyPane.replaceChildren();
-    const grid = createEl(this._doc, "div", "workbench-eff-grid");
-
-    // Card 1: Real EfficiencySummary
-    const effCard = createEl(this._doc, "div", "workbench-card");
-    effCard.appendChild(createEl(this._doc, "h3", "workbench-card-title", "EfficiencySummary (TaskEngine)"));
-    const effDl = createEl(this._doc, "dl", "facts compact");
     const eff = snap.efficiencySummary;
+
+    // Plain-English recommendations first; raw metrics and audit stay one click away.
+    const recCard = createEl(this._doc, "div", "workbench-card");
+    recCard.appendChild(
+      createEl(this._doc, "h3", "workbench-card-title", "Redundancy recommendations")
+    );
+    const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
+    const flagged = snap.tasks
+      .slice()
+      .reverse()
+      .filter(
+        (t) =>
+          t.efficiencyDecision &&
+          ["reusable_result", "potential_duplicate", "in_flight_equivalent"].includes(
+            t.efficiencyDecision.kind
+          )
+      );
+    if (flagged.length === 0) {
+      recCard.appendChild(
+        createEl(
+          this._doc,
+          "p",
+          "small muted",
+          "None yet. Run a read-only task, then press Duplicate on it to see how UAO spots repeated work."
+        )
+      );
+    }
+    for (const item of flagged) {
+      const exp = explainDecision(item.efficiencyDecision, descById, item.task.description);
+      const row = createEl(this._doc, "div", "wb-rec");
+      row.appendChild(createEl(this._doc, "strong", "", exp.title));
+      row.appendChild(
+        createEl(this._doc, "p", "small", `"${shortText(item.task.description, 60)}": ${exp.body}`)
+      );
+      const open = createEl(this._doc, "button", "", "View task");
+      open.type = "button";
+      open.addEventListener("click", () => this._openTaskResult(item.task.id));
+      row.appendChild(open);
+      recCard.appendChild(row);
+    }
+    recCard.appendChild(
+      createEl(
+        this._doc,
+        "p",
+        "small muted",
+        "Recommendations are advisory. UAO never skips, merges or reuses work automatically, and savings are not estimated."
+      )
+    );
+    this._efficiencyPane.appendChild(recCard);
+
+    const makeDetails = (key, label) => {
+      const det = createEl(this._doc, "details", "wb-options wb-details-block");
+      det.open = this._effOpen[key];
+      det.addEventListener("toggle", () => {
+        this._effOpen[key] = det.open;
+      });
+      det.appendChild(createEl(this._doc, "summary", "", label));
+      return det;
+    };
+
+    // Metrics (real EfficiencySummary and telemetry)
+    const metrics = makeDetails("metrics", "Metrics");
+    const grid = createEl(this._doc, "div", "workbench-eff-grid");
+    const effCard = createEl(this._doc, "div", "workbench-card");
+    effCard.appendChild(createEl(this._doc, "h3", "workbench-card-title", "Efficiency summary"));
+    const effDl = createEl(this._doc, "dl", "facts compact");
     addFact(this._doc, effDl, "Executed tasks", String(eff.executed), "mono");
     addFact(this._doc, effDl, "Pending / queued tasks", String(eff.pending), "mono");
     addFact(
@@ -1462,24 +2034,25 @@ export class BrowserWorkbenchApp {
       String(eff.reuseRecommended),
       eff.reuseRecommended > 0 ? "mono text-good" : "mono"
     );
-    addFact(
-      this._doc,
-      effDl,
-      "Stale recommendations",
-      String(eff.staleRecommendations),
-      "mono"
-    );
+    addFact(this._doc, effDl, "Stale recommendations", String(eff.staleRecommendations), "mono");
     addFact(this._doc, effDl, "Automatically applied", `${eff.applied} (advisory only)`, "mono");
     addFact(this._doc, effDl, "Measured savings", "Unknown (no automatic skip)", "mono muted");
     effCard.appendChild(effDl);
 
-    // Card 2: Real ExecutionMetrics & ScopeTelemetry
     const telCard = createEl(this._doc, "div", "workbench-card");
-    telCard.appendChild(createEl(this._doc, "h3", "workbench-card-title", "Telemetry (Browser performance.now)"));
+    telCard.appendChild(
+      createEl(this._doc, "h3", "workbench-card-title", "Telemetry (browser clock)")
+    );
     const telDl = createEl(this._doc, "dl", "facts compact");
     const m = snap.executionMetrics;
     const sc = snap.scopeTelemetry;
-    addFact(this._doc, telDl, "Provider provenance", m.includesSimulations ? "Simulated" : "None yet", "mono text-warn");
+    addFact(
+      this._doc,
+      telDl,
+      "Provider provenance",
+      m.includesSimulations ? "Simulated" : "None yet",
+      "mono text-warn"
+    );
     addFact(this._doc, telDl, "Summed execution", formatDurationMs(m.summedExecutionMs), "mono");
     addFact(this._doc, telDl, "Elapsed execution", formatDurationMs(m.elapsedExecutionMs), "mono");
     addFact(this._doc, telDl, "Occupied engine slot", formatDurationMs(m.occupiedMs), "mono");
@@ -1489,28 +2062,26 @@ export class BrowserWorkbenchApp {
     addFact(
       this._doc,
       telDl,
-      "Scope context (pub / upd / inv)",
+      "Context published / updated / invalidated",
       `${sc.published} / ${sc.updated} / ${sc.invalidated}`,
       "mono"
     );
     telCard.appendChild(telDl);
+    grid.append(effCard, telCard);
+    metrics.appendChild(grid);
+    this._efficiencyPane.appendChild(metrics);
 
-    // Card 3: Real PermissionAuditLog (opaque HMAC-SHA256 refs)
-    const auditCard = createEl(this._doc, "div", "workbench-card");
-    auditCard.appendChild(
-      createEl(
-        this._doc,
-        "h3",
-        "workbench-card-title",
-        `PermissionAuditLog (${snap.auditSnapshot.totalRecorded} decisions)`
-      )
+    // Permission audit (real PermissionAuditLog with opaque HMAC references)
+    const audit = makeDetails(
+      "audit",
+      `Permission audit log (${snap.auditSnapshot.totalRecorded} decisions)`
     );
-    auditCard.appendChild(
+    audit.appendChild(
       createEl(
         this._doc,
         "p",
         "small muted",
-        "Opaque per-session HMAC-SHA256 references protect raw subject/entity IDs."
+        "Every permission decision is recorded. Subject and entity IDs appear as opaque per-session HMAC-SHA256 references."
       )
     );
     const auditList = createEl(this._doc, "div", "local-obs-list");
@@ -1530,10 +2101,8 @@ export class BrowserWorkbenchApp {
         );
       }
     }
-    auditCard.appendChild(auditList);
-
-    grid.append(effCard, telCard, auditCard);
-    this._efficiencyPane.appendChild(grid);
+    audit.appendChild(auditList);
+    this._efficiencyPane.appendChild(audit);
   }
 
   _renderGraph(snap) {
@@ -1548,9 +2117,17 @@ export class BrowserWorkbenchApp {
       if (conn) pendingPairIds.add(conn.id);
     }
 
+    // A selected task highlights the agent it is assigned to.
+    let graphSelection = this._selection;
+    if (graphSelection.type === "task") {
+      const item = snap.tasks.find((t) => t.task.id === graphSelection.id);
+      graphSelection = item
+        ? { type: "agent", id: item.task.assignedAgentId }
+        : { type: "agent", id: "orchestrator" };
+    }
     this.graphView.render({
       connections,
-      selection: this._selection,
+      selection: graphSelection,
       agentStatuses: snap.agentStatuses,
       activeConnectionIds,
       recentConnectionIds,
@@ -1577,88 +2154,189 @@ export class BrowserWorkbenchApp {
       snapshot: this._toViewSnapshot(snap),
       policyStore: this.policyStore,
     });
+    if (this._selection.type === "agent") this._decorateAgentInspector(snap);
+  }
+
+  // Contextual actions for the selected agent, placed right under its name.
+  _decorateAgentInspector(snap) {
+    const agent = snap.agents.find((a) => a.id === this._selection.id);
+    if (!agent) return;
+    const body = this._refs.inspectorBodyEl;
+    const bar = createEl(this._doc, "div", "inspector-actions");
+    const add = (label, cls, title, handler) => {
+      const btn = createEl(this._doc, "button", cls, label);
+      btn.type = "button";
+      btn.title = title;
+      btn.addEventListener("click", handler);
+      bar.appendChild(btn);
+    };
+    if (agent.id === "orchestrator") {
+      add("Add agent", "primary", "Open the Agents tab to add a worker", () => {
+        this._activeWorkbenchTab = "agents";
+        this._renderAll(this.workspace.getSnapshot());
+      });
+    } else {
+      add("New task", "primary", `Create a task for ${agent.name}`, () =>
+        this._openNewTask(agent.id)
+      );
+    }
+    add("Edit connections", "", `Change who ${agent.name} can send to or receive from`, () =>
+      this._openConnections(agent.id)
+    );
+    body.insertBefore(bar, body.childNodes[1] || null);
   }
 
   _renderTaskInspector(taskId, snap) {
     this._refs.inspectTypeEl.textContent = "task";
-    this._refs.inspectorBodyEl.replaceChildren();
+    const body = this._refs.inspectorBodyEl;
+    body.replaceChildren();
     const item = snap.tasks.find((t) => t.task.id === taskId);
     if (!item) {
-      this._refs.inspectorBodyEl.appendChild(
-        createEl(this._doc, "p", "detail-desc", "Selected task was cleared.")
-      );
+      body.appendChild(createEl(this._doc, "p", "detail-desc", "Selected task was cleared."));
       return;
     }
 
     const { task, result, telemetry, efficiencyDecision, contextRefs } = item;
+    const agentNames = Object.fromEntries(snap.agents.map((a) => [a.id, a.name]));
     const header = createEl(this._doc, "div", "detail-name");
     header.appendChild(createEl(this._doc, "h3", "", task.description));
-    this._refs.inspectorBodyEl.appendChild(header);
-    this._refs.inspectorBodyEl.appendChild(
-      createEl(this._doc, "p", "muted small mono", `id: ${task.id}`)
+    body.appendChild(header);
+
+    const statusLine = createEl(this._doc, "div", "wb-status-line");
+    statusLine.append(
+      createEl(
+        this._doc,
+        "span",
+        `task-status-badge mono status-${task.status}`,
+        statusLabel(task.status)
+      ),
+      createEl(
+        this._doc,
+        "span",
+        "small muted",
+        `${STATUS_HELP[task.status] || ""} · ${agentNames[task.assignedAgentId] || "Unassigned"}`
+      )
     );
+    body.appendChild(statusLine);
 
-    const dl = createEl(this._doc, "dl", "facts");
-    addFact(this._doc, dl, "Status", task.status, "mono");
-    addFact(this._doc, dl, "Agent", task.assignedAgentId || "Unassigned", "mono");
-    addFact(this._doc, dl, "Priority", task.priority, "mono");
-    if (telemetry) {
-      addFact(this._doc, dl, "Execution (browser)", formatDurationMs(telemetry.executionMs), "mono");
-      addFact(this._doc, dl, "Queue wait", formatDurationMs(telemetry.queueMs), "mono");
-      addFact(this._doc, dl, "Lifetime", formatDurationMs(telemetry.lifetimeMs), "mono");
-      addFact(this._doc, dl, "Provider", telemetry.simulated ? "Simulated" : "Real", "mono text-warn");
-      addFact(this._doc, dl, "Tokens / Cost / Quota", "Unknown", "mono muted");
-      addFact(this._doc, dl, "Human activity", "Unknown", "mono muted");
-    }
-    this._refs.inspectorBodyEl.appendChild(dl);
-
-    if (efficiencyDecision) {
-      this._refs.inspectorBodyEl.appendChild(
-        createEl(this._doc, "div", "section-label", "Efficiency evaluation (advisory)")
+    // Contextual actions for this task
+    const actions = createEl(this._doc, "div", "inspector-actions");
+    const addAction = (label, cls, handler, title, disabled = false) => {
+      const btn = createEl(this._doc, "button", cls, label);
+      btn.type = "button";
+      if (title) btn.title = title;
+      btn.disabled = disabled;
+      btn.addEventListener("click", handler);
+      actions.appendChild(btn);
+    };
+    if (task.status === "queued") {
+      addAction(
+        "Run task",
+        "primary",
+        () => void this._handleStartTask(task.id),
+        snap.executionState.busy ? "Another task is running." : "Run this queued task",
+        this._busyForm || snap.executionState.busy
       );
-      const edl = createEl(this._doc, "dl", "facts compact");
-      addFact(this._doc, edl, "Recommendation", efficiencyDecision.kind, "mono");
-      addFact(this._doc, edl, "Reason", efficiencyDecision.reason, "mono");
-      if (efficiencyDecision.candidateTaskId) {
-        addFact(this._doc, edl, "Matches task", efficiencyDecision.candidateTaskId, "mono");
-      }
-      addFact(this._doc, edl, "Applied automatically", "No (advisory)", "mono");
-      addFact(this._doc, edl, "Measured savings", "Unknown", "mono muted");
-      this._refs.inspectorBodyEl.appendChild(edl);
     }
-
-    if (contextRefs.length > 0) {
-      this._refs.inspectorBodyEl.appendChild(
-        createEl(this._doc, "div", "section-label", "Referenced context")
+    if (["queued", "running", "pending"].includes(task.status)) {
+      addAction("Cancel task", "btn-danger", () => this._handleCancelTask(task.id));
+    }
+    if (task.status === "succeeded") {
+      addAction(
+        "Duplicate task",
+        "",
+        () => void this._handleDuplicateTask(item),
+        "Queue an identical task and see UAO's redundancy recommendation"
       );
-      const rlist = createEl(this._doc, "div", "local-obs-list");
-      for (const ref of contextRefs) {
-        rlist.appendChild(
-          createEl(
-            this._doc,
-            "div",
-            ref.stale ? "small mono text-warn" : "small mono local-obs-row",
-            `${ref.scopeId}/${ref.contextId} v${ref.version} · ${ref.status}${ref.stale ? ` (stale — latest v${ref.latestVersion})` : ""}`
-          )
-        );
-      }
-      this._refs.inspectorBodyEl.appendChild(rlist);
     }
+    if (actions.childNodes.length > 0) body.appendChild(actions);
 
+    // Result first: this is what the visitor is looking for after running a task.
+    body.appendChild(createEl(this._doc, "div", "section-label", "Result"));
     if (result) {
-      this._refs.inspectorBodyEl.appendChild(
-        createEl(this._doc, "div", "section-label", "Provider output (simulated)")
-      );
       const text =
         result.output !== null
           ? result.output
           : result.error
             ? `[${result.error.code}] ${result.error.message}`
             : "(no output)";
-      this._refs.inspectorBodyEl.appendChild(
-        createEl(this._doc, "pre", "local-result-pre mono", text)
+      body.appendChild(createEl(this._doc, "pre", "local-result-pre mono", text));
+      body.appendChild(
+        createEl(
+          this._doc,
+          "p",
+          "small muted",
+          "Simulated output from the deterministic browser provider, not a real model."
+        )
       );
+    } else {
+      const waiting =
+        task.status === "running"
+          ? "The agent is working. The result appears here when it finishes."
+          : task.status === "cancelled"
+            ? "Cancelled before it produced a result."
+            : "No result yet. Press Run task to execute it.";
+      body.appendChild(createEl(this._doc, "p", "small muted", waiting));
     }
+
+    if (this._isRecommendation(efficiencyDecision)) {
+      const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
+      const exp = explainDecision(efficiencyDecision, descById, task.description);
+      body.appendChild(createEl(this._doc, "div", "section-label", "Efficiency recommendation"));
+      const box = createEl(this._doc, "div", "wb-rec");
+      box.append(
+        createEl(this._doc, "strong", "", exp.title),
+        createEl(this._doc, "p", "small", exp.body)
+      );
+      if (efficiencyDecision.candidateTaskId) {
+        const open = createEl(this._doc, "button", "", "View matching task");
+        open.type = "button";
+        open.addEventListener("click", () => this.select("task", efficiencyDecision.candidateTaskId));
+        box.appendChild(open);
+      }
+      body.appendChild(box);
+    }
+
+    if (contextRefs.length > 0) {
+      body.appendChild(createEl(this._doc, "div", "section-label", "Attached context"));
+      const rlist = createEl(this._doc, "div", "local-obs-list");
+      for (const ref of contextRefs) {
+        const title = snap.contexts.find((c) => c.current.id === ref.contextId)?.current.title;
+        const label = `${title || ref.contextId} v${ref.version}`;
+        const line = ref.stale
+          ? ref.status === "invalidated"
+            ? `${label}: invalidated. It is no longer valid and cannot be attached to new tasks.`
+            : `${label}: outdated. The context is now v${ref.latestVersion}; this task used the older version. Duplicate the task to use the latest.`
+          : `${label}: current.`;
+        rlist.appendChild(
+          createEl(this._doc, "div", ref.stale ? "small text-warn" : "small local-obs-row", line)
+        );
+      }
+      body.appendChild(rlist);
+    }
+
+    // Technical details stay collapsed by default.
+    const details = createEl(this._doc, "details", "wb-options");
+    details.appendChild(createEl(this._doc, "summary", "", "Technical details"));
+    const dl = createEl(this._doc, "dl", "facts compact");
+    addFact(this._doc, dl, "Task ID", task.id, "mono");
+    addFact(this._doc, dl, "Priority", task.priority, "mono");
+    if (telemetry) {
+      addFact(this._doc, dl, "Execution (browser clock)", formatDurationMs(telemetry.executionMs), "mono");
+      addFact(this._doc, dl, "Queue wait", formatDurationMs(telemetry.queueMs), "mono");
+      addFact(this._doc, dl, "Lifetime", formatDurationMs(telemetry.lifetimeMs), "mono");
+      addFact(this._doc, dl, "Provider", telemetry.simulated ? "Simulated" : "Real", "mono text-warn");
+      addFact(this._doc, dl, "Tokens / Cost / Quota", "Unknown", "mono muted");
+      addFact(this._doc, dl, "Human activity", "Unknown", "mono muted");
+    }
+    if (efficiencyDecision) {
+      addFact(this._doc, dl, "Decision", efficiencyDecision.kind, "mono");
+      addFact(this._doc, dl, "Reason code", efficiencyDecision.reason, "mono");
+      addFact(this._doc, dl, "Applied automatically", "No (advisory)", "mono");
+      addFact(this._doc, dl, "Measured savings", "Unknown", "mono muted");
+    }
+    details.appendChild(dl);
+    body.appendChild(details);
   }
 
   _renderActivity(snap) {
@@ -1682,29 +2360,31 @@ export class BrowserWorkbenchApp {
     ).length;
 
     const dl = createEl(this._doc, "dl", "facts");
-    addFact(this._doc, dl, "Executed tasks", String(eff.executed), "mono");
-    addFact(this._doc, dl, "Pending / queued", String(eff.pending), "mono");
-    addFact(
-      this._doc,
-      dl,
-      "Cancelled before run",
-      String(eff.cancelledWithoutInvocation),
-      "mono"
-    );
-    addFact(this._doc, dl, "Denied by policy", String(snap.counts.denied), "mono");
-    addFact(this._doc, dl, "Redundancy detected", String(eff.redundancyDetected), "mono");
+    addFact(this._doc, dl, "Tasks run", String(eff.executed), "mono");
+    addFact(this._doc, dl, "Queued", String(eff.pending), "mono");
+    addFact(this._doc, dl, "Denied by permissions", String(snap.counts.denied), "mono");
     addFact(this._doc, dl, "Reuse recommended", String(eff.reuseRecommended), "mono");
-    addFact(this._doc, dl, "Active agents", String(activeAgents), "mono");
+    const more = createEl(this._doc, "details", "wb-options");
+    more.open = this._effOpen.summary === true;
+    more.addEventListener("toggle", () => {
+      this._effOpen.summary = more.open;
+    });
+    more.appendChild(createEl(this._doc, "summary", "", "More metrics"));
+    const dl2 = createEl(this._doc, "dl", "facts");
+    addFact(this._doc, dl2, "Cancelled before run", String(eff.cancelledWithoutInvocation), "mono");
+    addFact(this._doc, dl2, "Redundancy detected", String(eff.redundancyDetected), "mono");
+    addFact(this._doc, dl2, "Active agents", String(activeAgents), "mono");
     addFact(
       this._doc,
-      dl,
+      dl2,
       "Browser execution time",
       formatDurationMs(m.summedExecutionMs),
       "mono"
     );
-    addFact(this._doc, dl, "Effective human activity", "Unknown", "mono muted");
-    addFact(this._doc, dl, "Tokens / cost / quota", "Unknown", "mono muted");
-    addFact(this._doc, dl, "Measured savings", "Unknown (advisory)", "mono muted");
+    addFact(this._doc, dl2, "Effective human activity", "Unknown", "mono muted");
+    addFact(this._doc, dl2, "Tokens / cost / quota", "Unknown", "mono muted");
+    addFact(this._doc, dl2, "Measured savings", "Unknown (advisory)", "mono muted");
+    more.appendChild(dl2);
 
     const progress = createEl(this._doc, "div", "progress");
     const total = snap.tasks.length;
@@ -1727,7 +2407,7 @@ export class BrowserWorkbenchApp {
     );
     footerNote.style.marginTop = "8px";
 
-    this._refs.summaryBodyEl.replaceChildren(dl, progress, footerNote);
+    this._refs.summaryBodyEl.replaceChildren(dl, more, progress, footerNote);
   }
 
   _renderFooter(snap) {

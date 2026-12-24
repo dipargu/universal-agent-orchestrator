@@ -1171,6 +1171,94 @@ describe("UAO Public Web Edition — BrowserWorkbenchApp & static deployment com
     app.dispose();
   });
 
+  it("supports first-time guide progression, direction presets, context versioning, and direct duplication", async () => {
+    const doc = createDashboardDocument();
+    const scheduler = new FakeScheduler();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      preset: "example",
+      providerDelayMs: 0,
+      requestFrame: scheduler.requestAnimationFrame,
+      cancelFrame: scheduler.cancelAnimationFrame,
+      reducedMotion: () => true,
+    });
+
+    // Welcome guide shows both starting choices and can be hidden/reopened.
+    const guide = doc.getElementById("uaoGuide");
+    assert.ok(guide.textContent.includes("Try example workflow"));
+    assert.ok(guide.textContent.includes("Start from scratch"));
+    doc.getElementById("guideCloseBtn").click();
+    assert.ok(guide.classList.contains("hidden"));
+    doc.getElementById("guideToggle").click();
+    assert.equal(guide.classList.contains("hidden"), false);
+
+    // Start interactive example tour and complete all 5 steps via real actions.
+    doc.getElementById("guideExampleBtn").click();
+    assert.ok(guide.textContent.includes("0 of 5 done"));
+
+    // Step 1: select agent (prefills sample description and selects that agent).
+    app.select("agent", "frontend");
+    assert.ok(guide.textContent.includes("1 of 5 done"));
+    assert.equal(doc.getElementById("wbTaskAgent").value, "frontend");
+    assert.ok(doc.getElementById("wbTaskDescription").value.length > 0);
+
+    // Step 2: run task; Step 3: inspect result.
+    await app._handleCreateTask(true);
+    assert.ok(guide.textContent.includes("2 of 5 done"));
+    const firstTaskId = app.workspace.getSnapshot().tasks[0].task.id;
+    app._openTaskResult(firstTaskId);
+    assert.ok(guide.textContent.includes("3 of 5 done"));
+    assert.ok(doc.getElementById("inspector").textContent.includes("Simulated output"));
+
+    // Step 4: edit connection via direction presets and verify denied/allowed feedback.
+    const dfConn = app.policyStore.getConnectionForPair("design", "frontend");
+    app.select("connection", dfConn.id);
+    const presetWrap = doc.querySelector(".dir-presets");
+    assert.ok(presetWrap);
+    const presetBtns = presetWrap.querySelectorAll("button");
+    assert.equal(presetBtns.length, 4);
+    assert.ok(presetBtns.some((b) => b.textContent === "Both directions"));
+    assert.ok(presetBtns.some((b) => b.textContent === "No connection"));
+    presetBtns.find((b) => b.textContent === "No connection").click();
+    app.applyPolicyChanges();
+    assert.ok(guide.textContent.includes("4 of 5 done"));
+
+    app._handleTestRoute("frontend", "design");
+    assert.ok(doc.getElementById("wbFeedback").textContent.includes("Denied:"));
+
+    // Step 5: create shared context, attach to task, update version, and duplicate task.
+    doc.getElementById("wbContextTitle").value = "Session policy";
+    doc.getElementById("wbContextText").value = "Sessions expire in 15 minutes";
+    app._handlePublishContext();
+    const ctx = app.workspace.getSnapshot().contexts[0];
+    assert.equal(ctx.current.version, 1);
+
+    doc.getElementById("wbTaskContextRef").value = `${ctx.current.scopeId}|${ctx.current.id}|1`;
+    doc.getElementById("wbTaskDescription").value = "Check session timeout";
+    await app._handleCreateTask(true);
+
+    // Updating context to v2 marks referencing tasks as outdated.
+    app._handleUpdateContext(ctx, "Sessions expire in 30 minutes");
+    assert.ok(doc.getElementById("wbTaskList").textContent.includes("Outdated context"));
+
+    // Direct duplication queues a task and surfaces an advisory recommendation (never auto-skipped).
+    const secondTask = app.workspace.getSnapshot().tasks[1];
+    await app._handleDuplicateTask(secondTask);
+    assert.ok(guide.textContent.includes("5 of 5 done"));
+    assert.ok(doc.getElementById("wbFeedback").textContent.includes("Reuse recommended"));
+    assert.ok(doc.getElementById("wbFeedback").textContent.includes("Nothing was skipped automatically"));
+
+    // Optional agent role falls back to sensible default.
+    doc.getElementById("wbAgentName").value = "Release Checker";
+    doc.getElementById("wbAgentRole").value = "";
+    app._handleAddAgent();
+    const added = app.workspace.getSnapshot().agents.find((a) => a.name === "Release Checker");
+    assert.ok(added);
+    assert.equal(added.role, "Custom agent");
+
+    app.dispose();
+  });
+
   it("ensures static GitHub Pages compatibility with relative paths and zero backend/Node/credential leakage", () => {
     const demoHtml = readFileSync(resolve(repoRoot, "demo/index.html"), "utf8");
     const demoCss = readFileSync(resolve(repoRoot, "demo/dashboard.css"), "utf8");

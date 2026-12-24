@@ -251,7 +251,7 @@ En `0.8.0` ([ADR-039](DECISIONS.md#adr-039)) se extrajeron únicamente las primi
 
 ---
 
-## 12. Limitaciones actuales y prerrequisitos de publicación de la Edición Web Pública (`0.8.1`)
+## 12. Limitaciones actuales y prerrequisitos de publicación de la Edición Web Pública (`0.8.2`)
 
 - **Proveedor determinista simulado:** las salidas de tareas se generan localmente de forma determinista según la entrada del visitante (`BrowserSimulatedProvider`) y se identifican explícitamente como simuladas; no ejecuta inferencia LLM real ni realiza peticiones externas.
 - **Semántica honesta de permisos en cliente:** `PermissionEngine` evalúa políticas reales (`allow`/`deny`, deny-by-default y precedencia de `deny`) dentro de la sesión del navegador y cancela mensajes en tránsito si una ruta se revoca, pero constituye un modelo funcional de sesión en cliente y **no** una frontera de seguridad frente a quien controla o modifica su propio navegador.
@@ -259,7 +259,7 @@ En `0.8.0` ([ADR-039](DECISIONS.md#adr-039)) se extrajeron únicamente las primi
 - **Estado en memoria de la sesión:** recargar la página reinicia la sesión en memoria (sin persistencia en backend ni almacenamiento de credenciales).
 - **Límite visual de topología:** el lienzo admite hasta 8 agentes activos y conserva el `Orchestrator` como nodo coordinador obligatorio con canales bidireccionales.
 - **Detección de `Proxy` en navegador:** `platformIsProxy` devuelve `false` en navegador al no existir primitiva nativa JS (`node:util/types.isProxy` se preserva íntegro en Node.js); las demás validaciones de objeto plano, prototipo, accesores, símbolos, ciclos y profundidad permanecen activas.
-- **Prerrequisitos de publicación en GitHub Pages:** los artefactos de `demo/` están verificados bajo `/universal-agent-orchestrator/` en Google Chrome headless (`0` errores de consola, `0` excepciones, `0` llamadas a backend o red externa) y con `node:test` (`21/21` pruebas del dashboard + `255/255` pruebas del repositorio). Antes de publicar restan: cerrar la licencia open source (ADR-007), actualizar metadatos de `package.json` cuando proceda y obtener autorización expresa del propietario para commit, push y activación de GitHub Pages.
+- **Prerrequisitos de publicación en GitHub Pages:** en `0.8.2` ([ADR-041](DECISIONS.md#adr-041)) se añadió la guía interactiva descartable (*Try example workflow* / *Start from scratch*), divulgación progresiva de opciones y métricas, preajustes de dirección de conexiones, duplicación directa de tareas y edición en línea de contexto compartido. Los artefactos de `demo/` están verificados bajo `/universal-agent-orchestrator/` en Google Chrome headless en escritorio (`1440×900`) y pantalla reducida (`760×900`) (`0` fallos en los flujos A–G, `0` desbordamientos) y con `node:test` (`22/22` pruebas del dashboard + `255/255` pruebas del repositorio = `277/277`). Antes de publicar restan: cerrar la licencia open source (ADR-007), actualizar metadatos de `package.json` cuando proceda y obtener autorización expresa del propietario para commit, push y activación de GitHub Pages.
 
 ---
 
