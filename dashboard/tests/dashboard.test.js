@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { DashboardController } from "../src/controller.js";
+import { decodeWorkspace } from "../src/workspace-file.js";
 import { BrowserWorkbenchApp } from "../src/web-workbench.js";
 import { CoreDataSource } from "../src/core-data-source.js";
 import { INITIAL_AGENTS, STORAGE_KEY, loadLocalState } from "../src/model.js";
@@ -1370,5 +1371,190 @@ describe("UAO Public Web Edition — BrowserWorkbenchApp & static deployment com
         `Public bundle must not contain "${forbidden}"`
       );
     }
+  });
+});
+
+describe("Public workspace persistence", () => {
+  function browser() {
+    return {
+      localStorage: new MemoryStorage(),
+      navigator: { locks: { request: async (_, write) => write() } },
+      crypto: globalThis.crypto,
+    };
+  }
+
+  function mount(host) {
+    return new BrowserWorkbenchApp({
+      root: createDashboardDocument(), browser: host, reducedMotion: () => true,
+    });
+  }
+
+  it("starts fresh, saves applied changes and restores exact worker IDs, positions, policies and preferences", () => {
+    const host = browser();
+    const app = mount(host);
+    assert.equal(host.localStorage._map.size, 0);
+    assert.ok(app._byId("guideScratchBtn"));
+    app.startEmptyWorkspace();
+    const worker = { name: "Reader", specialty: "Proof", icon: "check", contextWriteAllowed: false };
+    const first = app.workspace.addAgent(worker).agent;
+    const second = app.workspace.addAgent(worker).agent;
+    app.workspace.removeAgent(first.id);
+    app.workspace.addAgent({ name: "Writer", specialty: "Text" });
+    app.policyStore.stageRoute("writer", second.id, true);
+    app.applyPolicyChanges();
+    app.policyStore.stageRoute(second.id, "writer", true);
+    app._byId("guideCloseBtn").click();
+    app._refs.zoomInBtn.click();
+    const node = app._byId("node-writer");
+    const before = host.localStorage.getItem("uao.public.workspace");
+    node.dispatchEvent({ type: "pointerdown", clientX: 20, clientY: 20, button: 0 });
+    node.dispatchEvent({ type: "pointermove", clientX: 50, clientY: 50 });
+    assert.equal(host.localStorage.getItem("uao.public.workspace"), before);
+    node.dispatchEvent({ type: "pointerup" });
+    assert.notEqual(host.localStorage.getItem("uao.public.workspace"), before);
+    const restored = mount(host);
+    assert.equal(restored._encode(), app._encode());
+    assert.equal(restored._tour.hidden, true);
+    assert.equal(restored._zoom, 1.15);
+    assert.equal(restored.policyStore.canSend("writer", "reader-readonly-2"), true);
+    assert.equal(restored.policyStore.canSend(second.id, "writer"), false);
+    assert.equal(restored.workspace.publishContext({ title: "Test", text: "Denied", actorAgentId: second.id }).denied, true);
+    restored.resetWorkspace();
+    const fresh = mount(host);
+    assert.equal(fresh.workspace.getSnapshot().agents.length, 5);
+    assert.equal(fresh._tour.hidden, false);
+    assert.equal(fresh._zoom, 1);
+  });
+
+  it("round trips all text versions and invalidation without tasks, provenance claims or execution metrics", async () => {
+    const host = browser();
+    const app = mount(host);
+    const ws = app.workspace;
+    ws.publishContext({ id: "spec", title: "Spec", text: "<b>v1</b>", actorAgentId: "design" });
+    ws.updateContext({ contextId: "spec", expectedVersion: 1, text: "v2" });
+    ws.invalidateContext({ contextId: "spec", expectedVersion: 2 });
+    await ws.createTask({ description: "Private draft", agentId: "frontend", autoStart: false });
+    const raw = app._encode();
+    assert.doesNotMatch(raw, /Private draft|auditSnapshot|providerId|producerSubjectId|executionMetrics/);
+    const next = mount(host);
+    const snap = next.workspace.getSnapshot();
+    assert.equal(next._encode(), raw);
+    assert.deepEqual(snap.contexts[0].history.map(v => v.content.text), ["<b>v1</b>", "v2"]);
+    assert.equal(snap.contexts[0].current.status, "invalidated");
+    assert.equal(snap.contexts[0].current.ownerSubjectId, "operator:workspace");
+    assert.equal(snap.tasks.length, 0);
+    assert.equal(snap.executionState.busy, false);
+    assert.deepEqual(snap.executionMetrics.agents, []);
+    assert.equal(snap.executionMetrics.summedExecutionMs, "unknown");
+    const other = mount(browser());
+    other._replaceWorkspace(decodeWorkspace(raw));
+    assert.equal(other._encode(), raw);
+  });
+
+  it("rejects malformed, oversized, contradictory or privileged input before replacement", () => {
+    const app = mount(browser());
+    app.workspace.addAgent({ name: "Custom", specialty: "Task" });
+    app.workspace.publishContext({ title: "Spec", text: "Test" });
+    const raw = app._encode();
+    for (const bad of ["{", "null", " ".repeat(1024 * 1024 + 1)]) assert.throws(() => decodeWorkspace(bad));
+    for (const change of [
+      d => d.version++, d => d.live = true, d => d.agents[0].id = "worker",
+      d => d.agents[1].id = "review", d => d.agents.at(-1).id = "other",
+      d => d.agents.at(-1).contextWriteAllowed = "false",
+      d => d.agents.at(-1).icon = "hub", d => d.agents[4].contextWriteAllowed = true,
+      d => d.agents[0].x = -1, d => d.agents[1].command = "external",
+      d => d.routes.pop(), d => d.routes.push("design->missing"), d => d.routes.push("design->design"),
+      d => d.contexts[0].kind = "unknown", d => d.contexts[0].versions = [],
+      d => d.contexts[0].versions[0].actor = "operator", d => d.contexts.push(d.contexts[0]),
+    ]) {
+      const data = JSON.parse(raw);
+      change(data);
+      assert.throws(() => decodeWorkspace(JSON.stringify(data)), String(change));
+    }
+    assert.equal(app._encode(), raw);
+  });
+
+  it("bounds replay work even when small versions fit the file size limit", () => {
+    const data = JSON.parse(mount(browser())._encode());
+    data.contexts = Array.from({ length: 21 }, (_, i) => ({
+      id: "spec-" + i, kind: "requirement", invalidated: false,
+      versions: Array(50).fill({ title: "Spec", text: "Text" }),
+    }));
+    assert.throws(() => decodeWorkspace(JSON.stringify(data)), /Context limit/);
+  });
+
+  it("coalesces pending edits and checks the revision inside the lock", () => {
+    const host = browser();
+    const writes = [];
+    host.navigator.locks.request = (_, write) => writes.push(write);
+    const first = mount(host);
+    const second = mount(host);
+    first.startEmptyWorkspace();
+    first.workspace.addAgent({ name: "Operator", specialty: "Worker" });
+    second.startEmptyWorkspace();
+    writes.shift()();
+    assert.equal(host.localStorage._map.size, 0);
+    for (const write of writes) write();
+    assert.match(second._refs.resetBtn.textContent, /Conflict/);
+    const restored = mount(host);
+    assert.equal(restored._encode(), first._encode());
+    assert.notEqual(restored.workspace.getSnapshot().agents[1].id, "operator");
+  });
+
+  it("keeps the active instance on failed or cancelled file previews", async () => {
+    const app = mount(browser());
+    const original = app.workspace;
+    const dialog = app._doc.querySelector("dialog");
+    dialog.showModal = () => {};
+    dialog.close = () => dialog.dispatchEvent({ type: "close" });
+    const input = dialog.querySelector("input");
+    const select = async raw => {
+      input.files = [{ size: raw.length, text: async () => raw }];
+      input.dispatchEvent({ type: "change" });
+      await Promise.resolve();
+    };
+    app._refs.resetBtn.click();
+    await select("{");
+    assert.match(dialog.textContent, /Import failed/);
+    const incoming = mount(browser());
+    incoming.startEmptyWorkspace();
+    await select(incoming._encode());
+    dialog.querySelectorAll("button").find(b => b.textContent === "Cancel").click();
+    assert.equal(app.workspace, original);
+    assert.equal(app.workspace.getSnapshot().agents.length, 5);
+  });
+
+  it("preserves the last save on quota failure and retries without bypassing a stale tab", async () => {
+    const host = browser();
+    const app = mount(host);
+    app.startEmptyWorkspace();
+    const stale = mount(host);
+    const write = host.localStorage.setItem;
+    host.localStorage.setItem = () => { throw new Error("quota"); };
+    app.workspace.addAgent({ name: "Plan", specialty: "Text" });
+    await Promise.resolve();
+    assert.match(app._refs.resetBtn.textContent, /Save failed/);
+    assert.equal(mount(host).workspace.getSnapshot().agents.length, 1);
+    host.localStorage.setItem = write;
+    await app._save();
+    assert.equal(mount(host)._encode(), app._encode());
+    stale.resetWorkspace();
+    assert.match(stale._refs.resetBtn.textContent, /Conflict/);
+    assert.equal(mount(host)._encode(), app._encode());
+  });
+
+  it("protects unreadable local data until explicit recovery and tolerates disabled storage", () => {
+    const host = browser();
+    host.localStorage.setItem("uao.public.workspace", "broken");
+    const app = mount(host);
+    app.startEmptyWorkspace();
+    assert.match(app._refs.resetBtn.textContent, /Restore failed/);
+    assert.equal(host.localStorage.getItem("uao.public.workspace"), "broken");
+    app.resetWorkspace();
+    assert.equal(mount(host)._encode(), app._encode());
+    const offline = mount({ get localStorage() { throw new Error("disabled"); } });
+    offline.startEmptyWorkspace();
+    assert.match(offline._refs.resetBtn.textContent, /Unsaved/);
+    assert.equal(decodeWorkspace(offline._encode()).engine.getSnapshot().agents.length, 1);
   });
 });

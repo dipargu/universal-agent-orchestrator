@@ -5316,6 +5316,7 @@ __exp.BrowserSimulatedProvider = BrowserSimulatedProvider;
   __factories["browser/browser-workspace.js"] = function (__req, __exp) {
 const { PermissionDeniedError, PermissionEngine, TaskEngine } = __req("../core/index.js");
 const { systemClock } = __req("../core/runtime.js");
+const { containsKnownSecret } = __req("../core/sanitization.js");
 const { BrowserSimulatedProvider } = __req("./browser-provider.js");
 const DEFAULT_SCOPE = "workspace";
 const PROVIDER_ID = "browser-sim";
@@ -5484,7 +5485,7 @@ function agentSubject(agentId) {
         agentId,
     });
 }
-function slugifyAgentId(name, existingIds, readOnly = false) {
+function agentIdRoot(name, readOnly) {
     const maxBase = readOnly ? 18 : 24;
     const baseSlug = name
         .trim()
@@ -5493,8 +5494,13 @@ function slugifyAgentId(name, existingIds, readOnly = false) {
         .replace(/^-+|-+$/g, "")
         .slice(0, maxBase)
         .replace(/-+$/, "");
-    const rootBase = baseSlug.length > 0 && /^[a-z0-9]/.test(baseSlug) ? baseSlug : "worker";
-    const root = readOnly ? `${rootBase}-readonly` : rootBase;
+    // Keep writable worker IDs outside the read-only policy namespace.
+    const reserved = ["operator", "constructor", "review"].includes(baseSlug) || /-readonly(?:-|$)/.test(baseSlug);
+    const rootBase = !baseSlug || (!readOnly && reserved) ? "worker" : baseSlug;
+    return readOnly ? `${rootBase}-readonly` : rootBase;
+}
+function slugifyAgentId(name, existingIds, readOnly) {
+    const root = agentIdRoot(name, readOnly);
     if (!existingIds.has(root) && root !== "orchestrator") {
         return root;
     }
@@ -5833,6 +5839,8 @@ class BrowserWorkspaceEngine {
         }
     }
     #notify() {
+        if (!this.#listeners.size)
+            return;
         const snap = this.getSnapshot();
         for (const listener of this.#listeners) {
             try {
@@ -5939,9 +5947,12 @@ class BrowserWorkspaceEngine {
         this.#notify();
         return { ok: true, decision };
     }
-    addAgent(input) {
+    addAgent(input, restoredId) {
         const name = input.name.trim();
         const specialty = input.specialty.trim();
+        if (containsKnownSecret(name) || containsKnownSecret(specialty)) {
+            return { ok: false, reason: "Remove credentials from the agent name or role." };
+        }
         if (!name || name.length > 40) {
             return { ok: false, reason: "Agent name must be 1 to 40 characters." };
         }
@@ -5952,7 +5963,16 @@ class BrowserWorkspaceEngine {
             return { ok: false, reason: "Workspace supports up to 8 active agents for readable graph layout." };
         }
         const readOnly = input.contextWriteAllowed === false;
-        const rawId = slugifyAgentId(name, this.#registeredAgentIds, readOnly);
+        const rawId = restoredId ?? slugifyAgentId(name, this.#registeredAgentIds, readOnly);
+        if (restoredId !== undefined) {
+            // Removed siblings can leave gaps in the generated suffixes.
+            const root = agentIdRoot(name, readOnly);
+            const suffix = rawId.slice(root.length);
+            if (this.#registeredAgentIds.has(rawId) || !rawId.startsWith(root) ||
+                (suffix && !/^-(?:[2-9]|[1-9]\d{1,8})$/.test(suffix))) {
+                return { ok: false, reason: "Invalid restored worker identity." };
+            }
+        }
         const occupied = new Set(Array.from(this.#activeAgents.values()).map((a) => `${a.x},${a.y}`));
         const slot = DYNAMIC_SLOTS.find((s) => !occupied.has(`${s.x},${s.y}`)) ?? {
             x: 72 + ((this.#activeAgents.size * 140) % 640),
@@ -10356,6 +10376,7 @@ class GraphView {
     this._onSelectAgent = options.onSelectAgent;
     this._onSelectConnection = options.onSelectConnection;
     this._onNodeMove = options.onNodeMove;
+    this._onNodeMoveEnd = options.onNodeMoveEnd;
 
     this._edgeElements = new Map(); // connectionId -> { line, hit, label }
     this._edgeGeometries = new Map(); // connectionId -> { points, d, labelPos, bidirectional, agentA, agentB }
@@ -10537,8 +10558,7 @@ class GraphView {
       const wasMoved = this._dragState.moved;
       this._dragState = null;
       if (wasMoved) {
-        // Defer clearing so click handler right after pointerup doesn't fire selection unexpectedly.
-        setTimeout(() => {}, 0);
+        this._onNodeMoveEnd?.();
       }
     };
 
@@ -12632,6 +12652,339 @@ class DashboardController {
   }
 }
 
+  // --- workspace-file.js ---
+
+const WORKSPACE_LIMIT = 1024 * 1024;
+
+function checkWorkspace(valid, message = "Invalid workspace fields.") {
+  if (!valid) throw new Error(message);
+}
+
+function fields(value, keys) {
+  checkWorkspace(value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)));
+}
+
+function workspaceText(value, limit) {
+  checkWorkspace(typeof value === "string" && value.length && value.length <= limit && value.trim() === value);
+}
+
+function checkSize(raw) {
+  checkWorkspace(typeof raw === "string" && raw.length <= WORKSPACE_LIMIT &&
+    new TextEncoder().encode(raw).length <= WORKSPACE_LIMIT, "Workspace exceeds 1 MiB.");
+}
+
+function portableContexts(snap) {
+  return snap.contexts.map(({ current, history }) => ({
+    id: current.id, kind: current.kind, invalidated: current.status === "invalidated",
+    versions: history.map(({ title, content }) => ({ title, text: content.text })),
+  }));
+}
+
+function checkContextBudget(contexts) {
+  // Leave room for the full team and all directed routes, even after a large import.
+  checkWorkspace(contexts.reduce((sum, entry) => sum + entry.versions.length, 0) <= 1000 &&
+    new TextEncoder().encode(JSON.stringify(contexts)).length <= 1000 * 1024,
+    "Context limit reached (1,000 versions or 1,000 KiB). Export before resetting.");
+}
+
+function checkContextAddition(snap, version, contextId) {
+  const contexts = portableContexts(snap);
+  if (contextId) {
+    const entry = contexts.find(c => c.id === contextId);
+    checkWorkspace(entry, "Context no longer available.");
+    entry.versions.push(version);
+  } else {
+    // Reserve the maximum ID length before the engine generates it.
+    contexts.push({ id: "x".repeat(60), kind: version.kind, invalidated: false,
+      versions: [{ title: version.title, text: version.text }] });
+  }
+  checkContextBudget(contexts);
+}
+
+function encodeWorkspace(snap, positions, guideHidden, zoom) {
+  const contexts = portableContexts(snap);
+  checkContextBudget(contexts);
+  const raw = JSON.stringify({
+    format: "uao-workspace", version: 1, preset: snap.preset, guideHidden, zoom,
+    agents: snap.agents.map(({ id, name, role, icon, contextWriteAllowed }) => ({
+      id, name, role, icon, contextWriteAllowed, x: positions[id].x, y: positions[id].y,
+    })),
+    routes: snap.directedRoutes,
+    contexts,
+  });
+  checkSize(raw);
+  return raw;
+}
+
+function decodeWorkspace(raw, options = {}) {
+  checkSize(raw);
+  let data;
+  try { data = JSON.parse(raw); }
+  catch { throw new Error("Cannot read workspace JSON."); }
+  checkWorkspace(data?.format === "uao-workspace" && data.version === 1, "Unsupported workspace format or version.");
+  fields(data, ["format", "version", "preset", "guideHidden", "zoom", "agents", "routes", "contexts"]);
+  const { preset, guideHidden, zoom, agents, routes, contexts } = data;
+  checkWorkspace(["example", "empty"].includes(preset) && typeof guideHidden === "boolean" &&
+    Number.isFinite(zoom) && zoom >= 0.6 && zoom <= 1.8 && Math.round(zoom * 100) / 100 === zoom);
+  checkWorkspace(Array.isArray(agents) && agents.length <= 8 && agents[0]?.id === "orchestrator" &&
+    Array.isArray(routes) && routes.length <= 56 && Array.isArray(contexts) && contexts.length <= 1000);
+
+  const engine = new BrowserWorkspaceEngine({ ...options, preset });
+  const seed = engine.getSnapshot().agents;
+  const ids = new Set(agents.map(a => a?.id));
+  checkWorkspace(ids.size === agents.length, "Duplicate agent identity.");
+  for (const agent of seed) {
+    if (!ids.has(agent.id)) checkWorkspace(engine.removeAgent(agent.id).ok);
+  }
+  const positions = {};
+  for (const agent of agents) {
+    fields(agent, ["id", "name", "role", "icon", "contextWriteAllowed", "x", "y"]);
+    const { id, name, role, icon, contextWriteAllowed, x, y } = agent;
+    workspaceText(id, 40);
+    workspaceText(name, 40);
+    workspaceText(role, 80);
+    checkWorkspace(typeof contextWriteAllowed === "boolean");
+    let descriptor = seed.find(a => a.id === id);
+    if (!descriptor) {
+      checkWorkspace(["code", "design", "database", "check"].includes(icon));
+      const suffix = " · read-only context";
+      checkWorkspace(contextWriteAllowed || role.endsWith(suffix));
+      const specialty = contextWriteAllowed ? role : role.slice(0, -suffix.length);
+      const result = engine.addAgent({ name, specialty, icon, contextWriteAllowed }, id);
+      checkWorkspace(result.ok, "Invalid worker identity or role.");
+      descriptor = result.agent;
+    }
+    checkWorkspace(descriptor.name === name && descriptor.role === role && descriptor.icon === icon &&
+      descriptor.contextWriteAllowed === contextWriteAllowed, "Agent conflicts with its identity or permissions.");
+    checkWorkspace(Number.isInteger(x) && x >= 16 && x <= VIEWBOX.width - descriptor.w - 16 &&
+      Number.isInteger(y) && y >= 16 && y <= VIEWBOX.height - descriptor.h - 16, "Invalid graph position.");
+    positions[id] = { x, y };
+  }
+  checkWorkspace(engine.getSnapshot().agents.every((a, index) => a.id === agents[index].id),
+    "Unexpected order for the preset team.");
+  const allowed = new Set(routes);
+  checkWorkspace(allowed.size === routes.length && routes.every(route => {
+    if (typeof route !== "string") return false;
+    const parts = route.split("->");
+    return parts.length === 2 && parts[0] !== parts[1] && parts.every(id => ids.has(id));
+  }) && agents.slice(1).every(({ id }) =>
+    allowed.has("orchestrator->" + id) && allowed.has(id + "->orchestrator")), "Invalid or missing connection.");
+  engine.setDirectedRoutes(routes);
+
+  for (const entry of contexts) {
+    fields(entry, ["id", "kind", "invalidated", "versions"]);
+    checkWorkspace(Array.isArray(entry.versions) && entry.versions.length > 0 && entry.versions.length <= 50);
+    for (const version of entry.versions) {
+      fields(version, ["title", "text"]);
+      workspaceText(version.title, 200);
+      workspaceText(version.text, 32768);
+    }
+    workspaceText(entry.id, 60);
+    workspaceText(entry.kind, 32);
+    checkWorkspace(typeof entry.invalidated === "boolean");
+  }
+  checkContextBudget(contexts);
+
+  // Replay content under the local operator. Files cannot assert historical authorship.
+  for (const { id, kind, invalidated, versions } of contexts) {
+    versions.forEach(({ title, text }, index) => {
+      const result = index === 0 ? engine.publishContext({ id, kind, title, text })
+        : engine.updateContext({ contextId: id, expectedVersion: index, title, text });
+      checkWorkspace(result.ok && result.record.version === index + 1, "Invalid context or version.");
+    });
+    if (invalidated) checkWorkspace(engine.invalidateContext({ contextId: id, expectedVersion: versions.length }).ok);
+  }
+  return { engine, positions, guideHidden, zoom };
+}
+
+  // --- workspace-storage.js ---
+
+const WORKSPACE_KEY = "uao.public.workspace";
+
+class WorkspaceStorage {
+  constructor(browser, report) {
+    this.browser = browser;
+    this.report = report;
+    this.check = event => {
+      if (event.key != null && event.key !== WORKSPACE_KEY) return;
+      try {
+        if (this.storage.getItem(WORKSPACE_KEY) !== this.base) this.conflict();
+      } catch {
+        this.report("Save failed", "Storage unavailable. Export before leaving.");
+      }
+    };
+  }
+
+  load(options) {
+    try {
+      this.storage = this.browser.localStorage;
+      this.base = this.storage.getItem(WORKSPACE_KEY);
+      this.browser.addEventListener?.("storage", this.check);
+      this.browser.addEventListener?.("pageshow", this.check);
+      this.locks = this.browser.navigator?.locks;
+    } catch {
+      this.report("Unsaved", "Storage unavailable. Export before leaving.");
+      return;
+    }
+    try {
+      let candidate;
+      if (this.base !== null) {
+        const separator = this.base.indexOf("\n");
+        const revision = this.base.slice(0, separator);
+        if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(revision)) {
+          throw new Error("Invalid local record.");
+        }
+        this.saved = this.base.slice(separator + 1);
+        candidate = decodeWorkspace(this.saved, options);
+        this.latest = this.saved;
+      }
+      if (!this.locks) this.report("Unsaved", "Safe saving requires Web Locks. Use HTTPS or loopback and export before leaving.");
+      else if (candidate) this.report("Saved", "Restored from this browser.");
+      else this.report("", "Changes save automatically in this browser.");
+      return candidate;
+    } catch (error) {
+      this.blocked = true;
+      this.report("Restore failed", error.message + " Saved data untouched. Import or reset to replace it.");
+    }
+  }
+
+  conflict() {
+    this.stale = true;
+    this.report("Conflict", "Another tab changed this workspace. Export your changes, then reload.");
+  }
+
+  async save(raw, replace = false) {
+    if (!this.locks || this.stale) return;
+    if (replace) this.blocked = false;
+    if (this.blocked) return;
+    if (raw === this.latest) return;
+    this.latest = raw;
+    const ticket = {};
+    this.ticket = ticket;
+    this.report("Unsaved", "Saving in this browser…");
+    try {
+      await this.locks.request(WORKSPACE_KEY, () => {
+        if (ticket !== this.ticket || this.stale) return;
+        if (this.storage.getItem(WORKSPACE_KEY) !== this.base) return this.conflict();
+        if (raw !== this.saved) {
+          const record = this.browser.crypto.randomUUID() + "\n" + raw;
+          this.storage.setItem(WORKSPACE_KEY, record);
+          this.base = record;
+          this.saved = raw;
+        }
+        this.report("Saved", "Saved in this browser.");
+      });
+    } catch {
+      if (ticket === this.ticket) {
+        this.latest = undefined;
+        this.report("Save failed", "Check storage permissions or free space. Export before leaving. The next edit retries.");
+      }
+    }
+  }
+
+  unsaved(reason) {
+    this.ticket = null;
+    this.latest = undefined;
+    this.report("Unsaved", reason);
+  }
+
+  dispose() {
+    this.browser?.removeEventListener?.("storage", this.check);
+    this.browser?.removeEventListener?.("pageshow", this.check);
+  }
+}
+
+  // --- workspace-menu.js ---
+
+function workspaceMenu(doc, trigger, actions) {
+  const dialog = createEl(doc, "dialog", "workspace-dialog");
+  dialog.setAttribute("aria-label", "Workspace");
+  const heading = createEl(doc, "h2", "", "Workspace");
+  const status = createEl(doc, "p", "small");
+  status.setAttribute("role", "status");
+  const note = createEl(doc, "p", "small muted",
+    "Local to this browser. Clearing site data removes your save. Exports include agents, layout, applied permissions, preferences and all context versions. Content may be sensitive. Keep files private. Tasks and drafts last only this session.");
+  const message = createEl(doc, "p", "small");
+  message.setAttribute("role", "alert");
+  const controls = createEl(doc, "div", "workspace-actions");
+  const file = createEl(doc, "input");
+  file.type = "file";
+  file.accept = ".json,application/json";
+  file.hidden = true;
+  dialog.append(heading, status, note, message, controls, file);
+  doc.body.appendChild(dialog);
+  trigger.setAttribute("aria-haspopup", "dialog");
+  trigger.setAttribute("aria-live", "polite");
+
+  function button(label, click) {
+    const b = createEl(doc, "button", "", label);
+    b.addEventListener("click", click);
+    return b;
+  }
+
+  function preview(label, summary, replace) {
+    message.textContent = summary + " Replace this workspace and discard session tasks and drafts?";
+    const cancel = button("Cancel", () => dialog.close());
+    controls.replaceChildren(cancel, button(label, () => {
+      if (!actions.replace(replace)) {
+        message.textContent = "Wait for the current run to finish, then try again.";
+        return;
+      }
+      dialog.close();
+    }));
+    cancel.focus?.();
+  }
+
+  let attempt = 0;
+  dialog.addEventListener("close", () => { attempt++; });
+  file.addEventListener("change", async () => {
+    const selected = file.files[0];
+    if (!selected) return;
+    file.value = "";
+    const current = ++attempt;
+    try {
+      if (selected.size > WORKSPACE_LIMIT) throw new Error("Workspace exceeds 1 MiB.");
+      const raw = await selected.text();
+      if (current !== attempt) return;
+      const candidate = actions.decode(raw);
+      const snap = candidate.engine.getSnapshot();
+      preview("Replace workspace",
+        `${snap.agents.length} agents, ${snap.directedRoutes.length} directed routes, ${snap.contexts.length} context entries. Context will be republished by you.`, candidate);
+    } catch (error) {
+      if (current !== attempt) return;
+      message.textContent = "Import failed. " + error.message + " Current workspace unchanged.";
+    }
+  });
+
+  trigger.addEventListener("click", () => {
+    message.textContent = "";
+    controls.replaceChildren(
+      button("Export workspace", () => {
+        try {
+          const link = createEl(doc, "a");
+          link.href = URL.createObjectURL(new Blob([actions.encode()], { type: "application/json" }));
+          link.download = "uao-workspace.json";
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        } catch (error) { message.textContent = "Export failed. " + error.message; }
+      }),
+      button("Import workspace", () => file.click()),
+      button("Reset workspace", () => {
+        attempt++;
+        preview("Confirm reset", "Restore the original example team and welcome guide.", null);
+      }),
+      button("Close", () => dialog.close())
+    );
+    dialog.showModal();
+  });
+  return (label, detail) => {
+    trigger.textContent = label ? "Workspace · " + label : "Workspace";
+    trigger.title = detail;
+    status.textContent = detail;
+  };
+}
+
   // --- web-workbench.js ---
 
 /**
@@ -12639,6 +12992,9 @@ class DashboardController {
  * UAO core (`BrowserWorkspaceEngine` -> TaskEngine, PermissionEngine, SharedContextStore,
  * TelemetryLog, EfficiencyEngine, and PermissionAuditLog with HMAC-SHA256 opaque refs).
  */
+
+
+
 
 
 
@@ -12770,39 +13126,49 @@ class BrowserWorkbenchApp {
     this._recentConnections = new Map();
     this._connectionStats = new Map();
 
-    this.workspace = new BrowserWorkspaceEngine({
+    this._engineOptions = {
       preset: options.preset || "example",
       providerDelayMs:
         typeof options.providerDelayMs === "number"
           ? options.providerDelayMs
           : 900,
       onTransit: (transit) => this._enqueueTransit(transit),
+    };
+    this._refs = this._queryRefs();
+    const reportStorage = workspaceMenu(this._doc, this._refs.resetBtn, {
+      encode: () => this._encode(),
+      decode: raw => decodeWorkspace(raw, this._engineOptions),
+      replace: candidate => this._replaceWorkspace(candidate),
     });
+    this._storage = new WorkspaceStorage(options.browser ?? this._doc.defaultView, reportStorage);
+    const restored = this._storage.load(this._engineOptions);
+    this.workspace = restored?.engine ?? new BrowserWorkspaceEngine(this._engineOptions);
+    this._tour.hidden = restored?.guideHidden ?? false;
+    this._zoom = restored?.zoom ?? 1;
 
     const initialSnap = this.workspace.getSnapshot();
-    this._nodePositions = buildDefaultPositions(initialSnap.agents);
-    this.policyStore = new PolicyStore({
-      agentIds: initialSnap.agents.map((a) => a.id),
-      initialRoutes: initialSnap.directedRoutes,
-      simulated: false,
-    });
-    
-    this._refs = this._queryRefs();
+    this._nodePositions = restored?.positions ?? buildDefaultPositions(initialSnap.agents);
+    this._bindWorkspace(initialSnap);
     this._configureHeaderAndChrome();
     this._buildWorkbenchDeck();
     this._initViews(options, initialSnap);
     this._bindControls();
 
-    this._unsubWorkspace = this.workspace.subscribe((snap) =>
-      this._onWorkspaceSnapshot(snap)
-    );
-    this._unsubPolicy = this.policyStore.subscribe(() => {
-      this._renderAll(this.workspace.getSnapshot());
-    });
-
     this._zoom = this.graphView.setZoom(this._zoom);
     this._syncZoomLabel();
     this._renderAll(initialSnap);
+  }
+
+  _bindWorkspace(snap) {
+    this._unsubWorkspace?.();
+    this._unsubPolicy?.();
+    this.policyStore = new PolicyStore({
+      agentIds: snap.agents.map(a => a.id),
+      initialRoutes: snap.directedRoutes,
+      simulated: false,
+    });
+    this._unsubWorkspace = this.workspace.subscribe(next => this._onWorkspaceSnapshot(next));
+    this._unsubPolicy = this.policyStore.subscribe(() => this._renderAll(this.workspace.getSnapshot()));
   }
 
   _byId(id) {
@@ -12869,10 +13235,6 @@ class BrowserWorkbenchApp {
       "Clear the team to the Orchestrator only and build your own agents and tasks";
 
     this._refs.editConnectionsBtn.title = "";
-    this._refs.resetBtn.textContent = "Reset workspace";
-    this._refs.resetBtn.title =
-      "Clear tasks and shared context. Custom connections are kept.";
-
     this._guideToggleBtn = createEl(this._doc, "button", "toggle-btn", "Guide");
     this._guideToggleBtn.type = "button";
     this._guideToggleBtn.id = "guideToggle";
@@ -12880,6 +13242,7 @@ class BrowserWorkbenchApp {
     this._guideToggleBtn.setAttribute("aria-pressed", "true");
     this._guideToggleBtn.addEventListener("click", () => {
       this._tour.hidden = !this._tour.hidden;
+      this._save();
       this._renderGuide(this.workspace.getSnapshot());
     });
     this._refs.editConnectionsBtn.parentNode.insertBefore(
@@ -13241,6 +13604,7 @@ class BrowserWorkbenchApp {
       nodePositions: this._nodePositions,
       onSelectAgent: (id) => this.select("agent", id),
       onSelectConnection: (id) => this.select("connection", id),
+      onNodeMoveEnd: () => this._save(),
       onNodeMove: (agentId, pos) => {
         this._nodePositions[agentId] = pos;
         this._renderGraph(this.workspace.getSnapshot());
@@ -13332,10 +13696,6 @@ class BrowserWorkbenchApp {
       this.startEmptyWorkspace();
     });
 
-    this._refs.resetBtn.addEventListener("click", () => {
-      this.resetWorkspace();
-    });
-
     this._refs.editConnectionsBtn.addEventListener("click", () => {
       if (this._selection.type === "add_connection") {
         this.select("agent", "orchestrator");
@@ -13363,16 +13723,19 @@ class BrowserWorkbenchApp {
     this._refs.zoomOutBtn.addEventListener("click", () => {
       this._zoom = this.graphView.setZoom(this._zoom - 0.15);
       this._syncZoomLabel();
+      this._save();
     });
 
     this._refs.zoomInBtn.addEventListener("click", () => {
       this._zoom = this.graphView.setZoom(this._zoom + 0.15);
       this._syncZoomLabel();
+      this._save();
     });
 
     this._refs.zoomResetBtn.addEventListener("click", () => {
       this._zoom = this.graphView.fitToView();
       this._syncZoomLabel();
+      this._save();
     });
 
     this._refs.resetLayoutBtn.addEventListener("click", () => {
@@ -13382,6 +13745,7 @@ class BrowserWorkbenchApp {
       this._renderGraph(snap);
       this.animator.refreshGeometry();
       this._syncLayoutResetButton(snap);
+      this._save(snap);
     });
   }
 
@@ -13548,6 +13912,7 @@ class BrowserWorkbenchApp {
       this._syncAgentsToViews(snap);
     }
     this._renderAll(snap);
+    this._save(snap);
   }
 
   select(type, id) {
@@ -13623,8 +13988,17 @@ class BrowserWorkbenchApp {
     this._setFeedback("Communication routes restored to workspace defaults.", "info");
   }
 
+  _confirmStart() {
+    const snap = this.workspace.getSnapshot();
+    if (this._busyForm || snap.executionState.busy) return false;
+    const changed = snap.tasks.length || snap.contexts.length || snap.preset !== "example" ||
+      snap.policyRevision > 1 || !isDefaultLayout(this._nodePositions, snap.agents);
+    return !changed || !this._doc.defaultView ||
+      this._doc.defaultView.confirm("Replace your current workspace with this starting point? Export first to keep a copy.");
+  }
+
   async runExampleWorkflow() {
-    if (this._busyForm) return;
+    if (!this._confirmStart()) return;
     this._busyForm = true;
     this._tour.flags = {};
     delete this._tour.expanded;
@@ -13652,6 +14026,7 @@ class BrowserWorkbenchApp {
   }
 
   startEmptyWorkspace() {
+    if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("empty");
     this._nodePositions = buildDefaultPositions(snap.agents);
@@ -13661,23 +14036,50 @@ class BrowserWorkbenchApp {
     this._tour = { kind: "scratch", hidden: false, flags: {} };
     this._setFeedback("");
     this._renderAll(snap);
+    this._save(snap);
+  }
+
+  _encode(snap = this.workspace.getSnapshot()) {
+    return encodeWorkspace(snap, this._nodePositions, this._tour.hidden, this._zoom);
+  }
+
+  _save(snap, replace = false) {
+    try {
+      return this._storage.save(this._encode(snap), replace);
+    } catch (error) {
+      this._storage.unsaved(error.message);
+    }
   }
 
   resetWorkspace() {
+    return this._replaceWorkspace(null);
+  }
+
+  _replaceWorkspace(candidate) {
+    if (this._busyForm || this.workspace.getSnapshot().executionState.busy) return false;
+    const engine = candidate?.engine ?? new BrowserWorkspaceEngine(this._engineOptions);
+    const snap = engine.getSnapshot();
     this._resetTransientState();
-    if (this._tour.kind !== "welcome") this._tour.flags = {};
-    delete this._tour.expanded;
-    const current = this.workspace.getSnapshot();
-    const snap = this.workspace.reset(current.preset, { preserveRoutes: true });
-    this._syncAgentsToViews(snap);
+    this.workspace = engine;
+    this._bindWorkspace(snap);
+    this._tour = { kind: "welcome", hidden: candidate?.guideHidden ?? false, flags: {} };
+    this._nodePositions = candidate?.positions ?? buildDefaultPositions(snap.agents);
+    this._zoom = this.graphView.setZoom(candidate?.zoom ?? 1);
+    this._syncZoomLabel();
     this._selection = { type: "agent", id: "orchestrator" };
-    this._setFeedback(
-      snap.preset === "empty"
-        ? "Workspace reset. Only the Orchestrator remains."
-        : "Workspace reset: tasks and shared context cleared. Your connection changes were kept.",
-      "info"
-    );
+    this._activeWorkbenchTab = "tasks";
+    this._preferredAgent = null;
+    this._ctxEditDraft = "";
+    for (const form of ["wbTaskForm", "wbAgentForm", "wbContextForm"]) this._byId(form).reset?.();
+    this._ctxActorSelect.value = "operator";
+    this._taskCtxRefSelect.value = "";
+    this._filterMode = "all";
+    this._refs.activeOnlyInput.checked = this._refs.recentOnlyInput.checked = false;
+    this._syncAgentsToViews(snap);
+    this._setFeedback(candidate ? "Workspace imported." : "Workspace reset.", "info");
     this._renderAll(snap);
+    this._save(snap, true);
+    return true;
   }
 
   async _handleCreateTask(autoStart) {
@@ -13958,6 +14360,16 @@ class BrowserWorkbenchApp {
     }
   }
 
+  _contextFits(version, contextId) {
+    try {
+      checkContextAddition(this.workspace.getSnapshot(), version, contextId);
+      return true;
+    } catch (error) {
+      this._setFeedback(error.message, "bad");
+      return false;
+    }
+  }
+
   _handlePublishContext() {
     const actorRaw = this._ctxActorSelect.value;
     const actorAgentId = actorRaw === "operator" ? undefined : actorRaw;
@@ -13965,6 +14377,7 @@ class BrowserWorkbenchApp {
     const title = this._ctxTitleInput.value.trim();
     const text = this._ctxTextInput.value.trim();
 
+    if (!this._contextFits({ kind, title, text })) return;
     const res = this.workspace.publishContext({ actorAgentId, kind, title, text });
     if (!res.ok) {
       if (res.denied) {
@@ -13996,6 +14409,7 @@ class BrowserWorkbenchApp {
       this._setFeedback("Context content cannot be empty.", "bad");
       return;
     }
+    if (!this._contextFits({ title: ctxView.current.title, text: nextText }, ctxView.current.id)) return;
     const res = this.workspace.updateContext({
       scopeId: ctxView.current.scopeId,
       contextId: ctxView.current.id,
@@ -14195,6 +14609,7 @@ class BrowserWorkbenchApp {
       "guideCloseBtn",
       () => {
         this._tour.hidden = true;
+        this._save();
         this._guideToggleBtn.focus?.();
         this._renderGuide(this.workspace.getSnapshot());
       },
@@ -14308,6 +14723,7 @@ class BrowserWorkbenchApp {
   }
 
   startExampleTour() {
+    if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("example");
     this._nodePositions = buildDefaultPositions(snap.agents);
@@ -14318,6 +14734,7 @@ class BrowserWorkbenchApp {
     this._taskDescInput.value = "";
     this._setFeedback("");
     this._renderAll(snap);
+    this._save(snap);
   }
 
   _resetTransientState() {
@@ -15281,6 +15698,7 @@ class BrowserWorkbenchApp {
   }
 
   dispose() {
+    this._storage.dispose();
     clearTimeout(this._highlightTimer);
     this._disposeHelp();
     this.animator.clear();

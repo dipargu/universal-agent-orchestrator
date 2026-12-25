@@ -15,6 +15,9 @@ import { GraphView } from "./graph-view.js";
 import { InspectorView } from "./inspector-view.js";
 import { MatrixView } from "./matrix-view.js";
 import { ActivityView } from "./activity-view.js";
+import { checkContextAddition, decodeWorkspace, encodeWorkspace } from "./workspace-file.js";
+import { WorkspaceStorage } from "./workspace-storage.js";
+import { workspaceMenu } from "./workspace-menu.js";
 import { isDefaultLayout } from "./geometry.js";
 
 function formatDurationMs(value) {
@@ -139,39 +142,49 @@ export class BrowserWorkbenchApp {
     this._recentConnections = new Map();
     this._connectionStats = new Map();
 
-    this.workspace = new BrowserWorkspaceEngine({
+    this._engineOptions = {
       preset: options.preset || "example",
       providerDelayMs:
         typeof options.providerDelayMs === "number"
           ? options.providerDelayMs
           : 900,
       onTransit: (transit) => this._enqueueTransit(transit),
+    };
+    this._refs = this._queryRefs();
+    const reportStorage = workspaceMenu(this._doc, this._refs.resetBtn, {
+      encode: () => this._encode(),
+      decode: raw => decodeWorkspace(raw, this._engineOptions),
+      replace: candidate => this._replaceWorkspace(candidate),
     });
+    this._storage = new WorkspaceStorage(options.browser ?? this._doc.defaultView, reportStorage);
+    const restored = this._storage.load(this._engineOptions);
+    this.workspace = restored?.engine ?? new BrowserWorkspaceEngine(this._engineOptions);
+    this._tour.hidden = restored?.guideHidden ?? false;
+    this._zoom = restored?.zoom ?? 1;
 
     const initialSnap = this.workspace.getSnapshot();
-    this._nodePositions = buildDefaultPositions(initialSnap.agents);
-    this.policyStore = new PolicyStore({
-      agentIds: initialSnap.agents.map((a) => a.id),
-      initialRoutes: initialSnap.directedRoutes,
-      simulated: false,
-    });
-    
-    this._refs = this._queryRefs();
+    this._nodePositions = restored?.positions ?? buildDefaultPositions(initialSnap.agents);
+    this._bindWorkspace(initialSnap);
     this._configureHeaderAndChrome();
     this._buildWorkbenchDeck();
     this._initViews(options, initialSnap);
     this._bindControls();
 
-    this._unsubWorkspace = this.workspace.subscribe((snap) =>
-      this._onWorkspaceSnapshot(snap)
-    );
-    this._unsubPolicy = this.policyStore.subscribe(() => {
-      this._renderAll(this.workspace.getSnapshot());
-    });
-
     this._zoom = this.graphView.setZoom(this._zoom);
     this._syncZoomLabel();
     this._renderAll(initialSnap);
+  }
+
+  _bindWorkspace(snap) {
+    this._unsubWorkspace?.();
+    this._unsubPolicy?.();
+    this.policyStore = new PolicyStore({
+      agentIds: snap.agents.map(a => a.id),
+      initialRoutes: snap.directedRoutes,
+      simulated: false,
+    });
+    this._unsubWorkspace = this.workspace.subscribe(next => this._onWorkspaceSnapshot(next));
+    this._unsubPolicy = this.policyStore.subscribe(() => this._renderAll(this.workspace.getSnapshot()));
   }
 
   _byId(id) {
@@ -238,10 +251,6 @@ export class BrowserWorkbenchApp {
       "Clear the team to the Orchestrator only and build your own agents and tasks";
 
     this._refs.editConnectionsBtn.title = "";
-    this._refs.resetBtn.textContent = "Reset workspace";
-    this._refs.resetBtn.title =
-      "Clear tasks and shared context. Custom connections are kept.";
-
     this._guideToggleBtn = createEl(this._doc, "button", "toggle-btn", "Guide");
     this._guideToggleBtn.type = "button";
     this._guideToggleBtn.id = "guideToggle";
@@ -249,6 +258,7 @@ export class BrowserWorkbenchApp {
     this._guideToggleBtn.setAttribute("aria-pressed", "true");
     this._guideToggleBtn.addEventListener("click", () => {
       this._tour.hidden = !this._tour.hidden;
+      this._save();
       this._renderGuide(this.workspace.getSnapshot());
     });
     this._refs.editConnectionsBtn.parentNode.insertBefore(
@@ -610,6 +620,7 @@ export class BrowserWorkbenchApp {
       nodePositions: this._nodePositions,
       onSelectAgent: (id) => this.select("agent", id),
       onSelectConnection: (id) => this.select("connection", id),
+      onNodeMoveEnd: () => this._save(),
       onNodeMove: (agentId, pos) => {
         this._nodePositions[agentId] = pos;
         this._renderGraph(this.workspace.getSnapshot());
@@ -701,10 +712,6 @@ export class BrowserWorkbenchApp {
       this.startEmptyWorkspace();
     });
 
-    this._refs.resetBtn.addEventListener("click", () => {
-      this.resetWorkspace();
-    });
-
     this._refs.editConnectionsBtn.addEventListener("click", () => {
       if (this._selection.type === "add_connection") {
         this.select("agent", "orchestrator");
@@ -732,16 +739,19 @@ export class BrowserWorkbenchApp {
     this._refs.zoomOutBtn.addEventListener("click", () => {
       this._zoom = this.graphView.setZoom(this._zoom - 0.15);
       this._syncZoomLabel();
+      this._save();
     });
 
     this._refs.zoomInBtn.addEventListener("click", () => {
       this._zoom = this.graphView.setZoom(this._zoom + 0.15);
       this._syncZoomLabel();
+      this._save();
     });
 
     this._refs.zoomResetBtn.addEventListener("click", () => {
       this._zoom = this.graphView.fitToView();
       this._syncZoomLabel();
+      this._save();
     });
 
     this._refs.resetLayoutBtn.addEventListener("click", () => {
@@ -751,6 +761,7 @@ export class BrowserWorkbenchApp {
       this._renderGraph(snap);
       this.animator.refreshGeometry();
       this._syncLayoutResetButton(snap);
+      this._save(snap);
     });
   }
 
@@ -917,6 +928,7 @@ export class BrowserWorkbenchApp {
       this._syncAgentsToViews(snap);
     }
     this._renderAll(snap);
+    this._save(snap);
   }
 
   select(type, id) {
@@ -992,8 +1004,17 @@ export class BrowserWorkbenchApp {
     this._setFeedback("Communication routes restored to workspace defaults.", "info");
   }
 
+  _confirmStart() {
+    const snap = this.workspace.getSnapshot();
+    if (this._busyForm || snap.executionState.busy) return false;
+    const changed = snap.tasks.length || snap.contexts.length || snap.preset !== "example" ||
+      snap.policyRevision > 1 || !isDefaultLayout(this._nodePositions, snap.agents);
+    return !changed || !this._doc.defaultView ||
+      this._doc.defaultView.confirm("Replace your current workspace with this starting point? Export first to keep a copy.");
+  }
+
   async runExampleWorkflow() {
-    if (this._busyForm) return;
+    if (!this._confirmStart()) return;
     this._busyForm = true;
     this._tour.flags = {};
     delete this._tour.expanded;
@@ -1021,6 +1042,7 @@ export class BrowserWorkbenchApp {
   }
 
   startEmptyWorkspace() {
+    if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("empty");
     this._nodePositions = buildDefaultPositions(snap.agents);
@@ -1030,23 +1052,50 @@ export class BrowserWorkbenchApp {
     this._tour = { kind: "scratch", hidden: false, flags: {} };
     this._setFeedback("");
     this._renderAll(snap);
+    this._save(snap);
+  }
+
+  _encode(snap = this.workspace.getSnapshot()) {
+    return encodeWorkspace(snap, this._nodePositions, this._tour.hidden, this._zoom);
+  }
+
+  _save(snap, replace = false) {
+    try {
+      return this._storage.save(this._encode(snap), replace);
+    } catch (error) {
+      this._storage.unsaved(error.message);
+    }
   }
 
   resetWorkspace() {
+    return this._replaceWorkspace(null);
+  }
+
+  _replaceWorkspace(candidate) {
+    if (this._busyForm || this.workspace.getSnapshot().executionState.busy) return false;
+    const engine = candidate?.engine ?? new BrowserWorkspaceEngine(this._engineOptions);
+    const snap = engine.getSnapshot();
     this._resetTransientState();
-    if (this._tour.kind !== "welcome") this._tour.flags = {};
-    delete this._tour.expanded;
-    const current = this.workspace.getSnapshot();
-    const snap = this.workspace.reset(current.preset, { preserveRoutes: true });
-    this._syncAgentsToViews(snap);
+    this.workspace = engine;
+    this._bindWorkspace(snap);
+    this._tour = { kind: "welcome", hidden: candidate?.guideHidden ?? false, flags: {} };
+    this._nodePositions = candidate?.positions ?? buildDefaultPositions(snap.agents);
+    this._zoom = this.graphView.setZoom(candidate?.zoom ?? 1);
+    this._syncZoomLabel();
     this._selection = { type: "agent", id: "orchestrator" };
-    this._setFeedback(
-      snap.preset === "empty"
-        ? "Workspace reset. Only the Orchestrator remains."
-        : "Workspace reset: tasks and shared context cleared. Your connection changes were kept.",
-      "info"
-    );
+    this._activeWorkbenchTab = "tasks";
+    this._preferredAgent = null;
+    this._ctxEditDraft = "";
+    for (const form of ["wbTaskForm", "wbAgentForm", "wbContextForm"]) this._byId(form).reset?.();
+    this._ctxActorSelect.value = "operator";
+    this._taskCtxRefSelect.value = "";
+    this._filterMode = "all";
+    this._refs.activeOnlyInput.checked = this._refs.recentOnlyInput.checked = false;
+    this._syncAgentsToViews(snap);
+    this._setFeedback(candidate ? "Workspace imported." : "Workspace reset.", "info");
     this._renderAll(snap);
+    this._save(snap, true);
+    return true;
   }
 
   async _handleCreateTask(autoStart) {
@@ -1327,6 +1376,16 @@ export class BrowserWorkbenchApp {
     }
   }
 
+  _contextFits(version, contextId) {
+    try {
+      checkContextAddition(this.workspace.getSnapshot(), version, contextId);
+      return true;
+    } catch (error) {
+      this._setFeedback(error.message, "bad");
+      return false;
+    }
+  }
+
   _handlePublishContext() {
     const actorRaw = this._ctxActorSelect.value;
     const actorAgentId = actorRaw === "operator" ? undefined : actorRaw;
@@ -1334,6 +1393,7 @@ export class BrowserWorkbenchApp {
     const title = this._ctxTitleInput.value.trim();
     const text = this._ctxTextInput.value.trim();
 
+    if (!this._contextFits({ kind, title, text })) return;
     const res = this.workspace.publishContext({ actorAgentId, kind, title, text });
     if (!res.ok) {
       if (res.denied) {
@@ -1365,6 +1425,7 @@ export class BrowserWorkbenchApp {
       this._setFeedback("Context content cannot be empty.", "bad");
       return;
     }
+    if (!this._contextFits({ title: ctxView.current.title, text: nextText }, ctxView.current.id)) return;
     const res = this.workspace.updateContext({
       scopeId: ctxView.current.scopeId,
       contextId: ctxView.current.id,
@@ -1564,6 +1625,7 @@ export class BrowserWorkbenchApp {
       "guideCloseBtn",
       () => {
         this._tour.hidden = true;
+        this._save();
         this._guideToggleBtn.focus?.();
         this._renderGuide(this.workspace.getSnapshot());
       },
@@ -1677,6 +1739,7 @@ export class BrowserWorkbenchApp {
   }
 
   startExampleTour() {
+    if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("example");
     this._nodePositions = buildDefaultPositions(snap.agents);
@@ -1687,6 +1750,7 @@ export class BrowserWorkbenchApp {
     this._taskDescInput.value = "";
     this._setFeedback("");
     this._renderAll(snap);
+    this._save(snap);
   }
 
   _resetTransientState() {
@@ -2650,6 +2714,7 @@ export class BrowserWorkbenchApp {
   }
 
   dispose() {
+    this._storage.dispose();
     clearTimeout(this._highlightTimer);
     this._disposeHelp();
     this.animator.clear();

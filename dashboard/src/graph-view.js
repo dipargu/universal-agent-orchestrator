@@ -33,6 +33,7 @@ export class GraphView {
     this._onSelectAgent = options.onSelectAgent;
     this._onSelectConnection = options.onSelectConnection;
     this._onNodeMove = options.onNodeMove;
+    this._onNodeMoveEnd = options.onNodeMoveEnd;
 
     this._edgeElements = new Map(); // connectionId -> { line, hit, label }
     this._edgeGeometries = new Map(); // connectionId -> { points, d, labelPos, bidirectional, agentA, agentB }
@@ -214,8 +215,7 @@ export class GraphView {
       const wasMoved = this._dragState.moved;
       this._dragState = null;
       if (wasMoved) {
-        // Defer clearing so click handler right after pointerup doesn't fire selection unexpectedly.
-        setTimeout(() => {}, 0);
+        this._onNodeMoveEnd?.();
       }
     };
 

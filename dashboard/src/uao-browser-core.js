@@ -5309,6 +5309,7 @@ __exp.BrowserSimulatedProvider = BrowserSimulatedProvider;
   __factories["browser/browser-workspace.js"] = function (__req, __exp) {
 const { PermissionDeniedError, PermissionEngine, TaskEngine } = __req("../core/index.js");
 const { systemClock } = __req("../core/runtime.js");
+const { containsKnownSecret } = __req("../core/sanitization.js");
 const { BrowserSimulatedProvider } = __req("./browser-provider.js");
 const DEFAULT_SCOPE = "workspace";
 const PROVIDER_ID = "browser-sim";
@@ -5477,7 +5478,7 @@ function agentSubject(agentId) {
         agentId,
     });
 }
-function slugifyAgentId(name, existingIds, readOnly = false) {
+function agentIdRoot(name, readOnly) {
     const maxBase = readOnly ? 18 : 24;
     const baseSlug = name
         .trim()
@@ -5486,8 +5487,13 @@ function slugifyAgentId(name, existingIds, readOnly = false) {
         .replace(/^-+|-+$/g, "")
         .slice(0, maxBase)
         .replace(/-+$/, "");
-    const rootBase = baseSlug.length > 0 && /^[a-z0-9]/.test(baseSlug) ? baseSlug : "worker";
-    const root = readOnly ? `${rootBase}-readonly` : rootBase;
+    // Keep writable worker IDs outside the read-only policy namespace.
+    const reserved = ["operator", "constructor", "review"].includes(baseSlug) || /-readonly(?:-|$)/.test(baseSlug);
+    const rootBase = !baseSlug || (!readOnly && reserved) ? "worker" : baseSlug;
+    return readOnly ? `${rootBase}-readonly` : rootBase;
+}
+function slugifyAgentId(name, existingIds, readOnly) {
+    const root = agentIdRoot(name, readOnly);
     if (!existingIds.has(root) && root !== "orchestrator") {
         return root;
     }
@@ -5826,6 +5832,8 @@ class BrowserWorkspaceEngine {
         }
     }
     #notify() {
+        if (!this.#listeners.size)
+            return;
         const snap = this.getSnapshot();
         for (const listener of this.#listeners) {
             try {
@@ -5932,9 +5940,12 @@ class BrowserWorkspaceEngine {
         this.#notify();
         return { ok: true, decision };
     }
-    addAgent(input) {
+    addAgent(input, restoredId) {
         const name = input.name.trim();
         const specialty = input.specialty.trim();
+        if (containsKnownSecret(name) || containsKnownSecret(specialty)) {
+            return { ok: false, reason: "Remove credentials from the agent name or role." };
+        }
         if (!name || name.length > 40) {
             return { ok: false, reason: "Agent name must be 1 to 40 characters." };
         }
@@ -5945,7 +5956,16 @@ class BrowserWorkspaceEngine {
             return { ok: false, reason: "Workspace supports up to 8 active agents for readable graph layout." };
         }
         const readOnly = input.contextWriteAllowed === false;
-        const rawId = slugifyAgentId(name, this.#registeredAgentIds, readOnly);
+        const rawId = restoredId ?? slugifyAgentId(name, this.#registeredAgentIds, readOnly);
+        if (restoredId !== undefined) {
+            // Removed siblings can leave gaps in the generated suffixes.
+            const root = agentIdRoot(name, readOnly);
+            const suffix = rawId.slice(root.length);
+            if (this.#registeredAgentIds.has(rawId) || !rawId.startsWith(root) ||
+                (suffix && !/^-(?:[2-9]|[1-9]\d{1,8})$/.test(suffix))) {
+                return { ok: false, reason: "Invalid restored worker identity." };
+            }
+        }
         const occupied = new Set(Array.from(this.#activeAgents.values()).map((a) => `${a.x},${a.y}`));
         const slot = DYNAMIC_SLOTS.find((s) => !occupied.has(`${s.x},${s.y}`)) ?? {
             x: 72 + ((this.#activeAgents.size * 140) % 640),

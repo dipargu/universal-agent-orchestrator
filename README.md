@@ -4,7 +4,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual en `feature/real-agent-integration`** — Hito `0.8.3` de la Edición Web Pública. Pasaron 255 pruebas del proyecto y 25 del dashboard. El recorrido automatizado en Chromium cubre escritorio, pantalla reducida y móvil emulado. Queda pendiente la validación de usabilidad con personas.
+> **Estado actual en `feature/real-agent-integration`** — Hito `0.8.4` de la Edición Web Pública. Pasaron 255 pruebas del proyecto y 33 del dashboard. Se verificaron el guardado y la portabilidad en Chromium de escritorio y móvil emulado. Queda pendiente la validación con personas.
 > **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €, objetivo GitHub Pages en `/universal-agent-orchestrator/`).
 
 ---
@@ -24,7 +24,7 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta 0.8.3)
+### Implementado y probado hoy (hasta 0.8.4)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
@@ -45,13 +45,24 @@ UAO parte de la idea opuesta:
 |---|---|---|
 | `TaskEngine` y máquina de estados | Real en navegador | Real en proceso local |
 | `PermissionEngine` y `PermissionAuditLog` | Real (Web Crypto CSPRNG + RFC 2104 HMAC-SHA256) | Real (`node:crypto` + `isProxy`) |
-| Gestión dinámica de agentes y permisos dirigidos | Interactiva en sesión de navegador | Definida por el host local |
-| Contexto compartido, versiones e invalidación | Real en memoria del navegador | Real en memoria del núcleo |
+| Gestión dinámica de agentes y permisos dirigidos | Guardado local y exportación JSON | Definida por el host local |
+| Contexto compartido, versiones e invalidación | Versiones de texto reconstruidas al abrir | Real en memoria del núcleo |
 | Detección consultiva de redundancia (`EfficiencySummary`) | Real (`applied: 0`, `savings: unknown`) | Real en el núcleo |
 | Telemetría de duración | Real (`performance.now()` del navegador) | Real (`node:perf_hooks`) |
 | Inferencia / ejecución de tareas | **Simulada determinista** (`BrowserSimulatedProvider`, sin red) | `MockProvider` local y frontera opt-in WSL2/ACP |
 | Tokens, coste, cuota y actividad humana | `Unknown` (sin invención) | `Unknown` salvo fuente verificable |
-| Acceso a archivos locales, terminal o credenciales | Ninguno | Restringido al host autorizado |
+| Acceso a archivos locales, terminal o credenciales | Solo archivos JSON de espacio elegidos por el usuario | Restringido al host autorizado |
+
+### Guardado y traslado del espacio web (0.8.4)
+
+En **Workspace**, **Saved** confirma la escritura en este navegador y origen (protocolo, dominio y puerto). Espera a que termine **Unsaved** antes de cerrar. Usa HTTPS o un servidor en bucle local con Web Locks. En `file://`, modo privado o con almacenamiento bloqueado, la disponibilidad y la duración pueden variar. Borrar los datos del sitio elimina la copia. No hay sincronización ni garantía de recuperación tras un cierre brusco.
+
+- **Export workspace** descarga `uao-workspace.json` sin cifrar. Incluye equipo, posiciones, rutas aplicadas, acceso al contexto, zoom, visibilidad de la guía y todas las versiones del texto, incluso las invalidadas. El contenido puede ser sensible. No introduzcas secretos y revisa el archivo antes de compartirlo.
+- **Import workspace** valida el archivo y muestra un resumen. **Cancel** o Escape conserva el espacio activo. **Replace workspace** inicia una sesión nueva. El operador local vuelve a publicar las versiones e invalidaciones. Se descartan autores originales, fechas, etiquetas, referencias a tareas y motivos de invalidación.
+- **Reset workspace → Confirm reset** recupera el equipo inicial y la bienvenida. Las tareas, borradores, resultados, pasos del recorrido, permisos sin aplicar, selecciones, filtros, actividad, auditoría y métricas duran solo la sesión. No se reanuda trabajo al abrir.
+- **Conflict** bloquea la escritura de la pestaña desactualizada. Exporta tus cambios antes de recargar. **Save failed** conserva el guardado anterior. Libera espacio o revisa permisos y vuelve a editar. Ante **Restore failed**, la aplicación deja intacto el registro ilegible y permite trabajar en memoria. Solo una importación o un reinicio confirmados permiten sustituirlo.
+
+Consulta el [formato JSON y sus límites](docs/ARCHITECTURE.md#formato-uao-workspace-v1).
 
 ### En camino para el MVP (antes del 31 de diciembre de 2026)
 
@@ -65,7 +76,7 @@ UAO parte de la idea opuesta:
 | **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
 | **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
 | **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 – 0.8.3** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, guía por pasos y ayuda contextual | **Implementada** (pendientes licencia y publicación autorizada en Pages) |
+| **0.8.0 – 0.8.4** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, guía por pasos y ayuda contextual | **Implementada** (pendientes licencia y publicación autorizada en Pages) |
 | **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
 | **0.9** | Estabilización y preparación del lanzamiento | Planificada |
 | **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |
@@ -144,7 +155,7 @@ npm run typecheck                             # verificación estricta de tipos 
 npm test                                      # compila pruebas a dist-test/ y ejecuta node --test
 npm run control-center                        # inicia el Control Center local en loopback (modo LOCAL; LIVE deshabilitado por defecto)
 node dashboard/scripts/build-demo.mjs         # genera dashboard/src/uao-browser-core.js y demo/ de forma determinista (LF)
-node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (25 pruebas)
+node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (33 pruebas)
 ```
 
 Para previsualizar la edición web pública estática localmente (compatible con el subdirectorio `/universal-agent-orchestrator/` de GitHub Pages):
@@ -183,7 +194,7 @@ universal-agent-orchestrator/
 │   └── index.ts        # Punto de entrada público
 ├── scripts/            # Arranque local del Control Center y smoke script opt-in de Antigravity ACP
 ├── tests/              # Pruebas del núcleo, edición web, ACP, puente WSL y Control Center con node:test
-├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 21 pruebas)
+├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 33 pruebas)
 ├── demo/               # Edición web pública estática autónoma generada en LF (file:// y GitHub Pages)
 ├── tools/
 │   └── dev-runner/  # Herramienta interna temporalmente aparcada (fuera del núcleo)

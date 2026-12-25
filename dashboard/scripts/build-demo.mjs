@@ -56,6 +56,9 @@ const MODULE_ORDER = [
   "activity-view.js",
   "summary-view.js",
   "controller.js",
+  "workspace-file.js",
+  "workspace-storage.js",
+  "workspace-menu.js",
   "web-workbench.js",
   "main.js",
 ];

@@ -962,3 +962,11 @@ Las pruebas manuales del propietario sobre la Edición Web Pública (`0.8.1`) co
 
 - `git diff --check`, `npm run build`, `npm run typecheck`, `npm test` (`255/255`), `node dashboard/scripts/build-demo.mjs` y `node --test dashboard/tests/dashboard.test.js` (`22/22`) — **277/277** pruebas automatizadas en verde.
 - Aceptación interactiva en Google Chrome headless sobre `demo/` servido en `/universal-agent-orchestrator/` en escritorio (`1440×900`) y pantalla reducida (`760×900`): todos los flujos A–G superados (`0` fallos, `0` desbordamientos horizontales ni recortes visuales).
+
+<a id="adr-042"></a>
+
+## ADR-042 — Persistencia local y portabilidad de la edición web (0.8.4)
+
+**Decisión.** Un documento de configuración acotado a 1 MiB cabe en una sola entrada de `localStorage` cuando hay cuota disponible. Solo hace falta sustituir esa unidad. Web Locks serializa la comparación de revisiones y la escritura entre pestañas. Si la escritura falla, se conserva la entrada anterior. Las pestañas en conflicto mantienen cambios en memoria y permiten exportarlos.
+
+**Límites.** El [formato v1](ARCHITECTURE.md#formato-uao-workspace-v1) se considera entrada no fiable incluso al abrir la copia local. Solo se instala un candidato construido mediante operaciones autorizadas. El contexto se vuelve a publicar como operador local sin importar procedencia histórica ni conceder identidad a los datos. Se conservan las versiones y la invalidación. Las tareas y su ejecución, los registros, el estado de proveedores y los borradores quedan fuera. El almacenamiento comparte el origen y carece de cifrado propio. La persistencia general del núcleo sigue aplazada.

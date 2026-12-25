@@ -2207,3 +2207,18 @@ button.btn-quiet {
   .workbench-grid-list { grid-template-columns: minmax(0, 1fr); }
   .workbench-head .mono { margin-left: 0; }
 }
+
+.workspace-dialog {
+  width: min(26rem, 94vw);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--text);
+  padding: 20px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.workspace-dialog::backdrop { background: rgb(0 0 0 / 60%); }
+.workspace-dialog h2 { margin: 0; }
+.workspace-actions { display: grid; gap: 8px; }
+.workspace-actions button { min-height: 44px; }
