@@ -4,7 +4,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual** en `feature/real-agent-integration` — **Hito `0.8.1` (Estabilización de la Edición Web Pública)** completado y verificado ([ADR-039](docs/DECISIONS.md#adr-039), [ADR-040](docs/DECISIONS.md#adr-040)): `255/255` pruebas en `npm test` (`247` núcleo/proveedores/Control Center + `8` edición navegador) y `21/21` pruebas de dashboard (`276/276` en total), más aceptación funcional en Chromium bajo `/universal-agent-orchestrator/`, preservando `AcpProvider` ([ADR-036](docs/DECISIONS.md#adr-036)), el Control Center local ([ADR-037](docs/DECISIONS.md#adr-037)) y el puente restringido Windows-a-WSL2 ([ADR-038](docs/DECISIONS.md#adr-038)).
+> **Estado actual en `feature/real-agent-integration`** — Hito `0.8.3` de la Edición Web Pública. Pasaron 255 pruebas del proyecto y 25 del dashboard. El recorrido automatizado en Chromium cubre escritorio, pantalla reducida y móvil emulado. Queda pendiente la validación de usabilidad con personas.
 > **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €, objetivo GitHub Pages en `/universal-agent-orchestrator/`).
 
 ---
@@ -24,7 +24,7 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta 0.8.1)
+### Implementado y probado hoy (hasta 0.8.3)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
@@ -65,7 +65,7 @@ UAO parte de la idea opuesta:
 | **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
 | **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
 | **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 – 0.8.2** | **Edición Web Pública Funcional, estabilización y usabilidad** en navegador (núcleo real + proveedor determinista simulado, guía interactiva de primera visita, divulgación progresiva y preajustes de conexiones; verificada con `277/277` pruebas y Chromium en escritorio y móvil bajo `/universal-agent-orchestrator/`) | **Completada y verificada** (pendiente licencia y publicación autorizada en Pages) |
+| **0.8.0 – 0.8.3** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, guía por pasos y ayuda contextual | **Implementada** (pendientes licencia y publicación autorizada en Pages) |
 | **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
 | **0.9** | Estabilización y preparación del lanzamiento | Planificada |
 | **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |
@@ -144,7 +144,7 @@ npm run typecheck                             # verificación estricta de tipos 
 npm test                                      # compila pruebas a dist-test/ y ejecuta node --test
 npm run control-center                        # inicia el Control Center local en loopback (modo LOCAL; LIVE deshabilitado por defecto)
 node dashboard/scripts/build-demo.mjs         # genera dashboard/src/uao-browser-core.js y demo/ de forma determinista (LF)
-node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (22 pruebas)
+node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (25 pruebas)
 ```
 
 Para previsualizar la edición web pública estática localmente (compatible con el subdirectorio `/universal-agent-orchestrator/` de GitHub Pages):
@@ -152,10 +152,14 @@ Para previsualizar la edición web pública estática localmente (compatible con
 ```bash
 npm run build
 node dashboard/scripts/build-demo.mjs
-python -m http.server 8080 --directory demo   # abrir http://127.0.0.1:8080/
+python -m http.server 8080 --bind 127.0.0.1 --directory demo   # abrir http://127.0.0.1:8080/
 ```
 
 También puede abrirse directamente `demo/index.html` en un navegador moderno (`file://`) sin instalar Node.js ni iniciar servidor.
+
+En **Guide**, selecciona cualquier paso, incluso si ya está completo. **Show me where** abre el panel y resalta el control sin activarlo. Desde cero, añade dos agentes para editar una conexión entre ellos.
+
+Para completar **Share context, then duplicate**, rellena **Title** y **Content** en **Shared context**, pulsa **Add context** y después **Use in task**. En **Tasks**, comprueba **Attach context (optional)**, escribe una descripción y ejecuta una consulta de solo lectura con **Run task**. Cuando termine correctamente, pulsa **Duplicate** en esa misma fila. Consulta **Efficiency → Redundancy recommendations**. La copia conserva la versión adjunta y queda en cola. El contexto por sí solo no determina si se puede reutilizar un resultado.
 
 Para compilar en modo watch durante el desarrollo:
 

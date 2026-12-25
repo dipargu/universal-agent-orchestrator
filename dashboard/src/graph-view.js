@@ -156,6 +156,10 @@ export class GraphView {
       }
     });
 
+    const guides = [];
+    const clearGuides = () => {
+      for (const line of guides.splice(0)) line.parentNode?.removeChild(line);
+    };
     nodeEl.addEventListener("pointermove", (ev) => {
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
       const pt = toSvgPoint(ev.clientX, ev.clientY);
@@ -164,18 +168,41 @@ export class GraphView {
       if (!this._dragState.moved && Math.hypot(dx, dy) < 6) return;
       this._dragState.moved = true;
 
-      const nextX = Math.round(
+      clearGuides();
+      const snap = (axis, value, max) => {
+        if (!ev.shiftKey) return value;
+        let distance = 9;
+        let aligned = value;
+        for (const [id, pos] of Object.entries(this._nodePositions)) {
+          const delta = Math.abs(pos[axis] - value);
+          if (id !== agent.id && delta < distance && pos[axis] >= 16 && pos[axis] <= max) {
+            aligned = pos[axis];
+            distance = delta;
+          }
+        }
+        if (distance < 9) {
+          const line = createSvgEl(this._doc, "line", {
+            class: "alignment-guide",
+            x1: axis === "x" ? aligned : 0, x2: axis === "x" ? aligned : VIEWBOX.width,
+            y1: axis === "y" ? aligned : 0, y2: axis === "y" ? aligned : VIEWBOX.height,
+          });
+          guides.push(line);
+          this._nodesLayer.appendChild(line);
+        }
+        return aligned;
+      };
+      const nextX = snap("x", Math.round(
         Math.max(
           16,
           Math.min(VIEWBOX.width - agent.w - 16, this._dragState.originX + dx)
         )
-      );
-      const nextY = Math.round(
+      ), VIEWBOX.width - agent.w - 16);
+      const nextY = snap("y", Math.round(
         Math.max(
           16,
           Math.min(VIEWBOX.height - agent.h - 16, this._dragState.originY + dy)
         )
-      );
+      ), VIEWBOX.height - agent.h - 16);
       this._nodePositions[agent.id] = { x: nextX, y: nextY };
       nodeEl.setAttribute("transform", `translate(${nextX} ${nextY})`);
       this._onNodeMove(agent.id, { x: nextX, y: nextY });
@@ -183,6 +210,7 @@ export class GraphView {
 
     const endDrag = () => {
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
+      clearGuides();
       const wasMoved = this._dragState.moved;
       this._dragState = null;
       if (wasMoved) {
@@ -193,6 +221,7 @@ export class GraphView {
 
     nodeEl.addEventListener("pointerup", endDrag);
     nodeEl.addEventListener("pointercancel", endDrag);
+    nodeEl.addEventListener("lostpointercapture", endDrag);
   }
 
   setAgents(agents, nodePositions) {

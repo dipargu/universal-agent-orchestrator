@@ -10479,6 +10479,10 @@ class GraphView {
       }
     });
 
+    const guides = [];
+    const clearGuides = () => {
+      for (const line of guides.splice(0)) line.parentNode?.removeChild(line);
+    };
     nodeEl.addEventListener("pointermove", (ev) => {
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
       const pt = toSvgPoint(ev.clientX, ev.clientY);
@@ -10487,18 +10491,41 @@ class GraphView {
       if (!this._dragState.moved && Math.hypot(dx, dy) < 6) return;
       this._dragState.moved = true;
 
-      const nextX = Math.round(
+      clearGuides();
+      const snap = (axis, value, max) => {
+        if (!ev.shiftKey) return value;
+        let distance = 9;
+        let aligned = value;
+        for (const [id, pos] of Object.entries(this._nodePositions)) {
+          const delta = Math.abs(pos[axis] - value);
+          if (id !== agent.id && delta < distance && pos[axis] >= 16 && pos[axis] <= max) {
+            aligned = pos[axis];
+            distance = delta;
+          }
+        }
+        if (distance < 9) {
+          const line = createSvgEl(this._doc, "line", {
+            class: "alignment-guide",
+            x1: axis === "x" ? aligned : 0, x2: axis === "x" ? aligned : VIEWBOX.width,
+            y1: axis === "y" ? aligned : 0, y2: axis === "y" ? aligned : VIEWBOX.height,
+          });
+          guides.push(line);
+          this._nodesLayer.appendChild(line);
+        }
+        return aligned;
+      };
+      const nextX = snap("x", Math.round(
         Math.max(
           16,
           Math.min(VIEWBOX.width - agent.w - 16, this._dragState.originX + dx)
         )
-      );
-      const nextY = Math.round(
+      ), VIEWBOX.width - agent.w - 16);
+      const nextY = snap("y", Math.round(
         Math.max(
           16,
           Math.min(VIEWBOX.height - agent.h - 16, this._dragState.originY + dy)
         )
-      );
+      ), VIEWBOX.height - agent.h - 16);
       this._nodePositions[agent.id] = { x: nextX, y: nextY };
       nodeEl.setAttribute("transform", `translate(${nextX} ${nextY})`);
       this._onNodeMove(agent.id, { x: nextX, y: nextY });
@@ -10506,6 +10533,7 @@ class GraphView {
 
     const endDrag = () => {
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
+      clearGuides();
       const wasMoved = this._dragState.moved;
       this._dragState = null;
       if (wasMoved) {
@@ -10516,6 +10544,7 @@ class GraphView {
 
     nodeEl.addEventListener("pointerup", endDrag);
     nodeEl.addEventListener("pointercancel", endDrag);
+    nodeEl.addEventListener("lostpointercapture", endDrag);
   }
 
   setAgents(agents, nodePositions) {
@@ -12839,8 +12868,7 @@ class BrowserWorkbenchApp {
     this._refs.stepBtn.title =
       "Clear the team to the Orchestrator only and build your own agents and tasks";
 
-    this._refs.editConnectionsBtn.title =
-      "Choose who each agent can send messages to or receive them from";
+    this._refs.editConnectionsBtn.title = "";
     this._refs.resetBtn.textContent = "Reset workspace";
     this._refs.resetBtn.title =
       "Clear tasks and shared context. Custom connections are kept.";
@@ -12862,7 +12890,7 @@ class BrowserWorkbenchApp {
     const graphNote = this._root.querySelector(".graph-note");
     if (graphNote) {
       graphNote.textContent =
-        "Select an agent or a line to inspect it. Moving dots are real messages: task hand-offs, results and context updates.";
+        "Select an agent or line to inspect it. Shift-drag to align agents. Moving dots are real messages: task hand-offs, results and context updates.";
     }
     const emptyActivity = this._root.querySelector("#eventList .empty");
     if (emptyActivity) {
@@ -12892,6 +12920,16 @@ class BrowserWorkbenchApp {
       btn.type = "button";
       btn.id = `wbTab-${def.id}`;
       btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-controls", "wbPane-" + def.id);
+      btn.addEventListener("keydown", event => {
+        const index = tabDefs.indexOf(def);
+        const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: -1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        const tab = this._wbTabBtns[tabDefs.at(next % tabDefs.length).id];
+        tab.click();
+        tab.focus();
+      });
       btn.setAttribute("data-wb-tab", def.id);
       btn.setAttribute("aria-pressed", String(def.id === this._activeWorkbenchTab));
       btn.addEventListener("click", () => {
@@ -12908,7 +12946,10 @@ class BrowserWorkbenchApp {
       "small mono muted",
       "Simulated inference"
     );
-    head.append(tabsWrap, this._wbMetaEl);
+    this._helpButton = createEl(this._doc, "button", "context-help", "?");
+    this._helpButton.type = "button";
+    head.append(tabsWrap, this._wbMetaEl, this._helpButton);
+    this._bindHelp();
     panel.appendChild(head);
 
     this._feedbackEl = createEl(this._doc, "div", "workbench-feedback hidden");
@@ -12948,6 +12989,7 @@ class BrowserWorkbenchApp {
     );
     this._taskCtxRefSelect = createEl(this._doc, "select");
     this._taskCtxRefSelect.id = "wbTaskContextRef";
+    this._taskCtxRefSelect.addEventListener("change", () => this._renderGuide(this.workspace.getSnapshot()));
     this._taskCtxField.appendChild(this._taskCtxRefSelect);
 
     const taskActions = createEl(this._doc, "div", "local-form-actions");
@@ -12957,7 +12999,8 @@ class BrowserWorkbenchApp {
     this._queueTaskBtn = createEl(this._doc, "button", "", "Queue for later");
     this._queueTaskBtn.type = "button";
     this._queueTaskBtn.id = "wbQueueTaskBtn";
-    this._queueTaskBtn.title = "Create the task without running it; press Run on the task when ready";
+    this._queueTaskBtn.setAttribute("data-help", "Queued tasks wait for Run. Only one task can run at a time.");
+    this._taskCtxRefSelect.setAttribute("data-help", "Each task keeps the chosen version, even after an edit.");
     this._queueTaskBtn.addEventListener("click", () => {
       void this._handleCreateTask(false);
     });
@@ -13342,8 +13385,80 @@ class BrowserWorkbenchApp {
     });
   }
 
+  _bindHelp() {
+    const tip = createEl(this._doc, "div", "wb-tooltip");
+    tip.id = "workbenchTip";
+    tip.setAttribute("role", "tooltip");
+    tip.hidden = true;
+    this._doc.body.appendChild(tip);
+    const root = this._doc.body;
+    const controller = this._doc.defaultView ? new AbortController() : null;
+    const listen = (event, handler) => root.addEventListener(event, handler, { signal: controller?.signal });
+    let timer, owner, last = -Infinity;
+    const hide = () => {
+      clearTimeout(timer);
+      if (!tip.hidden) last = Date.now();
+      tip.hidden = true;
+      owner?.removeAttribute("aria-describedby");
+      owner = null;
+    };
+    const show = (button, immediate = false) => {
+      hide();
+      owner = button;
+      const display = () => {
+        if (!button.isConnected || !button.getClientRects().length) return;
+        tip.textContent = button.dataset.help;
+        if (!button.hasAttribute("aria-description")) button.setAttribute("aria-describedby", tip.id);
+        tip.hidden = false;
+        const rect = button.getBoundingClientRect();
+        tip.style.left = Math.max(8, Math.min(rect.left, innerWidth - tip.offsetWidth - 8)) + "px";
+        tip.style.top = (rect.bottom + tip.offsetHeight + 12 < innerHeight
+          ? rect.bottom + 6 : Math.max(6, rect.top - tip.offsetHeight - 6)) + "px";
+      };
+      if (immediate) display();
+      else timer = setTimeout(display, Date.now() - last < 400 ? 90 : 600);
+    };
+    for (const event of ["pointerover", "focusin"]) {
+      listen(event, e => {
+        const button = e.target.closest("[data-help]");
+        if (button && owner !== button && e.pointerType !== "touch") show(button);
+      });
+    }
+    for (const event of ["pointerout", "focusout"]) {
+      listen(event, e => {
+        if (owner?.contains(e.target) && !owner.contains(e.relatedTarget)) hide();
+      });
+    }
+    listen("click", e => {
+      if (e.target.classList.contains("context-help")) show(e.target, true);
+      else hide();
+    });
+    listen("keydown", e => { if (e.key === "Escape") hide(); });
+    this._doc.addEventListener?.("scroll", () => {
+      if (!tip.hidden || owner !== this._doc.activeElement) hide();
+    }, { capture: true, signal: controller?.signal });
+    this._disposeHelp = () => {
+      controller?.abort();
+      hide();
+      tip.parentNode?.removeChild(tip);
+    };
+  }
+
+  _failure(res, operation) {
+    const reason = res.reason || "";
+    let message = "Check the current selection and try again.";
+    if (/^Context (title|content) cannot/.test(reason)) message = "Fill in both Title and Content, then press Add context.";
+    else if (/^Context /.test(reason)) message = "Check Shared context and attach an active version to a new task.";
+    else if (/^Workspace supports/.test(reason)) message = "The eight-agent limit includes the Orchestrator. Use an existing worker or remove an unused one.";
+    else if (/^Select an active agent/.test(reason)) message = "The original agent is unavailable. Create a new task with an active agent.";
+    else if (/busy|in progress|running task/.test(reason)) message = "Wait for the running task to finish or cancel it first.";
+    else if (/^Task |^Workspace was reset/.test(reason)) message = "Check Tasks. Only a queued task can be started. Create a new task if needed.";
+    this._setFeedback(operation + " failed. " + message, "bad", null,
+      "Browser workspace / " + operation + (res.denied ? " / permission denied" : " / request rejected"));
+  }
+
   // Optional `action` ({ label, run }) renders a button next to the message.
-  _setFeedback(text, tone = "info", action = null) {
+  _setFeedback(text, tone = "info", action = null, diagnostic = "") {
     this._feedback = { text: text || "", tone };
     if (!this._feedbackEl) return;
     this._feedbackEl.replaceChildren();
@@ -13355,6 +13470,12 @@ class BrowserWorkbenchApp {
     this._feedbackEl.classList.remove("hidden");
     this._feedbackEl.setAttribute("data-tone", tone);
     this._feedbackEl.appendChild(createEl(this._doc, "span", "wb-feedback-text", text));
+    if (diagnostic) {
+      const details = createEl(this._doc, "details");
+      details.append(createEl(this._doc, "summary", "", "Technical details"),
+        createEl(this._doc, "code", "", diagnostic));
+      this._feedbackEl.appendChild(details);
+    }
     if (action) {
       const btn = createEl(this._doc, "button", "wb-feedback-action", action.label);
       btn.type = "button";
@@ -13365,6 +13486,7 @@ class BrowserWorkbenchApp {
     close.type = "button";
     close.addEventListener("click", () => this._setFeedback(""));
     this._feedbackEl.appendChild(close);
+    if (tone === "bad") this._feedbackEl.scrollIntoView?.({ block: "nearest", behavior: "instant" });
   }
 
   _enqueueTransit(transit) {
@@ -13441,7 +13563,7 @@ class BrowserWorkbenchApp {
     }
     if (type === "task") {
       const item = this.workspace.getSnapshot().tasks.find((t) => t.task.id === id);
-      if (item && item.result) this._tourMark("resultViewed");
+      if (item?.task.status === "succeeded") this._tourMark("resultViewed");
     }
     this._renderAll(this.workspace.getSnapshot());
   }
@@ -13504,6 +13626,8 @@ class BrowserWorkbenchApp {
   async runExampleWorkflow() {
     if (this._busyForm) return;
     this._busyForm = true;
+    this._tour.flags = {};
+    delete this._tour.expanded;
     this._inTransitById.clear();
     this._connectionStats.clear();
     this.animator.clear();
@@ -13514,7 +13638,7 @@ class BrowserWorkbenchApp {
     try {
       const res = await this.workspace.runExampleWorkflow();
       if (!res.ok) {
-        this._setFeedback(res.reason, "bad");
+        this._failure(res, "Demo");
       } else {
         this._setFeedback(
           "Demo finished. A duplicate task is queued with a reuse recommendation. You can cancel it or run it anyway.",
@@ -13542,6 +13666,7 @@ class BrowserWorkbenchApp {
   resetWorkspace() {
     this._resetTransientState();
     if (this._tour.kind !== "welcome") this._tour.flags = {};
+    delete this._tour.expanded;
     const current = this.workspace.getSnapshot();
     const snap = this.workspace.reset(current.preset, { preserveRoutes: true });
     this._syncAgentsToViews(snap);
@@ -13594,11 +13719,11 @@ class BrowserWorkbenchApp {
         autoStart,
       });
       if (!res.ok) {
-        this._setFeedback(res.reason, "bad");
+        this._failure(res, "Task creation");
         return;
       }
       this._taskDescInput.value = "";
-      this._afterTaskCreated(res, autoStart, contextRefs.length > 0);
+      this._afterTaskCreated(res, autoStart);
     } finally {
       this._busyForm = false;
       this._renderAll(this.workspace.getSnapshot());
@@ -13622,7 +13747,7 @@ class BrowserWorkbenchApp {
   }
 
   // Shared feedback and selection after a task is created, run or duplicated.
-  _afterTaskCreated(res, autoStart, hadContext, duplicate = false) {
+  _afterTaskCreated(res, autoStart, duplicate = false) {
     const snap = this.workspace.getSnapshot();
     const agentName =
       snap.agents.find((a) => a.id === res.task.assignedAgentId)?.name || "the agent";
@@ -13630,10 +13755,6 @@ class BrowserWorkbenchApp {
     const taskId = res.task.id;
     const finalStatus = res.result?.status || res.task.status;
     const advisory = this._isRecommendation(res.decision);
-
-    if (hadContext) this._tourMark("ctxAttached");
-    if (advisory) this._tourMark("redundancy");
-    if (autoStart && res.result) this._tourMark("taskRun");
 
     if (advisory || !this._awaitingResultClick()) {
       this._selection = { type: "task", id: taskId };
@@ -13663,7 +13784,17 @@ class BrowserWorkbenchApp {
       tone = "warn";
       action = { label: "See recommendation", run: () => this._openTaskResult(taskId) };
     }
+    if (finalStatus === "failed") return this._failedTask(taskId, res.result);
     this._setFeedback(text, tone, action);
+  }
+
+  _failedTask(taskId, result) {
+    const simulated = result?.error?.code === "simulated_task_failure";
+    this._setFeedback(simulated
+      ? "The failure simulation ran. Remove [simulate:fail] from the description and run a new task."
+      : "Task failed. Check the agent and attached context before creating a new task.",
+      "bad", { label: "View error", run: () => this._openTaskResult(taskId) },
+      simulated ? "simulated_task_failure" : "Browser task / failed");
   }
 
   async _handleStartTask(taskId) {
@@ -13673,10 +13804,10 @@ class BrowserWorkbenchApp {
     try {
       const res = await this.workspace.startTask(taskId);
       if (!res.ok) {
-        this._setFeedback(res.reason, "bad");
+        this._failure(res, "Task start");
       } else {
-        this._tourMark("taskRun");
         const status = res.result.status;
+        if (status === "failed") return this._failedTask(taskId, res.result);
         this._setFeedback(`Task ${status}.`, status === "succeeded" ? "good" : "warn", {
           label: "View result",
           run: () => this._openTaskResult(taskId),
@@ -13694,7 +13825,7 @@ class BrowserWorkbenchApp {
   _handleCancelTask(taskId) {
     const res = this.workspace.cancelTask(taskId);
     if (!res.ok) {
-      this._setFeedback(res.reason, "bad");
+      this._failure(res, "Cancellation");
       return;
     }
     this._setFeedback("Task cancelled. It will not run, and its history is kept.", "warn");
@@ -13702,6 +13833,10 @@ class BrowserWorkbenchApp {
 
   async _handleDuplicateTask(taskView) {
     if (this._busyForm) return;
+    if (taskView.contextRefs.some(ref => ref.status === "invalidated")) {
+      this._setFeedback("Cannot duplicate a task with invalidated context. In Shared context, press Use in task on an active entry and run a new task.", "bad", null, "Context reference / invalidated");
+      return;
+    }
     const task = taskView.task;
     const eq = task.metadata && task.metadata.equivalence;
     const contextRefs = (taskView.contextRefs || []).map((r) => ({
@@ -13720,11 +13855,14 @@ class BrowserWorkbenchApp {
         autoStart: false,
       });
       if (!res.ok) {
-        this._setFeedback(res.reason, "bad");
+        this._failure(res, "Duplication");
         return;
       }
       this._activeWorkbenchTab = "tasks";
-      this._afterTaskCreated(res, false, false, true);
+      if (task.status === "succeeded" && contextRefs.length && this._isRecommendation(res.decision)) {
+        this._tourMark("contextDuplicate");
+      }
+      this._afterTaskCreated(res, false, true);
       this._selection = { type: "task", id: res.task.id };
       if (!this._isRecommendation(res.decision)) {
         this._setFeedback(
@@ -13736,6 +13874,7 @@ class BrowserWorkbenchApp {
     } finally {
       this._busyForm = false;
       this._renderAll(this.workspace.getSnapshot());
+      this._feedbackEl.scrollIntoView?.({ block: "nearest", behavior: "instant" });
     }
   }
 
@@ -13752,13 +13891,14 @@ class BrowserWorkbenchApp {
     }
     const res = this.workspace.addAgent({ name, specialty, icon, contextWriteAllowed });
     if (!res.ok) {
-      this._setFeedback(res.reason, "bad");
+      this._failure(res, "Adding agent");
       return;
     }
     this._agentNameInput.value = "";
     this._agentRoleInput.value = "";
     this._selection = { type: "agent", id: res.agent.id };
     this._tourMark("agentAdded");
+    this._renderAll(this.workspace.getSnapshot());
     this._setFeedback(
       `Added "${res.agent.name}". It can already exchange messages with the Orchestrator.`,
       "good",
@@ -13771,7 +13911,7 @@ class BrowserWorkbenchApp {
     const name = snap.agents.find((a) => a.id === agentId)?.name || agentId;
     const res = this.workspace.removeAgent(agentId);
     if (!res.ok) {
-      this._setFeedback(res.reason, "bad");
+      this._failure(res, "Removing agent");
       return;
     }
     this._setFeedback(
@@ -13791,18 +13931,24 @@ class BrowserWorkbenchApp {
       text: `Policy-checked test handoff (${from} → ${to}).`,
     });
     if (!res.ok) {
-      if (/denied/i.test(res.reason)) {
+      if (res.denied || /denied/i.test(res.reason)) {
         const conn = this.policyStore.getConnectionForPair(from, to);
+        const preset = conn?.agentA === to ? nameOf(to) + " can receive" : nameOf(from) + " can send";
         this._setFeedback(
-          `Denied: ${nameOf(from)} is not allowed to send to ${nameOf(to)}. Choose "${nameOf(from)} can send" or "Both directions" on the connection, then Apply.`,
+          `Denied: ${nameOf(from)} is not allowed to send to ${nameOf(to)}. Choose "${preset}" or "Both directions" on the connection, then Apply.`,
           "bad",
           {
             label: "Edit connection",
-            run: () => (conn ? this.select("connection", conn.id) : this.openAddConnection(from)),
-          }
+            run: () => {
+              if (conn) this.select("connection", conn.id);
+              else this.openAddConnection(from);
+              this._revealInspector();
+            },
+          },
+          "PermissionEngine / message denied"
         );
       } else {
-        this._setFeedback(res.reason, "bad");
+        this._failure(res, "Message delivery");
       }
     } else {
       this._setFeedback(
@@ -13822,22 +13968,19 @@ class BrowserWorkbenchApp {
     const res = this.workspace.publishContext({ actorAgentId, kind, title, text });
     if (!res.ok) {
       if (res.denied) {
-        const name =
-          this.workspace.getSnapshot().agents.find((a) => a.id === actorAgentId)?.name ||
-          "That publisher";
         this._setFeedback(
-          `Denied: ${name} has read-only access to shared context, so it cannot add or change entries. Pick "You (operator)" under Advanced settings, or use an agent with publish access.`,
-          "bad"
+          'Publishing denied. Under Advanced settings → Add as, choose You (operator) or an agent with publish access.',
+          "bad", null, "PermissionEngine / context publication denied"
         );
       } else {
-        this._setFeedback(res.reason, "warn");
+        this._failure(res, "Publishing context");
       }
       return;
     }
     this._ctxTitleInput.value = "";
     this._ctxTextInput.value = "";
     this._setFeedback(
-      `Added context "${res.record.title}" (v${res.record.version}). Attach it to a task to share it.`,
+      `Added context "${res.record.title}" (v${res.record.version}). Press Use in task to attach this version to a new task.`,
       "good",
       {
         label: "Use in task",
@@ -13861,7 +14004,7 @@ class BrowserWorkbenchApp {
       text: nextText,
     });
     if (!res.ok) {
-      this._setFeedback(res.reason, "bad");
+      this._failure(res, "Context update");
       return;
     }
     this._editingContextId = null;
@@ -13879,7 +14022,7 @@ class BrowserWorkbenchApp {
       reason: "Invalidated from browser workbench",
     });
     if (!res.ok) {
-      this._setFeedback(res.reason, "bad");
+      this._failure(res, "Context invalidation");
       return;
     }
     this._setFeedback(
@@ -13893,7 +14036,7 @@ class BrowserWorkbenchApp {
   _revealInspector() {
     const el = this._root.querySelector(".inspector");
     if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      el.scrollIntoView({ block: "nearest", behavior: this._reducedMotion() ? "instant" : "smooth" });
     }
   }
 
@@ -13910,11 +14053,14 @@ class BrowserWorkbenchApp {
       this._selection = { type: "agent", id: agentId };
     }
     this._renderAll(this.workspace.getSnapshot());
-    if (ctxValue) this._taskCtxRefSelect.value = ctxValue;
+    if (ctxValue) {
+      this._taskCtxRefSelect.value = ctxValue;
+      this._renderGuide(this.workspace.getSnapshot());
+    }
     if (typeof this._taskDescInput.focus === "function") this._taskDescInput.focus();
     const panel = this._root.querySelector("#webWorkbenchPanel");
     if (panel && typeof panel.scrollIntoView === "function") {
-      panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      panel.scrollIntoView({ block: "nearest", behavior: this._reducedMotion() ? "instant" : "smooth" });
     }
   }
 
@@ -13925,29 +14071,90 @@ class BrowserWorkbenchApp {
 
   // --- Guided tour ---
 
-  _tourSteps() {
+  _tourSteps(snap) {
     const f = this._tour.flags;
-    if (this._tour.kind === "scratch") {
-      return [
-        { done: !!f.agentAdded, label: "Add an agent", hint: "Type a name in the Agents tab and press Add agent." },
-        { done: !!f.taskRun, label: "Run a task", hint: "Open the Tasks tab, describe a task and press Run task." },
-        { done: !!f.resultViewed, label: "Open the result", hint: "Press View result in the message bar or on the task row." },
-        { done: !!f.routeApplied, label: "Change a connection", hint: "Select an agent, press Edit connections, pick a direction and Apply." },
-      ];
-    }
+    const workers = snap.agents.filter(a => a.id !== "orchestrator");
+    const result = snap.tasks.findLast(t => t.task.status === "succeeded");
+    const selectedRef = this._taskCtxRefSelect.value;
+    const source = snap.tasks.findLast(({ task, contextRefs }) =>
+      task.status === "succeeded" && task.metadata?.equivalence?.taskType === "workspace-analysis" &&
+      snap.agents.some(a => a.id === task.assignedAgentId) &&
+      contextRefs.length && contextRefs.every(r => r.status !== "invalidated") &&
+      (!selectedRef || contextRefs.some(r => `${r.scopeId}|${r.contextId}|${r.version}` === selectedRef))
+    );
+    const context = snap.contexts.findLast(c => c.current.status === "active");
+    const useContext = context && this._editingContextId !== context.current.id;
+    const add = ["agents", "wbAgentName"];
+    const run = ["tasks", "wbTaskDescription"];
+    const missing = "In Agents, enter an Agent name and press Add agent.";
+    const scratch = this._tour.kind === "scratch";
     return [
-      { done: !!f.agentSelected, label: "Select an agent", hint: "Click an agent in the map, for example Frontend." },
-      { done: !!f.taskRun, label: "Run a task", hint: "Press Run task. The description is prefilled and the selected agent is chosen for you." },
-      { done: !!f.resultViewed, label: "Open the result", hint: "Press View result in the message bar or on the task row. The output opens in the Inspector." },
-      { done: !!f.routeApplied, label: "Change a connection", hint: "Press Edit connections, pick a direction, Apply, then press a Send test button." },
       {
-        done: !!(f.ctxAttached && f.redundancy),
-        label: "Share context, then duplicate",
-        hint: !f.ctxAttached
-          ? "Open the Shared context tab, add context, press Use in task and run it."
-          : "Press Duplicate on a finished task to see the redundancy recommendation.",
+        label: scratch ? "Add an agent" : "Select an agent",
+        done: workers.length > 0 && !!(scratch ? f.agentAdded : f.agentSelected),
+        instructions: [scratch
+          ? "Give the Orchestrator a teammate. No setup needed. " + missing
+          : "Choose who will run your task. In Agents, click a worker’s name, for example Frontend. If only the Orchestrator remains, add an agent first."],
+        target: scratch || !workers.length ? add : ["agents", "workerName"],
+      },
+      {
+        label: "Run a task", done: !!result,
+        instructions: [
+          "Try a simulated request. In Tasks, check Agent (the Orchestrator can work alone), enter a Task description such as Review the form and press Run task.",
+          "Wait for success. For a queued task press Run. If it failed, remove [simulate:fail] and submit a new task.",
+        ],
+        target: run,
+      },
+      {
+        label: "Open the result", done: !!f.resultViewed,
+        instructions: ["Inspect the simulated output. In Tasks, press View result on a successful row to open the Inspector. No successful row yet? Complete Run a task first."],
+        target: result ? ["tasks", "result-" + result.task.id] : run,
+      },
+      {
+        label: "Change a connection", done: !!f.routeApplied,
+        instructions: [
+          "Control who may send messages. You need two agents besides the Orchestrator. " + (workers.length < 2 ? missing + " Repeat until you have two." : "Orchestrator links are fixed."),
+          "Open Edit connections. Under Select pair choose two different workers, then Configure pair. Choose a different direction and press Apply. If Apply is missing, change the selected preset.",
+        ],
+        target: workers.length < 2 ? add : [null, this._selection.type === "add_connection" ? "addConnAgentA" : "editConnections"],
+      },
+      {
+        label: "Share context, then duplicate", done: !!f.contextDuplicate,
+        instructions: [
+          "Compare repeated work. In Shared context, enter Title (Session policy) and Content (Sessions expire in 15 minutes). Press Add context. If denied, choose You (operator) under Advanced settings → Add as.",
+          "Press Use in task on the active entry. In Tasks, check Attach context (optional), enter Check session timeout in Task description and choose Read-only query (result can be reused) under More options → Task type. Press Run task.",
+          "Wait for success, then press Duplicate on that same row once. Missing or invalid context? Add a new entry and run a new task with it.",
+          "Open Efficiency → Redundancy recommendations. Reuse recommended means a matching result exists. The copy stays queued until you choose Run or Cancel in Tasks.",
+          "Context alone does not trigger a match. Duplicate keeps the original version. If there is no recommendation, check the task type and repeat with a successful read-only task.",
+        ],
+        next: f.contextDuplicate ? "Review the recommendation in Efficiency."
+          : source ? "Press Duplicate on the highlighted task after locating it."
+          : !context ? "Publish an entry first."
+          : selectedRef ? "Check the selected version and run a read-only task."
+          : "Choose Use in task, or select the version in Tasks.",
+        target: f.contextDuplicate ? ["efficiency", "wbTab-efficiency"]
+          : source ? ["tasks", "duplicate-" + source.task.id]
+          : !context ? ["context", "wbContextTitle"]
+          : selectedRef ? run
+          : useContext ? ["context", "use-" + context.current.id] : ["tasks", "wbTaskContextRef"],
       },
     ];
+  }
+
+  _showGuideTarget([tab, id]) {
+    if (tab && tab !== this._activeWorkbenchTab) {
+      this._activeWorkbenchTab = tab;
+      this._renderWorkbench(this.workspace.getSnapshot());
+    }
+    const target = this._byId(id);
+    if (!target) return;
+    clearTimeout(this._highlightTimer);
+    this._highlight?.classList.remove("guide-target");
+    this._highlight = target;
+    target.focus?.({ preventScroll: true });
+    target.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+    target.classList.add("guide-target");
+    this._highlightTimer = setTimeout(() => target.classList.remove("guide-target"), 2400);
   }
 
   _tourMark(flag) {
@@ -13966,6 +14173,7 @@ class BrowserWorkbenchApp {
   _renderGuide(snap) {
     const el = this._guideEl;
     if (!el) return;
+    const focusId = el.contains?.(this._doc.activeElement) && this._doc.activeElement?.id;
     el.replaceChildren();
     el.classList.toggle("hidden", this._tour.hidden);
     if (this._guideToggleBtn) {
@@ -13987,6 +14195,7 @@ class BrowserWorkbenchApp {
       "guideCloseBtn",
       () => {
         this._tour.hidden = true;
+        this._guideToggleBtn.focus?.();
         this._renderGuide(this.workspace.getSnapshot());
       },
       "Hide this guide. Reopen it with the Guide button."
@@ -14025,7 +14234,7 @@ class BrowserWorkbenchApp {
       return;
     }
 
-    const steps = this._tourSteps();
+    const steps = this._tourSteps(snap);
     const doneCount = steps.filter((s) => s.done).length;
     const current = steps.find((s) => !s.done);
 
@@ -14067,20 +14276,35 @@ class BrowserWorkbenchApp {
     head.appendChild(headActions);
 
     const list = createEl(this._doc, "ol", "guide-steps");
-    for (const s of steps) {
-      const li = createEl(this._doc, "li", s.done ? "done" : s === current ? "current" : "", s.label);
+    const selected = this._tour.expanded ?? (current ? steps.indexOf(current) : 4);
+    const step = steps[selected];
+    steps.forEach((s, i) => {
+      const li = createEl(this._doc, "li", s.done ? "done" : s === current ? "current" : "");
       if (s === current) li.setAttribute("aria-current", "step");
+      const button = mkBtn(s.label, "guide-step", "guideStep" + (i + 1), () => {
+        this._tour.expanded = i === selected ? -1 : i;
+        this._renderGuide(this.workspace.getSnapshot());
+      });
+      button.setAttribute("aria-label", `Step ${i + 1}: ${s.label}${s.done ? ", completed" : ""}`);
+      button.setAttribute("aria-expanded", String(i === selected));
+      button.setAttribute("aria-controls", "guideDetail");
+      li.appendChild(button);
       list.appendChild(li);
+    });
+    const hint = createEl(this._doc, "p", "guide-hint small",
+      (current ? "" : "Tour complete. ") + "Select any step for help, including completed steps.");
+    const detail = createEl(this._doc, "div", "guide-detail");
+    detail.id = "guideDetail";
+    detail.hidden = !step;
+    if (step) {
+      const instructions = createEl(this._doc, "ol");
+      for (const line of step.instructions) instructions.appendChild(createEl(this._doc, "li", "", line));
+      detail.append(createEl(this._doc, "strong", "", step.label), instructions,
+        mkBtn("Show me where", "", "guideLocate", () => this._showGuideTarget(step.target)));
+      if (step.next) detail.appendChild(createEl(this._doc, "span", "small", step.next));
     }
-    const hint = createEl(
-      this._doc,
-      "p",
-      "guide-hint small",
-      current
-        ? current.hint
-        : "Tour complete. Permissions, task lifecycle and context are enforced by the real core; only model output is simulated."
-    );
-    el.append(head, list, hint);
+    el.append(head, hint, list, detail);
+    if (focusId) this._byId(focusId)?.focus?.({ preventScroll: true });
   }
 
   startExampleTour() {
@@ -14130,8 +14354,8 @@ class BrowserWorkbenchApp {
 
   _renderAll(snap) {
     this._renderHeader(snap);
-    this._renderGuide(snap);
     this._renderWorkbench(snap);
+    this._renderGuide(snap);
     this._renderGraph(snap);
     this._renderInspector(snap);
     this._renderActivity(snap);
@@ -14159,6 +14383,11 @@ class BrowserWorkbenchApp {
   _renderWorkbench(snap) {
     for (const [tabId, btn] of Object.entries(this._wbTabBtns)) {
       btn.setAttribute("aria-pressed", String(tabId === this._activeWorkbenchTab));
+      btn.setAttribute("aria-selected", String(tabId === this._activeWorkbenchTab));
+      btn.tabIndex = tabId === this._activeWorkbenchTab ? 0 : -1;
+      const pane = this._byId("wbPane-" + tabId);
+      pane.setAttribute("role", "tabpanel");
+      pane.setAttribute("aria-labelledby", btn.id);
     }
     this._tasksPane.classList.toggle("hidden", this._activeWorkbenchTab !== "tasks");
     this._agentsPane.classList.toggle("hidden", this._activeWorkbenchTab !== "agents");
@@ -14168,6 +14397,18 @@ class BrowserWorkbenchApp {
       this._activeWorkbenchTab !== "efficiency"
     );
 
+    const help = {
+      tasks: "Output is simulated locally without a model. Running tasks execute now. Queued tasks wait for Run. Duplicate queues a copy with the same context version.",
+      agents: "Can send allows outgoing messages. Can receive allows incoming messages. Apply commits the change. Orchestrator links stay open both ways.",
+      context: "Use in task selects the latest version for a new task. Editing creates a version and leaves earlier attachments unchanged.",
+      efficiency: "Check matching tasks before running a copy. Recommendations never execute, cancel or merge tasks.",
+    };
+    this._helpButton.setAttribute("aria-label", "Help for " + this._wbTabBtns[this._activeWorkbenchTab].textContent);
+    this._helpButton.setAttribute("data-help", help[this._activeWorkbenchTab]);
+    this._helpButton.setAttribute("aria-description", help[this._activeWorkbenchTab]);
+    this._wbTabBtns.efficiency.setAttribute("data-help", help.efficiency);
+    this._wbTabBtns.context.setAttribute("data-help", help.context);
+    this._refs.editConnectionsBtn.setAttribute("data-help", help.agents);
     const eff = snap.efficiencySummary;
     this._wbMetaEl.textContent = `Simulated inference · ${snap.executionState.busy ? "task running" : "idle"} · ${eff.executed} run · ${eff.pending} queued`;
 
@@ -14321,7 +14562,11 @@ class BrowserWorkbenchApp {
       const addAction = (label, cls, handler, opts = {}) => {
         const btn = createEl(this._doc, "button", cls, label);
         btn.type = "button";
-        if (opts.title) btn.title = opts.title;
+        if (label === "View result") btn.id = "result-" + task.id;
+        if (label === "Duplicate") {
+          btn.id = "duplicate-" + task.id;
+          btn.setAttribute("data-help", "Queues a copy with the same agent and context version. Review Efficiency before running it.");
+        } else if (opts.title) btn.title = opts.title;
         if (opts.disabled) btn.disabled = true;
         btn.addEventListener("click", handler);
         actions.appendChild(btn);
@@ -14349,7 +14594,7 @@ class BrowserWorkbenchApp {
       }
       if (task.status === "succeeded") {
         addAction("Duplicate", "", () => void this._handleDuplicateTask(item), {
-          title: "Queue an identical task and see UAO's redundancy recommendation",
+          disabled: this._busyForm,
         });
       }
 
@@ -14360,6 +14605,7 @@ class BrowserWorkbenchApp {
 
   _renderAgentsTab(snap) {
     this._agentListEl.replaceChildren();
+    const firstWorker = snap.agents.find(a => a.id !== "orchestrator");
     for (const ag of snap.agents) {
       const card = createEl(this._doc, "div", "workbench-card");
       card.setAttribute("data-agent-card", ag.id);
@@ -14371,6 +14617,7 @@ class BrowserWorkbenchApp {
       const top = createEl(this._doc, "div", "workbench-card-head");
       const title = createEl(this._doc, "button", "wb-card-title-btn", ag.name);
       title.type = "button";
+      if (ag === firstWorker) title.id = "workerName";
       title.title = "Select this agent";
       title.addEventListener("click", () => this.select("agent", ag.id));
       top.append(
@@ -14500,6 +14747,7 @@ class BrowserWorkbenchApp {
       const addBtn = (label, cls, title, handler) => {
         const b = createEl(this._doc, "button", cls, label);
         b.type = "button";
+        if (label === "Use in task") b.id = "use-" + rec.id;
         if (title) b.title = title;
         b.addEventListener("click", handler);
         actions.appendChild(b);
@@ -14756,6 +15004,17 @@ class BrowserWorkbenchApp {
       snapshot: this._toViewSnapshot(snap),
       policyStore: this.policyStore,
     });
+    const presets = this._refs.inspectorBodyEl.querySelector(".dir-presets");
+    if (presets) {
+      const help = this._refs.editConnectionsBtn.getAttribute("data-help");
+      for (const button of presets.querySelectorAll("button")) button.setAttribute("data-help", help);
+      const explain = createEl(this._doc, "button", "context-help", "?");
+      explain.type = "button";
+      explain.setAttribute("aria-label", "Direction and permissions");
+      explain.setAttribute("aria-description", help);
+      explain.setAttribute("data-help", help);
+      presets.parentNode.insertBefore(explain, presets);
+    }
     if (this._selection.type === "agent") this._decorateAgentInspector(snap);
   }
 
@@ -14860,7 +15119,9 @@ class BrowserWorkbenchApp {
         result.output !== null
           ? result.output
           : result.error
-            ? `[${result.error.code}] ${result.error.message}`
+            ? result.error.code === "simulated_task_failure"
+              ? "Simulated failure. Run a new task without [simulate:fail]."
+              : "Task failed. Check the agent and context before retrying."
             : "(no output)";
       body.appendChild(createEl(this._doc, "pre", "local-result-pre mono", text));
       body.appendChild(
@@ -14908,7 +15169,7 @@ class BrowserWorkbenchApp {
         const line = ref.stale
           ? ref.status === "invalidated"
             ? `${label}: invalidated. It is no longer valid and cannot be attached to new tasks.`
-            : `${label}: outdated. The context is now v${ref.latestVersion}; this task used the older version. Duplicate the task to use the latest.`
+            : `${label}: outdated. The context is now v${ref.latestVersion}; this task used the older version. Duplicate keeps this version. Use in task on the current entry starts a new draft with the latest version.`
           : `${label}: current.`;
         rlist.appendChild(
           createEl(this._doc, "div", ref.stale ? "small text-warn" : "small local-obs-row", line)
@@ -15020,6 +15281,8 @@ class BrowserWorkbenchApp {
   }
 
   dispose() {
+    clearTimeout(this._highlightTimer);
+    this._disposeHelp();
     this.animator.clear();
     if (this._unsubWorkspace) this._unsubWorkspace();
     if (this._unsubPolicy) this._unsubPolicy();

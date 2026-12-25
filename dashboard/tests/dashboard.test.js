@@ -1171,6 +1171,83 @@ describe("UAO Public Web Edition — BrowserWorkbenchApp & static deployment com
     app.dispose();
   });
 
+  it("locates missing prerequisites and completed steps without changing the workspace", () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, reducedMotion: () => true });
+    const byId = id => doc.getElementById(id);
+    byId("guideScratchBtn").click();
+    for (const [step, id] of [[4, "wbAgentName"], [3, "wbTaskDescription"], [5, "wbContextTitle"]]) {
+      byId("guideStep" + step).click();
+      assert.equal(byId("guideStep" + step).getAttribute("aria-expanded"), "true");
+      byId("guideLocate").click();
+      assert.ok(byId(id).classList.contains("guide-target"));
+    }
+    assert.equal(app.workspace.getSnapshot().tasks.length, 0);
+    assert.equal(app.workspace.getSnapshot().contexts.length, 0);
+    byId("wbAgentName").value = "Reviewer";
+    app._handleAddAgent();
+    byId("guideStep1").click();
+    assert.match(byId("guideStep1").getAttribute("aria-label"), /completed/);
+    byId("guideCloseBtn").click();
+    byId("guideToggle").click();
+    assert.equal(byId("guideStep1").getAttribute("aria-expanded"), "true");
+    assert.equal(app.workspace.getSnapshot().agents.length, 2);
+    app.dispose();
+  });
+
+  it("rejects unrelated recommendations and failed or queued tasks as guide progress", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    const byId = id => doc.getElementById(id);
+    app.startExampleTour();
+    byId("wbTaskDescription").value = "[simulate:fail] private input";
+    await app._handleCreateTask(true);
+    app._openTaskResult(app.workspace.getSnapshot().tasks[0].task.id);
+    assert.match(byId("uaoGuide").textContent, /0 of 5/);
+    assert.doesNotMatch(byId("wbFeedback").textContent, /private input/);
+    assert.match(byId("wbFeedback").textContent, /Technical details/);
+    byId("wbTaskDescription").value = "Review";
+    await app._handleCreateTask(true);
+    const original = app.workspace.getSnapshot().tasks[1];
+    await app._handleDuplicateTask(original);
+    byId("wbContextTitle").value = "Policy";
+    byId("wbContextText").value = "One hour";
+    app._handlePublishContext();
+    const { current } = app.workspace.getSnapshot().contexts[0];
+    byId("wbTaskContextRef").value = `${current.scopeId}|${current.id}|1`;
+    byId("wbTaskDescription").value = "Read policy";
+    await app._handleCreateTask(false);
+    assert.doesNotMatch(byId("guideStep5").getAttribute("aria-label"), /completed/);
+    await app._handleStartTask(app.workspace.getSnapshot().tasks.at(-1).task.id);
+    byId("guideStep5").click();
+    byId("guideLocate").click();
+    const source = app.workspace.getSnapshot().tasks.at(-1);
+    assert.ok(byId("duplicate-" + source.task.id).classList.contains("guide-target"));
+    assert.equal(source.task.status, "succeeded");
+    await app._handleDuplicateTask(source);
+    assert.match(byId("guideStep5").getAttribute("aria-label"), /completed/);
+    assert.equal(app.workspace.getSnapshot().tasks.at(-1).task.status, "queued");
+    app.dispose();
+  });
+
+  it("snaps nearby coordinates only with Shift and clears guides on cancellation", () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, reducedMotion: () => true });
+    const node = doc.getElementById("node-frontend");
+    const start = app._nodePositions.frontend;
+    const target = app._nodePositions.orchestrator;
+    node.dispatchEvent({ type: "pointerdown", clientX: start.x, clientY: start.y });
+    const move = { type: "pointermove", clientX: target.x + 3, clientY: start.y + 20 };
+    node.dispatchEvent(move);
+    assert.equal(app._nodePositions.frontend.x, target.x + 3);
+    node.dispatchEvent({ ...move, shiftKey: true });
+    assert.equal(app._nodePositions.frontend.x, target.x);
+    assert.ok(doc.querySelector(".alignment-guide"));
+    node.dispatchEvent({ type: "pointercancel" });
+    assert.equal(doc.querySelector(".alignment-guide"), null);
+    app.dispose();
+  });
+
   it("supports first-time guide progression, direction presets, context versioning, and direct duplication", async () => {
     const doc = createDashboardDocument();
     const scheduler = new FakeScheduler();
