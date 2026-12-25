@@ -357,14 +357,14 @@ export class BrowserWorkbenchApp {
     descField.appendChild(this._taskDescInput);
 
     const agentField = createEl(this._doc, "label", "local-field");
-    agentField.appendChild(createEl(this._doc, "span", "small muted", "Agent"));
+    agentField.appendChild(createEl(this._doc, "span", "small muted", "Assign to agent"));
     this._taskAgentSelect = createEl(this._doc, "select");
     this._taskAgentSelect.id = "wbTaskAgent";
     agentField.appendChild(this._taskAgentSelect);
 
     this._taskCtxField = createEl(this._doc, "label", "local-field hidden");
     this._taskCtxField.appendChild(
-      createEl(this._doc, "span", "small muted", "Attach context (optional)")
+      createEl(this._doc, "span", "small muted", "Shared context (optional)")
     );
     this._taskCtxRefSelect = createEl(this._doc, "select");
     this._taskCtxRefSelect.id = "wbTaskContextRef";
@@ -420,7 +420,14 @@ export class BrowserWorkbenchApp {
     optionsRow.append(priorityField, effectField);
     taskOptions.appendChild(optionsRow);
 
-    taskForm.append(descField, agentField, this._taskCtxField, taskActions, taskOptions);
+    taskForm.append(
+      createEl(this._doc, "h3", "wb-section", "New task"),
+      descField,
+      agentField,
+      this._taskCtxField,
+      taskActions,
+      taskOptions
+    );
     taskForm.addEventListener("submit", (ev) => {
       ev.preventDefault();
       void this._handleCreateTask(true);
@@ -431,7 +438,8 @@ export class BrowserWorkbenchApp {
     this._taskListEl = createEl(this._doc, "div", "local-task-list");
     this._taskListEl.id = "wbTaskList";
 
-    this._tasksPane.append(taskForm, this._taskHintEl, this._taskListEl);
+    this._taskListHeadEl = createEl(this._doc, "h3", "wb-section", "Tasks");
+    this._tasksPane.append(taskForm, this._taskHintEl, this._taskListHeadEl, this._taskListEl);
 
     // --- Tab 2: Agents ---
     this._agentsPane = createEl(this._doc, "div", "workbench-pane hidden");
@@ -603,7 +611,11 @@ export class BrowserWorkbenchApp {
     );
     panel.appendChild(body);
 
-    if (this._refs.mainEl && this._refs.workspaceEl) {
+    // Sits between the graph and the inspector so reading order matches the visual order.
+    const inspectorAside = this._refs.workspaceEl?.querySelector(".inspector");
+    if (inspectorAside) {
+      this._refs.workspaceEl.insertBefore(panel, inspectorAside);
+    } else if (this._refs.mainEl && this._refs.workspaceEl) {
       this._refs.mainEl.insertBefore(panel, this._refs.workspaceEl);
     } else if (this._doc.body) {
       this._doc.body.appendChild(panel);
@@ -1530,7 +1542,7 @@ export class BrowserWorkbenchApp {
       {
         label: "Run a task", done: !!result,
         instructions: [
-          "Try a simulated request. In Tasks, check Agent (the Orchestrator can work alone), enter a Task description such as Review the form and press Run task.",
+          "Try a simulated request. In Tasks, check Assign to agent (the Orchestrator can work alone), enter a Task description such as Review the form and press Run task.",
           "Wait for success. For a queued task press Run. If it failed, remove [simulate:fail] and submit a new task.",
         ],
         target: run,
@@ -1552,7 +1564,7 @@ export class BrowserWorkbenchApp {
         label: "Share context, then duplicate", done: !!f.contextDuplicate,
         instructions: [
           "Compare repeated work. In Shared context, enter Title (Session policy) and Content (Sessions expire in 15 minutes). Press Add context. If denied, choose You (operator) under Advanced settings → Add as.",
-          "Press Use in task on the active entry. In Tasks, check Attach context (optional), enter Check session timeout in Task description and choose Read-only query (result can be reused) under More options → Task type. Press Run task.",
+          "Press Use in task on the active entry. In Tasks, check Shared context (optional), enter Check session timeout in Task description and choose Read-only query (result can be reused) under More options → Task type. Press Run task.",
           "Wait for success, then press Duplicate on that same row once. Missing or invalid context? Add a new entry and run a new task with it.",
           "Open Efficiency → Redundancy recommendations. Reuse recommended means a matching result exists. The copy stays queued until you choose Run or Cancel in Tasks.",
           "Context alone does not trigger a match. Duplicate keeps the original version. If there is no recommendation, check the task type and repeat with a successful read-only task.",
@@ -1596,8 +1608,10 @@ export class BrowserWorkbenchApp {
     this._guideEl = createEl(this._doc, "section", "guide");
     this._guideEl.id = "uaoGuide";
     this._guideEl.setAttribute("aria-label", "Getting started guide");
-    const anchor = this._root.querySelector("#webWorkbenchPanel");
-    if (this._refs.mainEl && anchor) this._refs.mainEl.insertBefore(this._guideEl, anchor);
+    const anchor = this._refs.workspaceEl ?? this._root.querySelector("#webWorkbenchPanel");
+    if (this._refs.mainEl && anchor?.parentNode === this._refs.mainEl) {
+      this._refs.mainEl.insertBefore(this._guideEl, anchor);
+    }
   }
 
   _renderGuide(snap) {
@@ -1801,6 +1815,8 @@ export class BrowserWorkbenchApp {
     this._refs.modeIndicator.setAttribute("data-mode", "browser_core");
     this._refs.modeDot.setAttribute("data-tone", "warn");
     this._refs.modeLabel.textContent = "Browser engine · Simulated";
+    this._refs.modeIndicator.title =
+      "UAO's orchestration core runs in your browser. Model responses are simulated, not real AI inference.";
 
     this._refs.runObjective.textContent =
       "Real UAO core in your browser · simulated model output";
@@ -1914,6 +1930,7 @@ export class BrowserWorkbenchApp {
     this._taskHintEl.textContent = hint;
 
     this._taskListEl.replaceChildren();
+    this._taskListHeadEl.textContent = snap.tasks.length ? `Tasks (${snap.tasks.length})` : "Tasks";
     if (snap.tasks.length === 0) {
       this._taskListEl.appendChild(
         createEl(
@@ -2232,6 +2249,14 @@ export class BrowserWorkbenchApp {
     const recCard = createEl(this._doc, "div", "workbench-card");
     recCard.appendChild(
       createEl(this._doc, "h3", "workbench-card-title", "Redundancy recommendations")
+    );
+    recCard.appendChild(
+      createEl(
+        this._doc,
+        "p",
+        "small muted",
+        "Possible duplicate: similar work exists. Reuse recommended: an identical read-only task already succeeded. Tasks that change state are never reused. These are suggestions; nothing has been executed or skipped."
+      )
     );
     const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
     const flagged = snap.tasks

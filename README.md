@@ -4,7 +4,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual en `feature/real-agent-integration`** — Hito `0.8.4` de la Edición Web Pública. Pasaron 255 pruebas del proyecto y 33 del dashboard. Se verificaron el guardado y la portabilidad en Chromium de escritorio y móvil emulado. Queda pendiente la validación con personas.
+> **Estado actual en `feature/real-agent-integration`** — Hito `0.8.5` de la Edición Web Pública (rediseño del espacio de trabajo y usabilidad). Pasaron 255 pruebas del núcleo y 39 del dashboard (294 en total), además de la aceptación en Chromium (escenarios A–L bajo `/universal-agent-orchestrator/` en 1440×900, 1366×768, 760×900 y 390×844). Queda pendiente la validación con personas.
 > **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €, objetivo GitHub Pages en `/universal-agent-orchestrator/`).
 
 ---
@@ -24,7 +24,7 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta 0.8.4)
+### Implementado y probado hoy (hasta 0.8.5)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
@@ -76,7 +76,7 @@ Consulta el [formato JSON y sus límites](docs/ARCHITECTURE.md#formato-uao-works
 | **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
 | **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
 | **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 – 0.8.4** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, guía por pasos y ayuda contextual | **Implementada** (pendientes licencia y publicación autorizada en Pages) |
+| **0.8.0 – 0.8.5** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad y rediseño de espacio de trabajo centrado en el grafo | **Implementada** (pendientes licencia y publicación autorizada en Pages) |
 | **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
 | **0.9** | Estabilización y preparación del lanzamiento | Planificada |
 | **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |

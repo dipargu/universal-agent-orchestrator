@@ -2,7 +2,7 @@
 
 Documento canónico de diseño, interacción y arquitectura del frontend oficial de **Universal Agent Orchestrator (UAO)** y su demostración pública independiente.
 
-> **Estado actual (`0.8.1`):** El frontend oficial opera en **tres modos estrictamente separados**: (1) **Edición Web Pública Funcional (`demo/` y `dashboard/index.html`)**, estabilizada y verificada en Chromium bajo `/universal-agent-orchestrator/` ([ADR-040](DECISIONS.md#adr-040)), que ejecuta el núcleo real de UAO en navegador (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `TelemetryLog`, `EfficiencyEngine` y `PermissionAuditLog`) con proveedor determinista simulado (`BrowserSimulatedProvider`) a través de `BrowserWorkbenchApp`; (2) **Control Center local (`LOCAL`)** servido por `src/control-center/` sobre loopback (`local-main.js` + `CoreDataSource`); y (3) la clase histórica `SimulatedDataSource`/`DashboardController`, conservada para regresiones de visualización y animación.
+> **Estado actual (`0.8.5`):** El frontend oficial opera en **tres modos estrictamente separados**: (1) **Edición Web Pública Funcional (`demo/` y `dashboard/index.html`)**, rediseñada en `0.8.5` para mostrar el grafo de comunicación como protagonista inmediato en escritorio con panel lateral de guía, banco de trabajo e inspector, persistencia/portabilidad local (`0.8.4`) y verificación A–L en Chromium bajo `/universal-agent-orchestrator/`, ejecutando el núcleo real de UAO en navegador (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `TelemetryLog`, `EfficiencyEngine` y `PermissionAuditLog`) con proveedor determinista simulado (`BrowserSimulatedProvider`) a través de `BrowserWorkbenchApp`; (2) **Control Center local (`LOCAL`)** servido por `src/control-center/` sobre loopback (`local-main.js` + `CoreDataSource`); y (3) la clase histórica `SimulatedDataSource`/`DashboardController`, conservada para regresiones de visualización y animación.
 
 ---
 
@@ -61,11 +61,11 @@ Estructura fija en todos los modos (demo simulada y futura aplicación conectada
    - Derecha: panel **Run summary** con etiqueta explícita `Simulated`, métricas (incluyendo mensajes pendientes, tareas bloqueadas y agentes pausados/detenidos) y barra de progreso.
 6. **Pie técnico discreto:** estado del modo simulado y revisión de política activa (`Policy vN · X directed routes`).
 
-Adaptación por resolución:
+Adaptación por resolución (rediseño `0.8.5`):
 
-- **Escritorio (`> 1050px`):** rejilla de 2 columnas con inspector y resumen de `300px`, margen exterior de `24px`.
-- **Portátiles / ventanas medianas (`<= 1050px`):** columna lateral ajustada a `276px` y margen de `16px`.
-- **Tablets y móviles (`<= 800px`):** apilamiento a `1fr` (mapa → inspector → actividad → resumen), mapa con desplazamiento horizontal interno (`min-width: 680px` en SVG) y `overflow-x: hidden` en página para evitar desbordamiento global.
+- **Escritorio (`>= 1100px`, verificado en `1440×900` y `1366×768`):** cabecera compacta (`48px`), mapa de comunicación principal fijo (`position: sticky`) a la izquierda visible de inmediato sin desplazamiento y carril derecho de `392px` con la guía, el banco de trabajo (`Tasks`, `Agents`, `Shared context`, `Efficiency`) y el `Inspector`; fila inferior de `Activity` y `Run summary`.
+- **Tablet y pantallas medianas (`641px – 1099px`, verificado en `760×900`):** flujo vertical de una columna (encabezado → guía → mapa → banco de trabajo en 2 columnas → inspector → actividad → resumen) sin desbordamiento horizontal global.
+- **Móvil (`<= 640px`, verificado en `390×844`):** controles táctiles ampliados (`min-height: 40px` en botones y campos de formulario), formularios en una columna, pestañas desplazables y mapa SVG con desplazamiento horizontal interno intencional.
 
 ---
 
@@ -251,15 +251,15 @@ En `0.8.0` ([ADR-039](DECISIONS.md#adr-039)) se extrajeron únicamente las primi
 
 ---
 
-## 12. Limitaciones actuales y prerrequisitos de publicación de la Edición Web Pública (`0.8.2`)
+## 12. Limitaciones actuales y prerrequisitos de publicación de la Edición Web Pública (`0.8.5`)
 
 - **Proveedor determinista simulado:** las salidas de tareas se generan localmente de forma determinista según la entrada del visitante (`BrowserSimulatedProvider`) y se identifican explícitamente como simuladas; no ejecuta inferencia LLM real ni realiza peticiones externas.
 - **Semántica honesta de permisos en cliente:** `PermissionEngine` evalúa políticas reales (`allow`/`deny`, deny-by-default y precedencia de `deny`) dentro de la sesión del navegador y cancela mensajes en tránsito si una ruta se revoca, pero constituye un modelo funcional de sesión en cliente y **no** una frontera de seguridad frente a quien controla o modifica su propio navegador.
 - **Sin métricas inventadas:** tokens, coste, cuota y actividad humana efectiva se muestran siempre como `Unknown`; `EfficiencySummary.savings` permanece `unknown` y las recomendaciones son consultivas (`applied: 0`).
-- **Estado en memoria de la sesión:** recargar la página reinicia la sesión en memoria (sin persistencia en backend ni almacenamiento de credenciales).
+- **Persistencia local por navegador (`0.8.4`):** el equipo, posiciones, rutas aplicadas, preferencias y versiones de texto del contexto se guardan en `localStorage` por origen y pueden exportarse/importarse en JSON (`uao-workspace.json`); las tareas, resultados, borradores, actividad y auditoría duran solo la sesión actual. Sin sincronización en backend ni almacenamiento de credenciales.
 - **Límite visual de topología:** el lienzo admite hasta 8 agentes activos y conserva el `Orchestrator` como nodo coordinador obligatorio con canales bidireccionales.
 - **Detección de `Proxy` en navegador:** `platformIsProxy` devuelve `false` en navegador al no existir primitiva nativa JS (`node:util/types.isProxy` se preserva íntegro en Node.js); las demás validaciones de objeto plano, prototipo, accesores, símbolos, ciclos y profundidad permanecen activas.
-- **Prerrequisitos de publicación en GitHub Pages:** en `0.8.2` ([ADR-041](DECISIONS.md#adr-041)) se añadió la guía interactiva descartable (*Try example workflow* / *Start from scratch*), divulgación progresiva de opciones y métricas, preajustes de dirección de conexiones, duplicación directa de tareas y edición en línea de contexto compartido. Los artefactos de `demo/` están verificados bajo `/universal-agent-orchestrator/` en Google Chrome headless en escritorio (`1440×900`) y pantalla reducida (`760×900`) (`0` fallos en los flujos A–G, `0` desbordamientos) y con `node:test` (`22/22` pruebas del dashboard + `255/255` pruebas del repositorio = `277/277`). Antes de publicar restan: cerrar la licencia open source (ADR-007), actualizar metadatos de `package.json` cuando proceda y obtener autorización expresa del propietario para commit, push y activación de GitHub Pages.
+- **Prerrequisitos de publicación en GitHub Pages (`0.8.5`):** el rediseño de `0.8.5` prioriza el grafo de comunicación desde la primera pantalla de escritorio, reorganiza el formulario de tareas (`New task`, `Assign to agent`, `Shared context (optional)`) y las tarjetas de estado, aclara la distinción consultiva entre duplicado posible, resultado reutilizable y tareas con efecto sobre estado, y preserva intactas la guía de 5 pasos y la persistencia/portabilidad de `0.8.4`. Los artefactos de `demo/` están verificados bajo `/universal-agent-orchestrator/` en Chromium headless (`1440×900`, `1366×768`, `760×900`, `390×844`, escenarios A–L) y con `node:test` (`39/39` pruebas del dashboard + `255/255` pruebas del núcleo = `294/294`). Quedan pendientes la validación independiente con personas, la licencia open source (ADR-007), la actualización autorizada de metadatos de `package.json` y la autorización expresa para commit, push y activación de GitHub Pages.
 
 ---
 

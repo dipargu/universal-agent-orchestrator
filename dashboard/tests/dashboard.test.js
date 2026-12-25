@@ -1558,3 +1558,91 @@ describe("Public workspace persistence", () => {
     assert.equal(decodeWorkspace(offline._encode()).engine.getSnapshot().agents.length, 1);
   });
 });
+
+
+describe("UAO 0.8.5 workspace layout and usability", () => {
+  const mount = () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    return { doc, app };
+  };
+
+  it("places the guide above the graph and the workbench between graph and inspector", () => {
+    const doc = createDashboardDocument();
+    const workspace = doc.querySelector(".workspace");
+    const networkPanel = doc.createElement("section");
+    networkPanel.setAttribute("class", "panel network-panel");
+    const inspectorPanel = doc.createElement("aside");
+    inspectorPanel.setAttribute("class", "panel inspector");
+    workspace.append(networkPanel, inspectorPanel);
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      const main = doc.querySelector("main");
+      const panel = doc.getElementById("webWorkbenchPanel");
+      assert.ok(panel.parentNode === workspace, "workbench panel should mount inside .workspace");
+      const children = Array.from(workspace.childNodes);
+      const order = [networkPanel, panel, inspectorPanel].map(el => children.indexOf(el));
+      assert.deepEqual(order, [...order].sort((a, b) => a - b));
+      assert.ok(order.every(i => i >= 0));
+      const mainChildren = Array.from(main.childNodes);
+      assert.ok(mainChildren.indexOf(doc.getElementById("uaoGuide")) < mainChildren.indexOf(workspace));
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("labels the task form by purpose and keeps guide instructions in sync with those labels", () => {
+    const { doc, app } = mount();
+    const form = doc.getElementById("wbTaskForm").textContent;
+    for (const label of ["New task", "Task description", "Assign to agent", "Shared context (optional)"]) {
+      assert.ok(form.includes(label) || doc.getElementById("wbTaskContextRef").parentNode.textContent.includes(label), label);
+    }
+    app.startExampleTour();
+    app._tour.expanded = 1;
+    app._renderGuide(app.workspace.getSnapshot());
+    assert.match(doc.getElementById("guideDetail").textContent, /Assign to agent/);
+    app._tour.expanded = 4;
+    app._renderGuide(app.workspace.getSnapshot());
+    assert.match(doc.getElementById("guideDetail").textContent, /Shared context \(optional\)/);
+    app.dispose();
+  });
+
+  it("shows a task count and keeps a failed task visibly distinct", async () => {
+    const { doc, app } = mount();
+    assert.equal(doc.getElementById("wbPane-tasks").textContent.includes("Tasks ("), false);
+    doc.getElementById("wbTaskDescription").value = "[simulate:fail] check";
+    await app._handleCreateTask(true);
+    doc.getElementById("wbTaskDescription").value = "Plain task";
+    await app._handleCreateTask(false);
+    assert.match(doc.getElementById("wbPane-tasks").textContent, /Tasks \(2\)/);
+    const rows = doc.getElementById("wbTaskList").querySelectorAll(".local-task-row");
+    assert.deepEqual(Array.from(rows).map(r => r.getAttribute("data-status")).sort(), ["failed", "queued"]);
+    assert.equal(app.workspace.getSnapshot().tasks.filter(t => t.task.status === "running").length, 0);
+    app.dispose();
+  });
+
+  it("explains the difference between duplicate, reuse and non-reusable work without claiming execution", () => {
+    const { doc, app } = mount();
+    const text = doc.getElementById("wbPane-efficiency").textContent;
+    assert.match(text, /Possible duplicate: similar work exists/);
+    assert.match(text, /Reuse recommended: an identical read-only task already succeeded/);
+    assert.match(text, /change state are never reused/);
+    assert.match(text, /nothing has been executed or skipped/);
+    app.dispose();
+  });
+
+  it("states that model inference is simulated in the header", () => {
+    const { doc, app } = mount();
+    assert.match(doc.getElementById("modeIndicator").title, /simulated, not real AI inference/);
+    app.dispose();
+  });
+
+  it("keeps the responsive layout rules in the stylesheet and the generated demo copy", () => {
+    const css = readFileSync(resolve(repoRoot, "dashboard", "styles", "dashboard.css"), "utf8");
+    assert.match(css, /@media \(min-width: 1100px\)/);
+    assert.match(css, /grid-template-areas:\s*"heading heading"\s*"graph guide"/);
+    assert.match(css, /body \{ overflow-x: clip; \}/);
+    assert.match(css, /@media \(max-width: 640px\)/);
+    assert.equal(readFileSync(resolve(repoRoot, "demo", "dashboard.css"), "utf8"), css);
+  });
+});
