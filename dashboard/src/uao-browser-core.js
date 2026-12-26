@@ -5839,10 +5839,10 @@ class BrowserWorkspaceEngine {
             }
         }
     }
-    #notify() {
+    #notify(existingSnap) {
         if (!this.#listeners.size)
             return;
-        const snap = this.getSnapshot();
+        const snap = existingSnap ?? this.getSnapshot();
         for (const listener of this.#listeners) {
             try {
                 listener(snap);
@@ -5877,8 +5877,9 @@ class BrowserWorkspaceEngine {
             }
         }
         this.#initialize(preset, existingRoutes);
-        this.#notify();
-        return this.getSnapshot();
+        const snap = this.getSnapshot();
+        this.#notify(snap);
+        return snap;
     }
     setDirectedRoutes(routes) {
         this.#applyRoutesInternal(routes);

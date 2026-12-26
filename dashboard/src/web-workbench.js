@@ -17,8 +17,9 @@ import { MatrixView } from "./matrix-view.js";
 import { ActivityView } from "./activity-view.js";
 import { checkContextAddition, decodeWorkspace, encodeWorkspace } from "./workspace-file.js";
 import { WorkspaceStorage } from "./workspace-storage.js";
+import { mountWorkspaceLayout, appendResultCopy } from "./workspace-layout.js";
 import { workspaceMenu } from "./workspace-menu.js";
-import { isDefaultLayout } from "./geometry.js";
+import { availablePosition, isDefaultLayout } from "./geometry.js";
 
 function formatDurationMs(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "Unknown";
@@ -129,10 +130,11 @@ export class BrowserWorkbenchApp {
     this._activeNetworkTab = "graph";
     this._filterMode = "all";
     this._activityFilter = "all";
-    this._selection = { type: "agent", id: "orchestrator" };
+    this._selection = { type: "none" };
     this._zoom = 1;
     this._feedback = { tone: "", text: "" };
     this._busyForm = false;
+    this._creating = false;
     this._duplicating = false;
     this._inspectorOriginTaskId = null;
     this._preferredAgent = null;
@@ -165,16 +167,33 @@ export class BrowserWorkbenchApp {
     this._zoom = restored?.zoom ?? 1;
 
     const initialSnap = this.workspace.getSnapshot();
+    this._snapshot = initialSnap;
     this._nodePositions = restored?.positions ?? buildDefaultPositions(initialSnap.agents);
     this._bindWorkspace(initialSnap);
     this._configureHeaderAndChrome();
     this._buildWorkbenchDeck();
+    if (this._doc.defaultView) {
+      this._layout = mountWorkspaceLayout(this._doc, this._refs, this._wbTabBtns, this._guideToggleBtn, restore => {
+        this._selection = { type: "none" };
+        const snap = this._snap();
+        this._renderGraph(snap);
+        this._renderWorkbench(snap);
+        this._layout.hideInspector(restore);
+        this._renderGuide(snap);
+      });
+    }
     this._initViews(options, initialSnap);
     this._bindControls();
 
     this._zoom = this.graphView.setZoom(this._zoom);
     this._syncZoomLabel();
     this._renderAll(initialSnap);
+  }
+
+  // Reuse the latest engine-pushed snapshot so pure UI renders do not trigger
+  // redundant read-authorization checks and inflate the permission audit log.
+  _snap() {
+    return this._snapshot ?? (this._snapshot = this.workspace.getSnapshot());
   }
 
   _bindWorkspace(snap) {
@@ -186,7 +205,7 @@ export class BrowserWorkbenchApp {
       simulated: false,
     });
     this._unsubWorkspace = this.workspace.subscribe(next => this._onWorkspaceSnapshot(next));
-    this._unsubPolicy = this.policyStore.subscribe(() => this._renderAll(this.workspace.getSnapshot()));
+    this._unsubPolicy = this.policyStore.subscribe(() => this._renderAll(this._snap()));
   }
 
   _byId(id) {
@@ -253,6 +272,9 @@ export class BrowserWorkbenchApp {
       "Clear the team to the Orchestrator only and build your own agents and tasks";
 
     this._refs.editConnectionsBtn.title = "";
+    this._refs.resetLayoutBtn.textContent = "Arrange";
+    this._refs.resetLayoutBtn.title = "Restore default agent positions";
+    this._refs.resetLayoutBtn.setAttribute("aria-label", "Arrange agents at default positions");
     this._guideToggleBtn = createEl(this._doc, "button", "toggle-btn", "Guide");
     this._guideToggleBtn.type = "button";
     this._guideToggleBtn.id = "guideToggle";
@@ -261,22 +283,9 @@ export class BrowserWorkbenchApp {
     this._guideToggleBtn.addEventListener("click", () => {
       this._tour.hidden = !this._tour.hidden;
       this._save();
-      this._renderGuide(this.workspace.getSnapshot());
+      this._renderGuide(this._snap());
     });
-    this._refs.editConnectionsBtn.parentNode.insertBefore(
-      this._guideToggleBtn,
-      this._refs.editConnectionsBtn
-    );
-
-    const graphNote = this._root.querySelector(".graph-note");
-    if (graphNote) {
-      graphNote.textContent =
-        "Select an agent or line to inspect it. Shift-drag to align agents. Moving dots are real messages: task hand-offs, results and context updates.";
-    }
-    const emptyActivity = this._root.querySelector("#eventList .empty");
-    if (emptyActivity) {
-      emptyActivity.textContent = "No activity yet. Run a task to see messages between agents.";
-    }
+    this._refs.editConnectionsBtn.parentNode.insertBefore(this._guideToggleBtn, this._refs.editConnectionsBtn);
   }
 
   _buildWorkbenchDeck() {
@@ -286,9 +295,6 @@ export class BrowserWorkbenchApp {
 
     const head = createEl(this._doc, "div", "panel-head workbench-head");
     const tabsWrap = createEl(this._doc, "div", "tabs");
-    tabsWrap.setAttribute("role", "tablist");
-    tabsWrap.setAttribute("aria-label", "Workbench sections");
-
     this._wbTabBtns = {};
     const tabDefs = [
       { id: "tasks", label: "Tasks" },
@@ -300,22 +306,13 @@ export class BrowserWorkbenchApp {
       const btn = createEl(this._doc, "button", "", def.label);
       btn.type = "button";
       btn.id = `wbTab-${def.id}`;
-      btn.setAttribute("role", "tab");
       btn.setAttribute("aria-controls", "wbPane-" + def.id);
-      btn.addEventListener("keydown", event => {
-        const index = tabDefs.indexOf(def);
-        const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: -1 }[event.key];
-        if (next === undefined) return;
-        event.preventDefault();
-        const tab = this._wbTabBtns[tabDefs.at(next % tabDefs.length).id];
-        tab.click();
-        tab.focus();
-      });
       btn.setAttribute("data-wb-tab", def.id);
       btn.setAttribute("aria-pressed", String(def.id === this._activeWorkbenchTab));
       btn.addEventListener("click", () => {
         this._activeWorkbenchTab = def.id;
-        const snap = this.workspace.getSnapshot();
+        this._layout?.showPanel(def.id);
+        const snap = this._snap();
         if (def.id === "efficiency") {
           this._maybeMarkEfficiencyReviewed(snap);
         }
@@ -326,15 +323,9 @@ export class BrowserWorkbenchApp {
       tabsWrap.appendChild(btn);
     }
 
-    this._wbMetaEl = createEl(
-      this._doc,
-      "span",
-      "small mono muted",
-      "Simulated inference"
-    );
     this._helpButton = createEl(this._doc, "button", "context-help", "?");
     this._helpButton.type = "button";
-    head.append(tabsWrap, this._wbMetaEl, this._helpButton);
+    head.append(tabsWrap, this._helpButton);
     this._bindHelp();
     panel.appendChild(head);
 
@@ -343,7 +334,6 @@ export class BrowserWorkbenchApp {
     this._feedbackEl.setAttribute("role", "status");
     this._feedbackEl.setAttribute("aria-live", "polite");
     panel.appendChild(this._feedbackEl);
-    this._feedbackTextEl = null;
 
     const body = createEl(this._doc, "div", "workbench-body");
 
@@ -356,11 +346,11 @@ export class BrowserWorkbenchApp {
 
     const descField = createEl(this._doc, "label", "local-field");
     descField.appendChild(createEl(this._doc, "span", "small muted", "Task description"));
-    this._taskDescInput = createEl(this._doc, "input");
-    this._taskDescInput.type = "text";
+    this._taskDescInput = createEl(this._doc, "textarea");
+    this._taskDescInput.rows = 2;
     this._taskDescInput.id = "wbTaskDescription";
     this._taskDescInput.maxLength = 500;
-    this._taskDescInput.placeholder = "e.g. Summarize the settings form requirements";
+    this._taskDescInput.placeholder = "e.g. Summarize the form requirements";
     descField.appendChild(this._taskDescInput);
 
     const agentField = createEl(this._doc, "label", "local-field");
@@ -375,7 +365,7 @@ export class BrowserWorkbenchApp {
     );
     this._taskCtxRefSelect = createEl(this._doc, "select");
     this._taskCtxRefSelect.id = "wbTaskContextRef";
-    this._taskCtxRefSelect.addEventListener("change", () => this._renderGuide(this.workspace.getSnapshot()));
+    this._taskCtxRefSelect.addEventListener("change", () => this._renderGuide(this._snap()));
     this._taskCtxField.appendChild(this._taskCtxRefSelect);
 
     const taskActions = createEl(this._doc, "div", "local-form-actions");
@@ -416,7 +406,7 @@ export class BrowserWorkbenchApp {
     this._taskEffectSelect = createEl(this._doc, "select");
     this._taskEffectSelect.id = "wbTaskEffect";
     this._taskEffectSelect.addEventListener("change", () =>
-      this._renderGuide(this.workspace.getSnapshot())
+      this._renderGuide(this._snap())
     );
     for (const [val, label] of [
       ["pure_query", "Read-only query (result can be reused)"],
@@ -549,8 +539,8 @@ export class BrowserWorkbenchApp {
 
     const textField = createEl(this._doc, "label", "local-field");
     textField.appendChild(createEl(this._doc, "span", "small muted", "Content"));
-    this._ctxTextInput = createEl(this._doc, "input");
-    this._ctxTextInput.type = "text";
+    this._ctxTextInput = createEl(this._doc, "textarea");
+    this._ctxTextInput.rows = 3;
     this._ctxTextInput.id = "wbContextText";
     this._ctxTextInput.maxLength = 1000;
     this._ctxTextInput.placeholder = "A fact, decision or requirement agents should share";
@@ -621,21 +611,15 @@ export class BrowserWorkbenchApp {
     );
     panel.appendChild(body);
 
-    // Sits between the graph and the inspector so reading order matches the visual order.
-    const inspectorAside = this._refs.workspaceEl?.querySelector(".inspector");
-    if (inspectorAside) {
-      this._refs.workspaceEl.insertBefore(panel, inspectorAside);
-    } else if (this._refs.mainEl && this._refs.workspaceEl) {
-      this._refs.mainEl.insertBefore(panel, this._refs.workspaceEl);
-    } else if (this._doc.body) {
-      this._doc.body.appendChild(panel);
-    }
+    const graph = this._refs.workspaceEl.querySelector(".network-panel");
+    this._refs.workspaceEl.insertBefore(panel, graph);
     this._buildGuide();
   }
 
   _initViews(options, initialSnap) {
     this.graphView = new GraphView({
       svgEl: this._refs.svgEl,
+      webCanvas: true,
       edgesLayerEl: this._refs.edgesLayerEl,
       nodesLayerEl: this._refs.nodesLayerEl,
       agents: initialSnap.agents,
@@ -645,9 +629,8 @@ export class BrowserWorkbenchApp {
       onNodeMoveEnd: () => this._save(),
       onNodeMove: (agentId, pos) => {
         this._nodePositions[agentId] = pos;
-        this._renderGraph(this.workspace.getSnapshot());
+        this._renderGraph(this._snap());
         this.animator.refreshGeometry();
-        this._syncLayoutResetButton(this.workspace.getSnapshot());
       },
     });
 
@@ -672,7 +655,7 @@ export class BrowserWorkbenchApp {
           stats.inTransit = Math.max(0, stats.inTransit - 1);
           this._connectionStats.set(entry.connectionId, stats);
           this._recentConnections.set(entry.connectionId, Date.now());
-          this._renderGraph(this.workspace.getSnapshot());
+          this._renderGraph(this._snap());
         }
       },
       requestFrame: options.requestFrame,
@@ -720,7 +703,7 @@ export class BrowserWorkbenchApp {
       onSelectEvent: (eventId) => this.select("event", eventId),
       onFilterChange: (filter) => {
         this._activityFilter = filter;
-        this._renderActivity(this.workspace.getSnapshot());
+        this._renderActivity(this._snap());
       },
     });
   }
@@ -735,8 +718,8 @@ export class BrowserWorkbenchApp {
     });
 
     this._refs.editConnectionsBtn.addEventListener("click", () => {
-      if (this._selection.type === "add_connection") {
-        this.select("agent", "orchestrator");
+      if (this._selection.type === "add_connection" && this._layout?.inspecting) {
+        this._byId("closeInspector").click();
       } else {
         const seed = this._selection.type === "agent" ? this._selection.id : null;
         this._openConnections(seed);
@@ -749,13 +732,13 @@ export class BrowserWorkbenchApp {
     this._refs.activeOnlyInput.addEventListener("change", () => {
       this._filterMode = this._refs.activeOnlyInput.checked ? "active" : "all";
       if (this._filterMode === "active") this._refs.recentOnlyInput.checked = false;
-      this._renderGraph(this.workspace.getSnapshot());
+      this._renderGraph(this._snap());
     });
 
     this._refs.recentOnlyInput.addEventListener("change", () => {
       this._filterMode = this._refs.recentOnlyInput.checked ? "recent" : "all";
       if (this._filterMode === "recent") this._refs.activeOnlyInput.checked = false;
-      this._renderGraph(this.workspace.getSnapshot());
+      this._renderGraph(this._snap());
     });
 
     this._refs.zoomOutBtn.addEventListener("click", () => {
@@ -777,7 +760,8 @@ export class BrowserWorkbenchApp {
     });
 
     this._refs.resetLayoutBtn.addEventListener("click", () => {
-      const snap = this.workspace.getSnapshot();
+      if (this._doc.defaultView && !this._doc.defaultView.confirm("Replace your manual positions with the default layout?")) return;
+      const snap = this._snap();
       this._nodePositions = buildDefaultPositions(snap.agents);
       this.graphView.setNodePositions(this._nodePositions);
       this._renderGraph(snap);
@@ -801,7 +785,7 @@ export class BrowserWorkbenchApp {
       clearTimeout(timer);
       if (!tip.hidden) last = Date.now();
       tip.hidden = true;
-      owner?.removeAttribute("aria-describedby");
+      if (owner?.getAttribute("aria-describedby") === tip.id) owner.removeAttribute("aria-describedby");
       owner = null;
     };
     const show = (button, immediate = false) => {
@@ -813,7 +797,8 @@ export class BrowserWorkbenchApp {
         if (!button.hasAttribute("aria-description")) button.setAttribute("aria-describedby", tip.id);
         tip.hidden = false;
         const rect = button.getBoundingClientRect();
-        tip.style.left = Math.max(8, Math.min(rect.left, innerWidth - tip.offsetWidth - 8)) + "px";
+        const width = this._doc.documentElement.clientWidth;
+        tip.style.left = Math.max(8, Math.min(rect.left, width - tip.offsetWidth - 8)) + "px";
         tip.style.top = (rect.bottom + tip.offsetHeight + 12 < innerHeight
           ? rect.bottom + 6 : Math.max(6, rect.top - tip.offsetHeight - 6)) + "px";
       };
@@ -835,7 +820,13 @@ export class BrowserWorkbenchApp {
       if (e.target.classList.contains("context-help")) show(e.target, true);
       else hide();
     });
-    listen("keydown", e => { if (e.key === "Escape") hide(); });
+    listen("keydown", e => {
+      if (e.key === "Escape" && !tip.hidden) {
+        e.preventDefault();
+        hide();
+      }
+    });
+    this._doc.defaultView?.addEventListener("resize", hide, { signal: controller?.signal });
     this._doc.addEventListener?.("scroll", () => {
       if (!tip.hidden || owner !== this._doc.activeElement) hide();
     }, { capture: true, signal: controller?.signal });
@@ -864,6 +855,7 @@ export class BrowserWorkbenchApp {
     this._feedback = { text: text || "", tone };
     if (!this._feedbackEl) return;
     this._feedbackEl.replaceChildren();
+    this._feedbackEl.scrollTop = 0;
     if (!text) {
       this._feedbackEl.classList.add("hidden");
       this._feedbackEl.setAttribute("data-tone", "");
@@ -880,6 +872,7 @@ export class BrowserWorkbenchApp {
     }
     if (action) {
       const btn = createEl(this._doc, "button", "wb-feedback-action", action.label);
+      btn.id = "feedbackAction";
       btn.type = "button";
       btn.addEventListener("click", action.run);
       this._feedbackEl.appendChild(btn);
@@ -914,15 +907,15 @@ export class BrowserWorkbenchApp {
       text: transit.text,
     });
     this.animator.syncMessages(Array.from(this._inTransitById.values()));
-    this._renderGraph(this.workspace.getSnapshot());
+    this._renderGraph(this._snap());
   }
 
   _syncAgentsToViews(snap) {
     const activeIds = snap.agents.map((a) => a.id);
     // Preserve moved positions for surviving agents, seed default positions for new ones.
-    const nextPositions = {};
+    const nextPositions = Object.fromEntries(activeIds.map(id => [id, this._nodePositions[id]]));
     for (const ag of snap.agents) {
-      nextPositions[ag.id] = this._nodePositions[ag.id] || { x: ag.x, y: ag.y };
+      nextPositions[ag.id] ??= availablePosition(ag, nextPositions, snap.agents);
     }
     this._nodePositions = nextPositions;
 
@@ -936,11 +929,13 @@ export class BrowserWorkbenchApp {
       this._selection.type === "agent" &&
       !activeIds.includes(this._selection.id)
     ) {
-      this._selection = { type: "agent", id: "orchestrator" };
+      this._selection = { type: "none" };
+      this._layout?.hideInspector();
     }
   }
 
   _onWorkspaceSnapshot(snap) {
+    this._snapshot = snap;
     const currentGraphIds = Array.from(this.graphView._nodeElements.keys());
     const nextIds = snap.agents.map((a) => a.id);
     if (
@@ -954,6 +949,7 @@ export class BrowserWorkbenchApp {
   }
 
   select(type, id, opts = {}) {
+    this._layout?.remember();
     if (!opts.preserveOrigin) {
       this._inspectorOriginTaskId = null;
     }
@@ -967,32 +963,49 @@ export class BrowserWorkbenchApp {
         }
       }
     }
+    const snap = this._snap();
     if (type === "task") {
-      const item = this.workspace.getSnapshot().tasks.find((t) => t.task.id === id);
+      const item = snap.tasks.find((t) => t.task.id === id);
       if (item?.task.status === "succeeded") this._tourMark("resultViewed");
     }
-    this._renderAll(this.workspace.getSnapshot());
+    this._renderWorkbench(snap);
+    this._renderGuide(snap);
+    this._renderGraph(snap);
+    this._renderInspector(snap);
+    this._renderActivity(snap);
+    this._showInspector();
+  }
+
+  _showInspector() {
+    this._layout?.showInspector();
+    const body = this._refs.inspectorBodyEl;
+    body.scrollTop = 0;
+    const title = body.querySelector("h3") || body;
+    title.tabIndex = -1;
+    title.focus?.({ preventScroll: true });
   }
 
   openAddConnection(seedAgentId = null) {
+    this._layout?.remember();
     this._inspectorOriginTaskId = null;
     this._selection = { type: "add_connection", seedAgentId };
-    this._renderAll(this.workspace.getSnapshot());
+    this._renderAll(this._snap());
+    this._showInspector();
   }
 
   setNetworkTab(tab) {
+    this._layout?.showPanel(null);
     this._activeNetworkTab = tab === "matrix" ? "matrix" : "graph";
     const isGraph = this._activeNetworkTab === "graph";
-    this._refs.graphTab.setAttribute("aria-pressed", String(isGraph));
-    this._refs.matrixTab.setAttribute("aria-pressed", String(!isGraph));
     this._refs.graphViewEl.classList.toggle("hidden", !isGraph);
     this._refs.matrixViewEl.classList.toggle("hidden", isGraph);
-    this._renderAll(this.workspace.getSnapshot());
+    this._layout?.sync();
     if (isGraph) this.graphView.refitLabels();
+    else this._renderGraph(this._snap());
   }
 
   applyPolicyChanges() {
-    const snap = this.workspace.getSnapshot();
+    const snap = this._snap();
     const names = Object.fromEntries(snap.agents.map((a) => [a.id, a.name]));
     const record = this.policyStore.applyPending(names);
     if (record) {
@@ -1017,11 +1030,12 @@ export class BrowserWorkbenchApp {
 
   cancelPolicyChanges() {
     this.policyStore.cancelPending();
-    this._renderAll(this.workspace.getSnapshot());
+    this._renderAll(this._snap());
   }
 
   resetPermissionsToDefaults() {
-    const snap = this.workspace.getSnapshot();
+    if (this._doc.defaultView && !this._doc.defaultView.confirm("Replace applied and pending routes with the workspace defaults?")) return;
+    const snap = this._snap();
     const routes = snap.preset === "example" ? EXAMPLE_DIRECTED_ROUTES : [];
     this.policyStore.syncAgents(
       snap.agents.map((a) => a.id),
@@ -1032,7 +1046,7 @@ export class BrowserWorkbenchApp {
   }
 
   _confirmStart() {
-    const snap = this.workspace.getSnapshot();
+    const snap = this._snap();
     if (this._busyForm || snap.executionState.busy) return false;
     const changed = snap.tasks.length || snap.contexts.length || snap.preset !== "example" ||
       snap.policyRevision > 1 || !isDefaultLayout(this._nodePositions, snap.agents);
@@ -1064,7 +1078,7 @@ export class BrowserWorkbenchApp {
       }
     } finally {
       this._busyForm = false;
-      this._renderAll(this.workspace.getSnapshot());
+      this._renderAll(this._snap());
     }
   }
 
@@ -1074,15 +1088,18 @@ export class BrowserWorkbenchApp {
     const snap = this.workspace.reset("empty");
     this._nodePositions = buildDefaultPositions(snap.agents);
     this._syncAgentsToViews(snap);
-    this._selection = { type: "agent", id: "orchestrator" };
+    this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
+    this.setNetworkTab("graph");
+    this._layout?.showPanel("agents");
     this._tour = { kind: "scratch", hidden: false, flags: {} };
     this._setFeedback("");
     this._renderAll(snap);
+    this._agentNameInput.focus?.();
     this._save(snap);
   }
 
-  _encode(snap = this.workspace.getSnapshot()) {
+  _encode(snap = this._snap()) {
     return encodeWorkspace(snap, this._nodePositions, this._tour.hidden, this._zoom);
   }
 
@@ -1099,9 +1116,10 @@ export class BrowserWorkbenchApp {
   }
 
   _replaceWorkspace(candidate) {
-    if (this._busyForm || this.workspace.getSnapshot().executionState.busy) return false;
+    if (this._busyForm || this._snap().executionState.busy) return false;
     const engine = candidate?.engine ?? new BrowserWorkspaceEngine(this._engineOptions);
     const snap = engine.getSnapshot();
+    this._snapshot = snap;
     this._resetTransientState();
     this.workspace = engine;
     this._bindWorkspace(snap);
@@ -1109,8 +1127,10 @@ export class BrowserWorkbenchApp {
     this._nodePositions = candidate?.positions ?? buildDefaultPositions(snap.agents);
     this._zoom = this.graphView.setZoom(candidate?.zoom ?? 1);
     this._syncZoomLabel();
-    this._selection = { type: "agent", id: "orchestrator" };
+    this._selection = { type: "none" };
     this._activeWorkbenchTab = "tasks";
+    this.setNetworkTab("graph");
+    this._layout?.showPanel("tasks");
     this._preferredAgent = null;
     this._ctxEditDraft = "";
     for (const form of ["wbTaskForm", "wbAgentForm", "wbContextForm"]) this._byId(form).reset?.();
@@ -1126,8 +1146,8 @@ export class BrowserWorkbenchApp {
   }
 
   async _handleCreateTask(autoStart) {
-    const snap = this.workspace.getSnapshot();
-    if (this._busyForm || snap.exampleRunning) return;
+    const snap = this._snap();
+    if (this._creating || this._busyForm || snap.exampleRunning) return;
     const agentId = this._taskAgentSelect.value;
     const description = this._taskDescInput.value.trim();
     const priority = this._taskPrioritySelect.value || "normal";
@@ -1160,29 +1180,31 @@ export class BrowserWorkbenchApp {
       }
     }
 
-    const created = await this.workspace.createTask({
-      description,
-      agentId,
-      priority,
-      workEffect,
-      contextRefs,
-      autoStart: false,
-    });
+    this._creating = true;
+    this._runTaskBtn.disabled = this._queueTaskBtn.disabled = true;
+    let created;
+    try {
+      created = await this.workspace.createTask({
+        description, agentId, priority, workEffect, contextRefs, autoStart: false,
+      });
+    } finally {
+      this._creating = false;
+    }
     if (!created.ok) {
       this._failure(created, "Task creation");
-      this._renderAll(this.workspace.getSnapshot());
+      this._renderAll(this._snap());
       return;
     }
 
     this._taskDescInput.value = "";
     if (!autoStart) {
       this._afterTaskCreated(created, false);
-      this._renderAll(this.workspace.getSnapshot());
+      this._renderAll(this._snap());
       return;
     }
 
     const agentName =
-      this.workspace.getSnapshot().agents.find((a) => a.id === created.task.assignedAgentId)?.name ||
+      this._snap().agents.find((a) => a.id === created.task.assignedAgentId)?.name ||
       "the agent";
     this._setFeedback(
       `Running "${shortText(created.task.description, 40)}" on ${agentName}. You can queue another task meanwhile.`,
@@ -1209,7 +1231,7 @@ export class BrowserWorkbenchApp {
 
   // Shared feedback and selection after a task is created, run or duplicated.
   _afterTaskCreated(res, autoStart, duplicate = false) {
-    const snap = this.workspace.getSnapshot();
+    const snap = this._snap();
     const agentName =
       snap.agents.find((a) => a.id === res.task.assignedAgentId)?.name || "the agent";
     const label = `"${shortText(res.task.description, 40)}"`;
@@ -1219,7 +1241,7 @@ export class BrowserWorkbenchApp {
     const advisory = this._isRecommendation(decision);
     const engineBusy = snap.executionState.busy;
 
-    if (advisory || !this._awaitingResultClick()) {
+    if (!this._layout?.inspecting && (advisory || !this._awaitingResultClick())) {
       this._selection = { type: "task", id: taskId };
     }
 
@@ -1255,7 +1277,7 @@ export class BrowserWorkbenchApp {
     if (advisory) {
       const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
       const exp = explainDecision(decision, descById, res.task.description);
-      text += ` ${exp.title}: ${exp.body}`;
+      text = `${exp.title} · ${label} is queued. Nothing was skipped automatically.`;
       tone = "warn";
       action = { label: "See recommendation", run: () => this._openTaskResult(taskId) };
     }
@@ -1274,7 +1296,7 @@ export class BrowserWorkbenchApp {
   }
 
   async _handleStartTask(taskId, opts = {}) {
-    const snap = this.workspace.getSnapshot();
+    const snap = this._snap();
     if (this._busyForm || snap.exampleRunning) return;
     if (snap.executionState.busy) {
       this._setFeedback(
@@ -1292,7 +1314,7 @@ export class BrowserWorkbenchApp {
         const status = res.result.status;
         if (opts.createdRes) {
           const updatedTask =
-            this.workspace.getSnapshot().tasks.find((t) => t.task.id === taskId)?.task ||
+            this._snap().tasks.find((t) => t.task.id === taskId)?.task ||
             opts.createdRes.task;
           this._afterTaskCreated(
             { ...opts.createdRes, task: updatedTask, result: res.result },
@@ -1313,17 +1335,17 @@ export class BrowserWorkbenchApp {
           label: "View result",
           run: () => this._openTaskResult(taskId),
         });
-        if (!this._awaitingResultClick()) {
+        if (!this._layout?.inspecting && !this._awaitingResultClick()) {
           this._selection = { type: "task", id: taskId };
         }
       }
     } finally {
-      this._renderAll(this.workspace.getSnapshot());
+      this._renderAll(this._snap());
     }
   }
 
   _handleCancelTask(taskId) {
-    const before = this.workspace.getSnapshot().tasks.find((t) => t.task.id === taskId);
+    const before = this._snap().tasks.find((t) => t.task.id === taskId);
     const wasRunning = before?.task.status === "running";
     const res = this.workspace.cancelTask(taskId);
     if (!res.ok) {
@@ -1339,13 +1361,14 @@ export class BrowserWorkbenchApp {
   }
 
   async _handleDuplicateTask(taskView) {
-    const snap = this.workspace.getSnapshot();
+    const snap = this._snap();
     if (this._busyForm || snap.exampleRunning || this._duplicating) return;
     if (taskView.contextRefs.some(ref => ref.status === "invalidated")) {
       this._setFeedback("Cannot duplicate a task with invalidated context. In Shared context, press Use in task on an active entry and run a new task.", "bad", null, "Context reference / invalidated");
       return;
     }
     const task = taskView.task;
+    const guidedSource = this._stepFiveProgress(snap).sourceId;
     const eq = task.metadata && task.metadata.equivalence;
     const contextRefs = (taskView.contextRefs || []).map((r) => ({
       scopeId: r.scopeId,
@@ -1367,17 +1390,19 @@ export class BrowserWorkbenchApp {
         return;
       }
       this._activeWorkbenchTab = "tasks";
-      const copy = this.workspace.getSnapshot().tasks.find(t => t.task.id === res.task.id);
-      if (task.status === "succeeded" && eq?.taskType === "workspace-analysis" &&
+      const copy = this._snap().tasks.find(t => t.task.id === res.task.id);
+      if (guidedSource === task.id && task.status === "succeeded" && eq?.taskType === "workspace-analysis" &&
           copy?.contextRefs.length && copy.contextRefs.every(ref => ref.status !== "invalidated") &&
           copy.efficiencyDecision?.kind === "reusable_result" &&
           copy.efficiencyDecision.candidateTaskId === task.id) {
         this._tourMark("contextDuplicate");
+        this._tour.copyId = res.task.id;
       }
       this._afterTaskCreated(res, false, true);
       this._selection = { type: "task", id: res.task.id };
+      if (this._layout?.inspecting) this._layout.showPanel("tasks");
       if (!this._isRecommendation(res.decision)) {
-        const busy = this.workspace.getSnapshot().executionState.busy;
+        const busy = this._snap().executionState.busy;
         this._setFeedback(
           "Duplicate queued. UAO made no reuse recommendation for it (for example, tasks that change state are never reused).",
           "info",
@@ -1388,7 +1413,7 @@ export class BrowserWorkbenchApp {
       }
     } finally {
       this._duplicating = false;
-      this._renderAll(this.workspace.getSnapshot());
+      this._renderAll(this._snap());
       this._feedbackEl.scrollIntoView?.({ block: "nearest", behavior: "instant" });
     }
   }
@@ -1411,9 +1436,10 @@ export class BrowserWorkbenchApp {
     }
     this._agentNameInput.value = "";
     this._agentRoleInput.value = "";
+    this._layout?.hideInspector();
     this._selection = { type: "agent", id: res.agent.id };
     this._tourMark("agentAdded");
-    this._renderAll(this.workspace.getSnapshot());
+    this._renderAll(this._snap());
     this._setFeedback(
       `Added "${res.agent.name}". It can already exchange messages with the Orchestrator.`,
       "good",
@@ -1422,13 +1448,20 @@ export class BrowserWorkbenchApp {
   }
 
   _handleRemoveAgent(agentId) {
-    const snap = this.workspace.getSnapshot();
+    const snap = this._snap();
     const name = snap.agents.find((a) => a.id === agentId)?.name || agentId;
+    if (this._doc.defaultView && !this._doc.defaultView.confirm(
+      `Remove ${name} and cancel its queued tasks?`
+    )) return;
     const res = this.workspace.removeAgent(agentId);
     if (!res.ok) {
       this._failure(res, "Removing agent");
       return;
     }
+    this._layout?.showPanel("agents");
+    this._activeWorkbenchTab = "agents";
+    this._renderWorkbench(this._snap());
+    this._agentNameInput.focus?.();
     this._setFeedback(
       res.cancelledTaskIds.length > 0
         ? `Removed "${name}" and cancelled ${res.cancelledTaskIds.length} queued task(s).`
@@ -1438,7 +1471,7 @@ export class BrowserWorkbenchApp {
   }
 
   _handleTestRoute(from, to) {
-    const snap = this.workspace.getSnapshot();
+    const snap = this._snap();
     const nameOf = (id) => snap.agents.find((a) => a.id === id)?.name || id;
     const res = this.workspace.sendAgentMessage({
       from,
@@ -1457,7 +1490,6 @@ export class BrowserWorkbenchApp {
             run: () => {
               if (conn) this.select("connection", conn.id);
               else this.openAddConnection(from);
-              this._revealInspector();
             },
           },
           "PermissionEngine / message denied"
@@ -1475,7 +1507,7 @@ export class BrowserWorkbenchApp {
 
   _contextFits(version, contextId) {
     try {
-      checkContextAddition(this.workspace.getSnapshot(), version, contextId);
+      checkContextAddition(this._snap(), version, contextId);
       return true;
     } catch (error) {
       this._setFeedback(error.message, "bad");
@@ -1495,8 +1527,9 @@ export class BrowserWorkbenchApp {
     if (!res.ok) {
       if (res.denied) {
         this._setFeedback(
-          'Publishing denied. Under Advanced settings → Add as, choose You (operator) or an agent with publish access.',
-          "bad", null, "PermissionEngine / context publication denied"
+          "Publishing denied for " + actorAgentId + ". Under Advanced settings → Add as, choose You (operator) or an agent with publish access.",
+          "bad", { label: "Review publisher", run: () => this._showGuideTarget(["context", "wbContextActor"]) },
+          "PermissionEngine / context publication denied"
         );
       } else {
         this._failure(res, "Publishing context");
@@ -1523,6 +1556,8 @@ export class BrowserWorkbenchApp {
       return;
     }
     if (!this._contextFits({ title: ctxView.current.title, text: nextText }, ctxView.current.id)) return;
+    const editing = this._editingContextId;
+    this._editingContextId = null;
     const res = this.workspace.updateContext({
       scopeId: ctxView.current.scopeId,
       contextId: ctxView.current.id,
@@ -1531,10 +1566,11 @@ export class BrowserWorkbenchApp {
       text: nextText,
     });
     if (!res.ok) {
+      this._editingContextId = editing;
       this._failure(res, "Context update");
       return;
     }
-    this._editingContextId = null;
+    this._byId("context-" + ctxView.current.id)?.focus?.();
     this._setFeedback(
       `Saved "${res.record.title}" as v${res.record.version}. Tasks attached to an older version are now marked outdated.`,
       "good"
@@ -1560,31 +1596,6 @@ export class BrowserWorkbenchApp {
 
   // --- Navigation helpers ---
 
-  _revealInspector(focusInspector = false) {
-    if (this._refs.inspectorBodyEl) {
-      this._refs.inspectorBodyEl.scrollTop = 0;
-    }
-    const el = this._root.querySelector(".inspector");
-    if (el && typeof el.scrollIntoView === "function") {
-      let needsScroll = true;
-      const win = this._doc.defaultView;
-      if (win && typeof el.getBoundingClientRect === "function") {
-        const rect = el.getBoundingClientRect();
-        const vh = win.innerHeight || 0;
-        if (vh > 0 && rect.top >= 0 && rect.top < vh - 120) {
-          needsScroll = false;
-        }
-      }
-      if (needsScroll) {
-        el.scrollIntoView({ block: "nearest", behavior: this._reducedMotion() ? "instant" : "smooth" });
-      }
-    }
-    if (focusInspector) {
-      const heading = this._byId("inspectorHeading") || this._refs.inspectorBodyEl;
-      heading?.focus?.({ preventScroll: true });
-    }
-  }
-
   _openTaskResult(taskId, opts = {}) {
     if (!opts.keepTab) {
       this._activeWorkbenchTab = "tasks";
@@ -1595,30 +1606,25 @@ export class BrowserWorkbenchApp {
     } else {
       this.select("task", taskId);
     }
-    this._revealInspector(true);
   }
 
   _openNewTask(agentId, ctxValue = null) {
     this._activeWorkbenchTab = "tasks";
+    this._layout?.showPanel("tasks");
     if (agentId) {
       this._preferredAgent = agentId;
       this._selection = { type: "agent", id: agentId };
     }
-    this._renderAll(this.workspace.getSnapshot());
+    this._renderAll(this._snap());
     if (ctxValue) {
       this._taskCtxRefSelect.value = ctxValue;
-      this._renderGuide(this.workspace.getSnapshot());
+      this._renderGuide(this._snap());
     }
     if (typeof this._taskDescInput.focus === "function") this._taskDescInput.focus();
-    const panel = this._root.querySelector("#webWorkbenchPanel");
-    if (panel && typeof panel.scrollIntoView === "function") {
-      panel.scrollIntoView({ block: "nearest", behavior: this._reducedMotion() ? "instant" : "smooth" });
-    }
   }
 
   _openConnections(agentId) {
     this.openAddConnection(agentId);
-    this._revealInspector();
   }
 
   // --- Guided tour ---
@@ -1626,7 +1632,7 @@ export class BrowserWorkbenchApp {
   _maybeMarkEfficiencyReviewed(snap) {
     if (!this._tour.flags.contextDuplicate) return;
     const hasActiveReuse = snap.tasks.some(
-      (t) => t.efficiencyDecision?.kind === "reusable_result"
+      (t) => t.task.id === this._tour.copyId && t.efficiencyDecision?.kind === "reusable_result"
     );
     if (hasActiveReuse) {
       this._tourMark("efficiencyReviewed");
@@ -1675,7 +1681,7 @@ export class BrowserWorkbenchApp {
         matchesSelectedRef(contextRefs)
     );
     const activeReuseTask = snap.tasks.findLast(
-      (t) => t.efficiencyDecision?.kind === "reusable_result"
+      (t) => t.task.id === this._tour.copyId && t.efficiencyDecision?.kind === "reusable_result"
     );
 
     const m1Done = activeContexts.length > 0 || !!f.contextDuplicate;
@@ -1801,6 +1807,7 @@ export class BrowserWorkbenchApp {
     ];
 
     return {
+      sourceId: eligibleSource?.task.id,
       milestones,
       currentIndex,
       actionTitle,
@@ -1848,7 +1855,7 @@ export class BrowserWorkbenchApp {
           "Control who may send messages. You need two agents besides the Orchestrator. " + (workers.length < 2 ? missing + " Repeat until you have two." : "Orchestrator links are fixed."),
           "Open Edit connections. Under Select pair choose two different workers, then Configure pair. Choose a different direction and press Apply. If Apply is missing, change the selected preset.",
         ],
-        target: workers.length < 2 ? add : [null, this._selection.type === "add_connection" ? "addConnAgentA" : "editConnections"],
+        target: workers.length < 2 ? add : [null, this._selection.type === "add_connection" && this._layout?.inspecting ? "addConnAgentA" : "editConnections"],
       },
       {
         label: "Share context, then duplicate",
@@ -1861,9 +1868,11 @@ export class BrowserWorkbenchApp {
   }
 
   _showGuideTarget([tab, id]) {
-    if (tab && tab !== this._activeWorkbenchTab) {
+    if (id === "editConnections") this.setNetworkTab("graph");
+    if (tab) {
+      this._layout?.showPanel(tab);
       this._activeWorkbenchTab = tab;
-      const snap = this.workspace.getSnapshot();
+      const snap = this._snap();
       if (tab === "efficiency") this._maybeMarkEfficiencyReviewed(snap);
       this._renderWorkbench(snap);
       this._renderGuide(snap);
@@ -1880,8 +1889,9 @@ export class BrowserWorkbenchApp {
     clearTimeout(this._highlightTimer);
     this._highlight?.classList.remove("guide-target");
     this._highlight = target;
+    if (target.tagName === "DIV") target.tabIndex = -1;
     target.focus?.({ preventScroll: true });
-    target.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+    target.scrollIntoView?.({ block: target.offsetHeight > target.parentElement?.clientHeight ? "start" : "center", inline: "nearest", behavior: "instant" });
     target.classList.add("guide-target");
     this._highlightTimer = setTimeout(() => target.classList.remove("guide-target"), 2400);
   }
@@ -1904,6 +1914,7 @@ export class BrowserWorkbenchApp {
   _renderGuide(snap) {
     const el = this._guideEl;
     if (!el) return;
+    const expanded = el.querySelector(".guide-more")?.open;
     const focusId = el.contains?.(this._doc.activeElement) && this._doc.activeElement?.id;
     el.replaceChildren();
     el.classList.toggle("hidden", this._tour.hidden);
@@ -1928,7 +1939,7 @@ export class BrowserWorkbenchApp {
         this._tour.hidden = true;
         this._save();
         this._guideToggleBtn.focus?.();
-        this._renderGuide(this.workspace.getSnapshot());
+        this._renderGuide(this._snap());
       },
       "Hide this guide. Reopen it with the Guide button."
     );
@@ -2019,7 +2030,8 @@ export class BrowserWorkbenchApp {
         "guideRestartBtn",
         () => {
           this._tour = { kind: "welcome", hidden: false, flags: {} };
-          this._renderGuide(this.workspace.getSnapshot());
+          this._renderGuide(this._snap());
+          this._byId("guideExampleBtn")?.focus?.();
         },
         "Go back to the starting choices"
       ),
@@ -2035,7 +2047,7 @@ export class BrowserWorkbenchApp {
       if (s === current) li.setAttribute("aria-current", "step");
       const button = mkBtn(s.label, "guide-step", "guideStep" + (i + 1), () => {
         this._tour.expanded = i === selected ? -1 : i;
-        this._renderGuide(this.workspace.getSnapshot());
+        this._renderGuide(this._snap());
       });
       button.setAttribute("aria-label", `Step ${i + 1}: ${s.label}${s.done ? ", completed" : ""}`);
       button.setAttribute("aria-expanded", String(i === selected));
@@ -2092,8 +2104,9 @@ export class BrowserWorkbenchApp {
         for (const line of prog.fullInstructions) {
           fullList.appendChild(createEl(this._doc, "li", "", line));
         }
-        more.appendChild(fullList);
-        detail.append(actionBox, milestonesEl, controlsRow, more);
+        more.open = !!expanded;
+        more.append(milestonesEl, fullList);
+        detail.append(actionBox, controlsRow, more);
       } else {
         const instructions = createEl(this._doc, "ol");
         for (const line of step.instructions) instructions.appendChild(createEl(this._doc, "li", "", line));
@@ -2102,7 +2115,8 @@ export class BrowserWorkbenchApp {
         if (step.next) detail.appendChild(createEl(this._doc, "span", "small", step.next));
       }
     }
-    el.append(head, hint, list, detail);
+    el.append(head, list, detail);
+    if (!step || !current) el.appendChild(hint);
     if (focusId) this._byId(focusId)?.focus?.({ preventScroll: true });
   }
 
@@ -2112,12 +2126,15 @@ export class BrowserWorkbenchApp {
     const snap = this.workspace.reset("example");
     this._nodePositions = buildDefaultPositions(snap.agents);
     this._syncAgentsToViews(snap);
-    this._selection = { type: "agent", id: "orchestrator" };
-    this._activeWorkbenchTab = "tasks";
+    this._selection = { type: "none" };
+    this._activeWorkbenchTab = "agents";
+    this.setNetworkTab("graph");
+    this._layout?.showPanel("agents");
     this._tour = { kind: "example", hidden: false, flags: {} };
     this._taskDescInput.value = "";
     this._setFeedback("");
     this._renderAll(snap);
+    this._byId("guideStep1")?.focus?.();
     this._save(snap);
   }
 
@@ -2131,11 +2148,17 @@ export class BrowserWorkbenchApp {
   }
 
   _syncZoomLabel() {
+    this._refs.zoomOutBtn.disabled = this._zoom <= 0.6;
+    this._refs.zoomInBtn.disabled = this._zoom >= 1.8;
+    this._refs.zoomResetBtn.setAttribute("aria-label", Math.round(this._zoom * 100) + "% · Fit graph");
     this._refs.zoomResetBtn.textContent = `${Math.round(this._zoom * 100)}%`;
   }
 
   _syncLayoutResetButton(snap) {
-    const moved = !isDefaultLayout(this._nodePositions, snap.agents);
+    const moved = snap.agents.some(({ id, x, y }) => {
+      const pos = this._nodePositions[id];
+      return pos && (pos.x !== x || pos.y !== y);
+    });
     this._refs.resetLayoutBtn.classList.toggle("hidden", !moved);
   }
 
@@ -2159,44 +2182,48 @@ export class BrowserWorkbenchApp {
     if (previous && !snap.tasks.some(item => item.efficiencyDecision === previous)) {
       this._setFeedback("");
     }
+    const focused = this._doc.activeElement;
+    const focusId = focused?.id;
     this._renderHeader(snap);
     this._renderWorkbench(snap);
     this._renderGuide(snap);
     this._renderGraph(snap);
+    const technical = this._refs.inspectorBodyEl.querySelector(".wb-options")?.open;
     this._renderInspector(snap);
+    const details = this._refs.inspectorBodyEl.querySelector(".wb-options");
+    if (details && technical) details.open = true;
     this._renderActivity(snap);
     this._renderSummary(snap);
     this._renderFooter(snap);
+    if (focusId && this._doc.activeElement === this._doc.body) {
+      const restored = this._byId(focusId);
+      restored?.focus?.({ preventScroll: true });
+      if (focusId === "contextEdit") restored?.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+    }
   }
 
   _renderHeader(snap) {
     this._refs.workspaceLabel.textContent = snap.workspaceLabel;
     this._refs.modeIndicator.setAttribute("data-mode", "browser_core");
     this._refs.modeDot.setAttribute("data-tone", "warn");
-    this._refs.modeLabel.textContent = "Browser engine · Simulated";
+    this._refs.modeLabel.textContent = snap.executionState.busy ? "Simulated · Running" : "Simulated";
     this._refs.modeIndicator.title =
       "UAO's orchestration core runs in your browser. Model responses are simulated, not real AI inference.";
 
-    this._refs.runObjective.textContent =
-      "Real UAO core in your browser · simulated model output";
     this._refs.runLabel.textContent = `${snap.executionState.busy ? "Running" : "Idle"} · ${snap.tasks.length} task${snap.tasks.length === 1 ? "" : "s"} · ${snap.agents.length} agent${snap.agents.length === 1 ? "" : "s"}`;
 
     this._refs.playBtn.disabled = this._busyForm || snap.exampleRunning;
-    this._refs.editConnectionsBtn.setAttribute(
-      "aria-pressed",
-      String(this._selection.type === "add_connection")
-    );
   }
 
   _renderWorkbench(snap) {
     for (const [tabId, btn] of Object.entries(this._wbTabBtns)) {
       btn.setAttribute("aria-pressed", String(tabId === this._activeWorkbenchTab));
-      btn.setAttribute("aria-selected", String(tabId === this._activeWorkbenchTab));
-      btn.tabIndex = tabId === this._activeWorkbenchTab ? 0 : -1;
       const pane = this._byId("wbPane-" + tabId);
-      pane.setAttribute("role", "tabpanel");
+      pane.setAttribute("role", "region");
       pane.setAttribute("aria-labelledby", btn.id);
     }
+    this._byId("webWorkbenchPanel").setAttribute("data-tab", this._activeWorkbenchTab);
+    this._layout?.sync();
     this._tasksPane.classList.toggle("hidden", this._activeWorkbenchTab !== "tasks");
     this._agentsPane.classList.toggle("hidden", this._activeWorkbenchTab !== "agents");
     this._contextPane.classList.toggle("hidden", this._activeWorkbenchTab !== "context");
@@ -2214,11 +2241,8 @@ export class BrowserWorkbenchApp {
     this._helpButton.setAttribute("aria-label", "Help for " + this._wbTabBtns[this._activeWorkbenchTab].textContent);
     this._helpButton.setAttribute("data-help", help[this._activeWorkbenchTab]);
     this._helpButton.setAttribute("aria-description", help[this._activeWorkbenchTab]);
-    this._wbTabBtns.efficiency.setAttribute("data-help", help.efficiency);
-    this._wbTabBtns.context.setAttribute("data-help", help.context);
+
     this._refs.editConnectionsBtn.setAttribute("data-help", help.agents);
-    const eff = snap.efficiencySummary;
-    this._wbMetaEl.textContent = `Simulated inference · ${snap.executionState.busy ? "task running" : "idle"} · ${eff.executed} run · ${eff.pending} queued`;
 
     this._renderTasksTab(snap);
     this._renderAgentsTab(snap);
@@ -2270,7 +2294,7 @@ export class BrowserWorkbenchApp {
     this._taskCtxRefSelect.value = activeCtxValues.has(prevCtx) ? prevCtx : "";
     this._taskCtxField.classList.toggle("hidden", activeCtxValues.size <= 1);
 
-    const disableQueue = this._busyForm || snap.exampleRunning;
+    const disableQueue = this._creating || this._busyForm || snap.exampleRunning;
     const engineBusy = snap.executionState.busy;
     this._queueTaskBtn.disabled = disableQueue;
     this._queueTaskBtn.title = engineBusy
@@ -2319,6 +2343,7 @@ export class BrowserWorkbenchApp {
 
       const selectBtn = createEl(this._doc, "button", "local-task-select");
       selectBtn.type = "button";
+      selectBtn.id = "task-" + task.id;
       selectBtn.title = "Show details in the Inspector";
       selectBtn.addEventListener("click", () => this.select("task", task.id));
 
@@ -2437,7 +2462,7 @@ export class BrowserWorkbenchApp {
       const top = createEl(this._doc, "div", "workbench-card-head");
       const title = createEl(this._doc, "button", "wb-card-title-btn", ag.name);
       title.type = "button";
-      if (ag === firstWorker) title.id = "workerName";
+      title.id = ag === firstWorker ? "workerName" : "agent-" + ag.id;
       title.title = "Select this agent";
       title.addEventListener("click", () => this.select("agent", ag.id));
       top.append(
@@ -2524,8 +2549,12 @@ export class BrowserWorkbenchApp {
       card.setAttribute("data-context-id", rec.id);
 
       const top = createEl(this._doc, "div", "workbench-card-head");
+      const title = createEl(this._doc, "button", "wb-card-title-btn", rec.title);
+      title.title = "Inspect context versions";
+      title.id = "context-" + rec.id;
+      title.addEventListener("click", () => this.select("context", rec.id));
       top.append(
-        createEl(this._doc, "strong", "", rec.title),
+        title,
         createEl(
           this._doc,
           "span",
@@ -2550,6 +2579,7 @@ export class BrowserWorkbenchApp {
       let contentEl;
       if (editing) {
         contentEl = createEl(this._doc, "textarea", "wb-edit-text");
+        contentEl.id = "contextEdit";
         contentEl.rows = 3;
         contentEl.maxLength = 1000;
         contentEl.setAttribute("aria-label", "New context content");
@@ -2578,7 +2608,7 @@ export class BrowserWorkbenchApp {
         );
         addBtn("Cancel", "", "", () => {
           this._editingContextId = null;
-          this._renderWorkbench(this.workspace.getSnapshot());
+          this._renderWorkbench(this._snap());
         });
       } else if (rec.status === "active") {
         addBtn("Use in task", "primary", "Attach this context to a new task", () =>
@@ -2591,7 +2621,8 @@ export class BrowserWorkbenchApp {
           () => {
             this._editingContextId = rec.id;
             this._ctxEditDraft = rec.content.kind === "text" ? rec.content.text : "";
-            this._renderWorkbench(this.workspace.getSnapshot());
+            this._renderWorkbench(this._snap());
+            this._byId("contextEdit")?.focus?.();
           }
         );
         addBtn("Invalidate", "btn-danger", "Mark as no longer valid; it cannot be attached again", () =>
@@ -2622,7 +2653,9 @@ export class BrowserWorkbenchApp {
     recCard.appendChild(
       createEl(this._doc, "h3", "workbench-card-title", "Redundancy recommendations")
     );
-    recCard.appendChild(
+    const explanation = createEl(this._doc, "details", "wb-options");
+    explanation.appendChild(createEl(this._doc, "summary", "", "How recommendations work"));
+    explanation.appendChild(
       createEl(
         this._doc,
         "p",
@@ -2660,6 +2693,7 @@ export class BrowserWorkbenchApp {
       );
       const open = createEl(this._doc, "button", "", "View task");
       open.type = "button";
+      open.id = "review-" + item.task.id;
       open.addEventListener("click", () => this._openTaskResult(item.task.id, { keepTab: true }));
       row.appendChild(open);
       recCard.appendChild(row);
@@ -2672,6 +2706,7 @@ export class BrowserWorkbenchApp {
         "Recommendations are advisory. UAO never skips, merges or reuses work automatically, and savings are not estimated."
       )
     );
+    recCard.appendChild(explanation);
     this._efficiencyPane.appendChild(recCard);
 
     const makeDetails = (key, label) => {
@@ -2752,20 +2787,22 @@ export class BrowserWorkbenchApp {
     this._efficiencyPane.appendChild(metrics);
 
     // Permission audit (real PermissionAuditLog with opaque HMAC references)
-    const audit = makeDetails(
-      "audit",
-      `Permission audit log (${snap.auditSnapshot.totalRecorded} decisions)`
-    );
+    const auditSnap = snap.auditSnapshot;
+    const auditLabel =
+      auditSnap.droppedEntries > 0
+        ? `Permission audit log (${auditSnap.totalRecorded} recorded · ${auditSnap.entries.length}/${auditSnap.maxEntries} retained · ${auditSnap.droppedEntries} evicted)`
+        : `Permission audit log (${auditSnap.totalRecorded} recorded · ${auditSnap.entries.length}/${auditSnap.maxEntries} retained)`;
+    const audit = makeDetails("audit", auditLabel);
     audit.appendChild(
       createEl(
         this._doc,
         "p",
         "small muted",
-        "Every permission decision is recorded. Subject and entity IDs appear as opaque per-session HMAC-SHA256 references."
+        "Every permission decision is recorded in a bounded in-memory session log (not persisted across reload). Subject and entity IDs appear as opaque per-session HMAC-SHA256 references. Showing the latest 8 retained decisions."
       )
     );
     const auditList = createEl(this._doc, "div", "local-obs-list");
-    const recentEntries = snap.auditSnapshot.entries.slice(-8).reverse();
+    const recentEntries = auditSnap.entries.slice(-8).reverse();
     if (recentEntries.length === 0) {
       auditList.appendChild(createEl(this._doc, "div", "small muted", "No audit decisions yet."));
     } else {
@@ -2825,6 +2862,19 @@ export class BrowserWorkbenchApp {
   }
 
   _renderInspector(snap) {
+    if (this._selection.type === "context") {
+      const body = this._refs.inspectorBodyEl;
+      const item = snap.contexts.find(c => c.current.id === this._selection.id);
+      if (!item) return;
+      this._refs.inspectTypeEl.textContent = "context";
+      body.replaceChildren(createEl(this._doc, "h3", "", item.current.title));
+      for (const version of [...item.history].reverse()) {
+        const label = "Version " + version.version + " · " + version.status;
+        body.append(createEl(this._doc, "h4", "section-label", label),
+          createEl(this._doc, "pre", "local-result-pre", version.content.text));
+      }
+      return;
+    }
     if (this._selection.type === "task") {
       this._renderTaskInspector(this._selection.id, snap);
       return;
@@ -2838,7 +2888,7 @@ export class BrowserWorkbenchApp {
     if (presets) {
       const help = this._refs.editConnectionsBtn.getAttribute("data-help");
       for (const button of presets.querySelectorAll("button")) button.setAttribute("data-help", help);
-      const explain = createEl(this._doc, "button", "context-help", "?");
+      const explain = createEl(this._doc, "button", "context-help", "Direction help");
       explain.type = "button";
       explain.setAttribute("aria-label", "Direction and permissions");
       explain.setAttribute("aria-description", help);
@@ -2863,8 +2913,7 @@ export class BrowserWorkbenchApp {
     };
     if (agent.id === "orchestrator") {
       add("Add agent", "primary", "Open the Agents tab to add a worker", () => {
-        this._activeWorkbenchTab = "agents";
-        this._renderAll(this.workspace.getSnapshot());
+        this._showGuideTarget(["agents", "wbAgentName"]);
       });
     } else {
       add("New task", "primary", `Create a task for ${agent.name}`, () =>
@@ -2980,6 +3029,7 @@ export class BrowserWorkbenchApp {
               : "Task failed. Check the agent and context before retrying."
             : "(no output)";
       body.appendChild(createEl(this._doc, "pre", "local-result-pre mono", text));
+      if (typeof result.output === "string") appendResultCopy(this._doc, body, result.output);
       body.appendChild(
         createEl(
           this._doc,
@@ -3147,10 +3197,17 @@ export class BrowserWorkbenchApp {
     this._refs.footerStatusEl.textContent =
       "Browser engine (TaskEngine + PermissionEngine) · Simulated deterministic provider · No backend, keys, or external calls";
     const routeCount = this.policyStore.getDirectedPermissionCount();
-    this._refs.footerPolicyEl.textContent = `Policy v${snap.policyRevision} · ${routeCount} directed routes · ${snap.auditSnapshot.totalRecorded} audit entries`;
+    const auditSnap = snap.auditSnapshot;
+    const auditSummary =
+      auditSnap.droppedEntries > 0
+        ? `${auditSnap.totalRecorded} audit decisions (${auditSnap.entries.length} retained)`
+        : `${auditSnap.totalRecorded} audit decisions`;
+    this._refs.footerPolicyEl.textContent = `Policy v${snap.policyRevision} · ${routeCount} directed routes · ${auditSummary}`;
   }
 
   dispose() {
+    this.graphView.dispose();
+    this._layout?.dispose();
     this._storage.dispose();
     clearTimeout(this._highlightTimer);
     this._disposeHelp();

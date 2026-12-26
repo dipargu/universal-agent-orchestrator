@@ -25,13 +25,13 @@ export function createSvgEl(doc, tag, attrs = {}, text) {
 export function bindActivate(el, handler) {
   el.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    handler();
+    handler(ev);
   });
   el.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" || ev.key === " ") {
       ev.preventDefault();
       ev.stopPropagation();
-      handler();
+      handler(ev);
     }
   });
 }

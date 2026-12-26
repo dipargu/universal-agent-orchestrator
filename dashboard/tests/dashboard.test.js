@@ -1120,7 +1120,7 @@ describe("UAO Public Web Edition — BrowserWorkbenchApp & static deployment com
     });
 
     assert.equal(doc.getElementById("nodes").querySelectorAll(".node").length, 5);
-    assert.equal(doc.getElementById("modeLabel").textContent, "Browser engine · Simulated");
+    assert.equal(doc.getElementById("modeLabel").textContent, "Simulated");
     assert.ok(
       doc.querySelector(".permission-note").textContent.includes("not a host security boundary")
     );
@@ -1567,7 +1567,7 @@ describe("UAO 0.8.5 workspace layout and usability", () => {
     return { doc, app };
   };
 
-  it("places the guide above the graph and the workbench between graph and inspector", () => {
+  it("places the guide above the workspace and the graph between editor and inspector", () => {
     const doc = createDashboardDocument();
     const workspace = doc.querySelector(".workspace");
     const networkPanel = doc.createElement("section");
@@ -1581,7 +1581,7 @@ describe("UAO 0.8.5 workspace layout and usability", () => {
       const panel = doc.getElementById("webWorkbenchPanel");
       assert.ok(panel.parentNode === workspace, "workbench panel should mount inside .workspace");
       const children = Array.from(workspace.childNodes);
-      const order = [networkPanel, panel, inspectorPanel].map(el => children.indexOf(el));
+      const order = [panel, networkPanel, inspectorPanel].map(el => children.indexOf(el));
       assert.deepEqual(order, [...order].sort((a, b) => a - b));
       assert.ok(order.every(i => i >= 0));
       const mainChildren = Array.from(main.childNodes);
@@ -1639,10 +1639,10 @@ describe("UAO 0.8.5 workspace layout and usability", () => {
 
   it("keeps the responsive layout rules in the stylesheet and the generated demo copy", () => {
     const css = readFileSync(resolve(repoRoot, "dashboard", "styles", "dashboard.css"), "utf8");
-    assert.match(css, /@media \(min-width: 1100px\)/);
-    assert.match(css, /grid-template-areas:\s*"heading heading"\s*"graph guide"/);
-    assert.match(css, /body \{ overflow-x: clip; \}/);
-    assert.match(css, /@media \(max-width: 640px\)/);
+    assert.match(css, /@media \(max-width: 1239px\)/);
+    assert.match(css, /\.web \.workspace \{\s*grid-row: 3;\s*display: flex/);
+    assert.match(css, /grid-template-rows: auto minmax\(0, 1fr\)/);
+    assert.match(css, /@media \(max-width: 540px\)/);
     assert.equal(readFileSync(resolve(repoRoot, "demo", "dashboard.css"), "utf8"), css);
   });
 });
@@ -1928,5 +1928,257 @@ describe("UAO 0.8.7 — Guided workflow, inspector navigation, node readability,
     } finally {
       app.dispose();
     }
+  });
+});
+
+describe("Web workspace interaction regressions", () => {
+  it("accepts a single submission before the create promise settles", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0 });
+    try {
+      doc.getElementById("wbTaskDescription").value = "One request";
+      const pending = app._handleCreateTask(true);
+      assert.equal(doc.getElementById("wbCreateAndRunBtn").disabled, true);
+      await app._handleCreateTask(false);
+      await pending;
+      const { tasks } = app.workspace.getSnapshot();
+      assert.equal(tasks.length, 1);
+      assert.equal(tasks[0].task.status, "succeeded");
+    } finally { app.dispose(); }
+  });
+
+  it("keeps an unrelated context version from completing the selected workflow", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0 });
+    try {
+      app.startExampleTour();
+      const ws = app.workspace;
+      ws.publishContext({ id: "policy", title: "Policy", text: "First" });
+      await ws.createTask({ description: "First check", agentId: "frontend", autoStart: true,
+        contextRefs: [{ scopeId: "workspace", contextId: "policy", version: 1 }] });
+      app._handleUpdateContext(ws.getSnapshot().contexts[0], "Second");
+      doc.getElementById("wbTaskContextRef").value = "workspace|policy|2";
+      await app._handleDuplicateTask(ws.getSnapshot().tasks[0]);
+      assert.equal(ws.getSnapshot().tasks.at(-1).efficiencyDecision.kind, "reusable_result");
+      assert.doesNotMatch(doc.getElementById("guideStep5").getAttribute("aria-label"), /completed/);
+      app.select("context", "policy");
+      assert.match(doc.getElementById("inspector").textContent, /Version 2.*Second.*Version 1.*First/);
+    } finally { app.dispose(); }
+  });
+
+  it("keeps manual positions when a new worker would occupy one and rejects overlapping drops", () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc });
+    try {
+      const node = doc.getElementById("node-design");
+      const drag = (dx, dy) => {
+        node.dispatchEvent({ type: "pointerdown", clientX: 100, clientY: 100 });
+        node.dispatchEvent({ type: "pointermove", clientX: 100 + dx, clientY: 100 + dy });
+        node.dispatchEvent({ type: "pointerup" });
+      };
+      drag(324, 0);
+      assert.deepEqual(app._nodePositions.design, { x: 72, y: 230 });
+      drag(0, 200);
+      const worker = app.workspace.addAgent({ name: "Reader", specialty: "Proof" }).agent;
+      assert.deepEqual(app._nodePositions.design, { x: 72, y: 430 });
+      const { x, y } = app._nodePositions[worker.id];
+      assert.ok(Math.abs(x - 72) >= worker.w || Math.abs(y - 430) >= worker.h);
+    } finally { app.dispose(); }
+  });
+
+  it("does not amplify permission audit entries during node drags, selection, tab switching or audit inspection", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      const initialSnap = app._snap();
+      const initialRecorded = initialSnap.auditSnapshot.totalRecorded;
+      assert.equal(initialRecorded, 19);
+      assert.equal(initialSnap.auditSnapshot.droppedEntries, 0);
+
+      // Simulate repeated node drag moves, selection, tab switching, filters and audit inspection.
+      const node = doc.getElementById("node-design");
+      node.dispatchEvent({ type: "pointerdown", clientX: 100, clientY: 100, pointerId: 1 });
+      for (let i = 1; i <= 50; i++) {
+        node.dispatchEvent({ type: "pointermove", clientX: 100 + (i % 10), clientY: 100 + i * 2, pointerId: 1 });
+      }
+      node.dispatchEvent({ type: "pointerup", clientX: 100, clientY: 200, pointerId: 1 });
+
+      app.select("agent", "backend");
+      app.select("agent", "frontend");
+      app.setNetworkTab("matrix");
+      app.setNetworkTab("graph");
+      doc.getElementById("wbTab-efficiency").click();
+      doc.getElementById("guideToggle").click();
+      doc.getElementById("guideToggle").click();
+      doc.getElementById("zoomIn").click();
+      doc.getElementById("zoomOut").click();
+      doc.getElementById("zoomReset").click();
+
+      const afterUiSnap = app._snap();
+      assert.equal(afterUiSnap.auditSnapshot.totalRecorded, initialRecorded);
+      assert.match(doc.getElementById("footerPolicy").textContent, new RegExp(`${initialRecorded} audit decisions`));
+      assert.match(
+        doc.getElementById("wbPane-efficiency").textContent,
+        new RegExp(`Permission audit log \\(${initialRecorded} recorded · ${initialRecorded}/1000 retained\\)`)
+      );
+
+      // Executing one task still records legitimate core permission decisions without overflow.
+      doc.getElementById("wbTaskDescription").value = "Audit regression check";
+      await app._handleCreateTask(true);
+      const afterTaskSnap = app._snap();
+      const taskDelta = afterTaskSnap.auditSnapshot.totalRecorded - initialRecorded;
+      assert.ok(taskDelta > 0 && taskDelta < 120, `expected modest audit delta for 1 task, got ${taskDelta}`);
+      assert.equal(afterTaskSnap.auditSnapshot.droppedEntries, 0);
+      const recordedActions = new Set(afterTaskSnap.auditSnapshot.entries.map(e => e.action));
+      for (const required of ["task.create", "task.queue", "task.start", "audit.read"]) {
+        assert.ok(recordedActions.has(required), `missing legitimate audit action: ${required}`);
+      }
+
+      // Explicit denial for read-only agent remains enforced and audited with opaque refs.
+      const denied = app.workspace.publishContext({
+        title: "Blocked write",
+        text: "Should be denied",
+        actorAgentId: "review",
+      });
+      assert.equal(denied.ok, false);
+      assert.equal(denied.denied, true);
+      const afterDeny = app._snap().auditSnapshot;
+      const denyEntry = afterDeny.entries.find(e => !e.allowed && e.action === "context.create");
+      assert.ok(denyEntry, "expected denied context.create entry in audit log");
+      assert.match(denyEntry.subjectId, /^opaque:subject:[0-9a-f]{16}$/);
+      assert.match(doc.getElementById("footerPolicy").textContent, new RegExp(`${afterDeny.totalRecorded} audit decisions`));
+    } finally { app.dispose(); }
+  });
+
+  it("distinguishes recorded, retained and evicted audit counts in labels when bounded retention overflows", () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      const base = app._snap();
+      const overflowSnap = {
+        ...base,
+        auditSnapshot: {
+          ...base.auditSnapshot,
+          maxEntries: 1000,
+          totalRecorded: 1250,
+          droppedEntries: 250,
+          entries: base.auditSnapshot.entries,
+        },
+      };
+      app._renderEfficiencyTab(overflowSnap);
+      app._renderFooter(overflowSnap);
+      assert.match(
+        doc.getElementById("footerPolicy").textContent,
+        /1250 audit decisions \(\d+ retained\)/
+      );
+      assert.match(
+        doc.getElementById("wbPane-efficiency").textContent,
+        /Permission audit log \(1250 recorded · \d+\/1000 retained · 250 evicted\)/
+      );
+    } finally { app.dispose(); }
+  });
+
+  it("keeps cached presentation snapshot fresh across permissions, context, tasks, agents, reset, import and restore", async () => {
+    const browser = {
+      localStorage: new MemoryStorage(),
+      navigator: { locks: { request: async (_, write) => write() } },
+      crypto: globalThis.crypto,
+    };
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      browser,
+      providerDelayMs: 0,
+      reducedMotion: () => true,
+    });
+    try {
+      // 1. Permission application and revocation update cached snapshot and live enforcement.
+      const rev0 = app._snap().policyRevision;
+      app.policyStore.stageRoute("frontend", "design", true);
+      app.applyPolicyChanges();
+      assert.equal(app._snap().policyRevision, rev0 + 1);
+      assert.ok(app._snap().directedRoutes.includes("frontend->design"));
+      assert.equal(app.workspace.evaluateCommunication("frontend", "design").allowed, true);
+
+      app.policyStore.stageRoute("frontend", "design", false);
+      app.applyPolicyChanges();
+      assert.equal(app._snap().policyRevision, rev0 + 2);
+      assert.equal(app._snap().directedRoutes.includes("frontend->design"), false);
+      assert.equal(app.workspace.evaluateCommunication("frontend", "design").allowed, false);
+      app._handleTestRoute("frontend", "design");
+      assert.equal(app._snap().counts.denied, 1);
+
+      // 2. Context publication and invalidation update cached snapshot immediately.
+      doc.getElementById("wbContextTitle").value = "Freshness spec";
+      doc.getElementById("wbContextText").value = "Initial policy text";
+      app._handlePublishContext();
+      assert.equal(app._snap().contexts.length, 1);
+      assert.equal(app._snap().contexts[0].current.status, "active");
+      app._handleInvalidateContext(app._snap().contexts[0]);
+      assert.equal(app._snap().contexts[0].current.status, "invalidated");
+      assert.match(doc.getElementById("wbContextList").textContent, /invalidated/);
+
+      // 3. Task creation, execution, completion and cancellation update cached snapshot.
+      doc.getElementById("wbTaskDescription").value = "Run to completion";
+      await app._handleCreateTask(true);
+      assert.equal(app._snap().tasks.length, 1);
+      assert.equal(app._snap().tasks[0].task.status, "succeeded");
+      assert.equal(app._snap().executionState.busy, false);
+
+      doc.getElementById("wbTaskDescription").value = "Queue then cancel";
+      await app._handleCreateTask(false);
+      assert.equal(app._snap().tasks.length, 2);
+      const queuedId = app._snap().tasks[1].task.id;
+      assert.equal(app._snap().tasks[1].task.status, "queued");
+      app._handleCancelTask(queuedId);
+      assert.equal(app._snap().tasks.find(t => t.task.id === queuedId).task.status, "cancelled");
+
+      // 4. Agent addition and removal update cached snapshot and clear stale selection.
+      doc.getElementById("wbAgentName").value = "Temp Auditor";
+      doc.getElementById("wbAgentRole").value = "Freshness check";
+      app._handleAddAgent();
+      const added = app._snap().agents.find(a => a.name === "Temp Auditor");
+      assert.ok(added, "added agent must appear in cached snapshot");
+      app.select("agent", added.id);
+      app._handleRemoveAgent(added.id);
+      assert.equal(app._snap().agents.some(a => a.id === added.id), false);
+      assert.equal(app._selection.type, "none");
+
+      // 5. Workspace replacement/import, reset and storage restoration refresh cached snapshot.
+      const encoded = app._encode();
+      app.startEmptyWorkspace();
+      assert.equal(app._snap().preset, "empty");
+      assert.equal(app._snap().agents.length, 1);
+      assert.equal(app._snap().tasks.length, 0);
+
+      const imported = decodeWorkspace(encoded, app._engineOptions);
+      assert.equal(app._replaceWorkspace(imported), true);
+      await Promise.resolve();
+      assert.equal(app._snap().agents.length, 5);
+      assert.equal(app._snap().contexts.length, 1);
+      assert.equal(app._snap().contexts[0].current.status, "invalidated");
+      assert.equal(app._snap().tasks.length, 0);
+
+      // Fresh app restores persisted workspace from storage into its initial cached snapshot.
+      const doc2 = createDashboardDocument();
+      const restoredApp = new BrowserWorkbenchApp({
+        root: doc2,
+        browser,
+        providerDelayMs: 0,
+        reducedMotion: () => true,
+      });
+      try {
+        assert.equal(restoredApp._snap().agents.length, 5);
+        assert.equal(restoredApp._snap().contexts.length, 1);
+        assert.equal(restoredApp._snap().contexts[0].current.status, "invalidated");
+        assert.equal(restoredApp._snap().tasks.length, 0);
+
+        restoredApp.resetWorkspace();
+        assert.equal(restoredApp._snap().contexts.length, 0);
+        assert.equal(restoredApp._snap().tasks.length, 0);
+      } finally {
+        restoredApp.dispose();
+      }
+    } finally { app.dispose(); }
   });
 });

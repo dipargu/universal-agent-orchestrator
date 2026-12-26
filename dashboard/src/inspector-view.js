@@ -93,6 +93,7 @@ export class InspectorView {
 
   render({ selection, snapshot, policyStore }) {
     this._body.replaceChildren();
+    if (selection?.type !== "add_connection") this._lastSeed = null;
     const sel = selection || { type: "agent", id: "orchestrator" };
 
     if (sel.type === "agent") {
@@ -152,6 +153,7 @@ export class InspectorView {
       const removeBtn = createEl(this._doc, "button", "btn-danger", "Remove agent");
       removeBtn.type = "button";
       removeBtn.id = "removeAgentBtn";
+      removeBtn.disabled = status === "Working";
       removeBtn.addEventListener("click", () => this._onRemoveAgent(agent.id));
       removeRow.appendChild(removeBtn);
       this._body.appendChild(removeRow);
@@ -590,6 +592,7 @@ export class InspectorView {
     ]) {
       const btn = createEl(this._doc, "button", "", label);
       btn.type = "button";
+      btn.id = "direction-" + Number(ab) + Number(ba);
       btn.disabled = conn.required;
       btn.setAttribute("aria-pressed", String(stagedAB === ab && stagedBA === ba));
       btn.addEventListener("click", () => {
@@ -709,7 +712,7 @@ export class InspectorView {
   _renderAddConnection(seedAgentId, snapshot, policyStore) {
     const unconnected = policyStore.getUnconnectedPairs();
 
-    if (seedAgentId) {
+    if (seedAgentId && seedAgentId !== this._lastSeed) {
       const match = unconnected.find(
         (p) => p.agentA === seedAgentId || p.agentB === seedAgentId
       );
@@ -723,6 +726,7 @@ export class InspectorView {
       }
     }
 
+    this._lastSeed = seedAgentId;
     const header = createEl(this._doc, "div", "detail-name");
     header.appendChild(createEl(this._doc, "h3", "", "Add or edit connection"));
     this._body.appendChild(header);
@@ -734,39 +738,6 @@ export class InspectorView {
         "Pick two agents to choose who can send messages to whom. Applying changes enforces them immediately."
       )
     );
-
-    if (unconnected.length > 0) {
-      this._body.appendChild(
-        createEl(this._doc, "div", "section-label", "Currently unconnected pairs")
-      );
-      const quickList = createEl(this._doc, "div", "connection-list");
-      for (const pair of unconnected) {
-        const btn = createEl(this._doc, "button", "connection");
-        btn.type = "button";
-        btn.setAttribute("data-pair-id", pair.id);
-        btn.append(
-          createEl(
-            this._doc,
-            "span",
-            "",
-            `${this._name(pair.agentA)} — ${this._name(pair.agentB)}`
-          ),
-          createEl(this._doc, "span", "dir muted", "+")
-        );
-        btn.addEventListener("click", () => this._onSelectConnection(pair.id));
-        quickList.appendChild(btn);
-      }
-      this._body.appendChild(quickList);
-    } else {
-      this._body.appendChild(
-        createEl(
-          this._doc,
-          "p",
-          "small muted",
-          "All agent pairs currently have at least one direct route."
-        )
-      );
-    }
 
     // Two-agent selector form
     this._body.appendChild(
@@ -824,6 +795,39 @@ export class InspectorView {
 
     picker.append(selectA, selectB, warning, openPairBtn);
     this._body.appendChild(picker);
+
+    if (unconnected.length > 0) {
+      this._body.appendChild(
+        createEl(this._doc, "div", "section-label", "Currently unconnected pairs")
+      );
+      const quickList = createEl(this._doc, "div", "connection-list");
+      for (const pair of unconnected) {
+        const btn = createEl(this._doc, "button", "connection");
+        btn.type = "button";
+        btn.setAttribute("data-pair-id", pair.id);
+        btn.append(
+          createEl(
+            this._doc,
+            "span",
+            "",
+            `${this._name(pair.agentA)} — ${this._name(pair.agentB)}`
+          ),
+          createEl(this._doc, "span", "dir muted", "+")
+        );
+        btn.addEventListener("click", () => this._onSelectConnection(pair.id));
+        quickList.appendChild(btn);
+      }
+      this._body.appendChild(quickList);
+    } else {
+      this._body.appendChild(
+        createEl(
+          this._doc,
+          "p",
+          "small muted",
+          "All agent pairs currently have at least one direct route."
+        )
+      );
+    }
 
     // Explicit Reset Permissions action (kept separate from Run Reset)
     const resetWrap = createEl(this._doc, "div", "reset-policy-wrap");

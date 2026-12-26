@@ -86,7 +86,7 @@ export class ActivityView {
     if (filtered.length === 0) {
       const msg =
         totalCount === 0
-          ? "Start the demo or step through the first wave."
+          ? "No activity yet. Run a task to see events here."
           : "No events match the selected filter.";
       this._listEl.appendChild(createEl(this._doc, "div", "empty", msg));
       return;
@@ -97,6 +97,7 @@ export class ActivityView {
     for (const ev of visible) {
       const row = createEl(this._doc, "button", "event-row");
       row.type = "button";
+      row.id = "event-" + ev.id;
       row.setAttribute("data-event-id", ev.id);
       row.setAttribute("data-category", ev.category);
       if (selectedEventId === ev.id) {

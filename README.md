@@ -22,7 +22,7 @@
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript Strict" />
     <img src="https://img.shields.io/badge/Runtime_Deps-0-black?style=for-the-badge" alt="Zero Runtime Dependencies" />
-    <img src="https://img.shields.io/badge/Tests-304_Passing-brightgreen?style=for-the-badge" alt="304 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-310_Passing-brightgreen?style=for-the-badge" alt="310 Tests Passing" />
       <img src="https://img.shields.io/badge/License-TBD-lightgrey?style=for-the-badge" alt="License TBD" />
 </p>
 
@@ -61,7 +61,7 @@
 - **Two runtimes, one core** — try the static Public Web Edition in your browser or run the Local Control Center via Node.js.
 - **No fabricated savings** — duration and declared usage are tracked separately, while unmeasured costs, quotas, and token savings remain explicitly `unknown`.
 
-> **Current status:** Milestone `0.8.7` (Public Web Edition) — 304 automated tests passing (`258` core + `46` dashboard) plus Chromium integrity and usability acceptance checks A–H and I–N (including 1440, 760 and 390 px viewports) under `/universal-agent-orchestrator/`. Independent human usability validation and open-source license selection remain pending ahead of the **Hack Club Clanker** MVP target (December 31, 2026).
+> **Current status:** Milestone `0.9.0` (Public Web Edition) — 310 automated tests passing (`258` core + `52` dashboard) plus Chromium integrity and usability acceptance checks A–Z (320–1920 CSS px) under `/universal-agent-orchestrator/`. Independent human usability validation, open-source license selection, and GitHub Pages deployment remain pending ahead of the **Hack Club Clanker** MVP target (December 31, 2026).
 
 ---
 
@@ -200,7 +200,7 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo
 
 ```bash
 npm run dev                                         # Watch mode during development
-node --test dashboard/tests/dashboard.test.js       # Dashboard & Public Web Edition suite (46 tests)
+node --test dashboard/tests/dashboard.test.js       # Dashboard & Public Web Edition suite (52 tests)
 node dashboard/tests/browser-integrity.mjs chromium # Or path to Chrome executable, zero extra deps
 ```
 
@@ -209,6 +209,8 @@ node dashboard/tests/browser-integrity.mjs chromium # Or path to Chrome executab
 <details>
 <summary><strong>Quick walkthrough: Interactive Guide & Redundancy Check</strong></summary>
 
+- **Graph** opens the full canvas. Select an agent or route to inspect it. Drag nodes with **Shift** to align them and click the zoom percentage to fit. **Close** or **Escape** returns from the inspector. Use **Activity** or **Run summary** to toggle the bottom panel.
+- Use **View result** to inspect simulated output. **Copy result** copies it on request or selects it for manual copying if clipboard access fails. Tasks and outputs stay in the current session.
 - In **Guide**, click any step (even completed ones). **Show me where** opens the relevant panel and highlights the control without triggering it. From an empty workspace, add two agents to edit a connection between them.
 - To trigger **Share context, then duplicate**: fill **Title** and **Content** in **Shared context**, click **Add context**, then **Use in task**. In **Tasks**, confirm **Shared context (optional)**, write a description, and run a read-only task via **Run task**. Once it succeeds, click **Duplicate** on that row and check **Efficiency → Redundancy recommendations**. Context alone does not determine reusability — the active recommendation must explicitly point to that task's reusable result.
 
@@ -282,7 +284,7 @@ universal-agent-orchestrator/
 │   └── index.ts         # Public entry point
 ├── scripts/             # Local Control Center launcher & opt-in Antigravity ACP smoke script
 ├── tests/               # Core, Web Edition, ACP, WSL bridge & Control Center suites (node:test)
-├── dashboard/           # Official frontend (Public Web Edition, simulation & LOCAL mode; 46 tests)
+├── dashboard/           # Official frontend (Public Web Edition, simulation & LOCAL mode; 52 tests)
 ├── demo/                # Generated standalone static Web Edition in LF (file:// & GitHub Pages)
 ├── tools/
 │   └── dev-runner/      # Internal tool currently parked (outside core)
@@ -311,7 +313,7 @@ Target: **Open-source MVP with functional Public Web Edition for Hack Club Clank
 | **0.6-A / 0.6-B** | ACP architecture, minimal `AcpProvider` (`agy acp`), trusted provenance & isolated WSL2 CLI smoke | Completed |
 | **0.6-C** | `CodexProvider` adapter (`codex app-server`) & human-intervention contracts | Planned |
 | **0.7 (`0.7.2`)** | Local Control Center on `TaskEngine` + restricted Windows-to-WSL2 bridge verified offline | Implemented offline (opt-in supervised smoke pending) |
-| **0.8.0 – 0.8.7** | **Public Web Edition** with real core, simulated provider, persistence/portability, graph-centered workspace, web integrity & progressive guided workflow | **Implemented** (human validation, license & authorized Pages deploy pending) |
+| **0.8.0 – 0.9.0** | **Public Web Edition** with real core, simulated provider, persistence/portability, graph-centered workspace, web integrity & progressive guided workflow | **Implemented** (human validation, license & authorized Pages deploy pending) |
 | **0.8+ (optional)** | Secure remote access & recovery via **UAO Remote Control** | Deferred post web MVP |
 | **0.9 / 0.9.1** | Stabilization & release prep (optional early **UAO Skill Manager** if MVP is already complete & stable) | Planned |
 | **1.0-MVP** | Open-source launch for Hack Club Clanker | Planned |
@@ -330,7 +332,7 @@ Target: **Open-source MVP with functional Public Web Edition for Hack Club Clank
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Full roadmap, MVP vs. Post-MVP scope, and exit criteria.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Current architecture, contracts, and planned design.
 - [`docs/DASHBOARD.md`](docs/DASHBOARD.md) — Dashboard and Public Web Edition documentation.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Architecture Decision Records (`ADR-001` to `ADR-044`).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Architecture Decision Records (`ADR-001` to `ADR-045`).
 - [`docs/BACKLOG.md`](docs/BACKLOG.md) — Future ideas without MVP commitment.
 - [`AGENTS.md`](AGENTS.md) — Scope, security, and permanent methodology rules.
 

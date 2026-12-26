@@ -2,7 +2,7 @@
 
 Documento canónico de diseño, interacción y arquitectura del frontend oficial de **Universal Agent Orchestrator (UAO)** y su demostración pública independiente.
 
-> **Estado actual (`0.8.6`):** El frontend oficial opera en **tres modos estrictamente separados**: (1) **Edición Web Pública Funcional (`demo/` y `dashboard/index.html`)**, rediseñada en `0.8.5` para mostrar el grafo de comunicación como protagonista inmediato en escritorio con panel lateral de guía, banco de trabajo e inspector, persistencia/portabilidad local (`0.8.4`) y verificación A–L en Chromium bajo `/universal-agent-orchestrator/`, ejecutando el núcleo real de UAO en navegador (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `TelemetryLog`, `EfficiencyEngine` y `PermissionAuditLog`) con proveedor determinista simulado (`BrowserSimulatedProvider`) a través de `BrowserWorkbenchApp`; (2) **Control Center local (`LOCAL`)** servido por `src/control-center/` sobre loopback (`local-main.js` + `CoreDataSource`); y (3) la clase histórica `SimulatedDataSource`/`DashboardController`, conservada para regresiones de visualización y animación.
+> **Edición Web Pública 0.9.0**. Tanto `demo/` como `dashboard/index.html` ejecutan el núcleo real en el navegador con `BrowserSimulatedProvider`. Se mantienen separados el Control Center local de Node y la simulación histórica de `DashboardController`. La prueba A–Z usa Chrome en bucle local bajo `/universal-agent-orchestrator/`. La publicación sigue pendiente.
 
 ---
 
@@ -21,6 +21,8 @@ Principios obligatorios para cualquier evolución futura:
 ---
 
 ## 2. Paleta cromática oficial
+
+La tabla describe la base compartida. En la edición web, `.web` define las variantes de superficie, texto, estado y foco. Los valores actuales están en `dashboard/styles/dashboard.css`.
 
 | Token CSS | Valor | Uso |
 |---|---|---|
@@ -48,24 +50,15 @@ Reglas geométricas:
 
 ## 3. Distribución y adaptación responsiva
 
-Estructura fija en todos los modos (demo simulada y futura aplicación conectada):
+La cabecera de la edición web reúne el modo simulado, la guía y **Workspace** con el estado del guardado local. La guía y los avisos ocupan filas propias. El área inferior alterna **Activity** y **Run summary**. Las tareas en cola siguen en **Tasks**.
 
-1. **Barra superior (`56px`):** logotipo jerárquico de UAO, nombre `UAO / Universal Agent Orchestrator`, identificador del workspace y píldora de modo de ejecución (`Local simulation` en modo demo; preparada para `Connected`, `Disconnected` y `Read-only`).
-2. **Encabezado del workspace:** título `Agent network`, objetivo de la ejecución, identificador y estado (`Run 001 · Ready | Running | Paused | Complete`).
-3. **Controles de ejecución:** selector compacto de velocidad (`0.5x`, `1x`, `2x`, `4x`), `Edit connections`, `Reset`, `Step` y botón primario `Start demo` / `Pause` / `Continue` / `Replay`.
-4. **Área principal (`grid` escritorio: `minmax(0, 1fr) 300px`, separación `16px`):**
-   - Izquierda: panel **Communication map** con pestañas `Graph` y `Permissions`, filtros `Active only` / `Recent`, zoom discreto (`−`, `100%`, `+`, `Layout`), lienzo SVG, leyenda y nota operativa.
-   - Derecha: panel **Inspector** (`300px`) para agentes (con controles individuales `Pause agent`, `Resume agent`, `Stop agent` y tarjeta de resumen de continuidad), conexiones (con editor de permisos), creación de conexiones y detalle de eventos.
-5. **Área inferior (`grid` escritorio: `minmax(0, 1fr) 300px`, separación `16px`):**
-   - Izquierda: panel **Activity** con filtros (`All`, `Delivered`, `Denied`, `Reuse`, `Findings`, `Policy`, `Lifecycle`) y listado seleccionable.
-   - Derecha: panel **Run summary** con etiqueta explícita `Simulated`, métricas (incluyendo mensajes pendientes, tareas bloqueadas y agentes pausados/detenidos) y barra de progreso.
-6. **Pie técnico discreto:** estado del modo simulado y revisión de política activa (`Policy vN · X directed routes`).
+- Desde 1240 px, la navegación, el editor, el grafo y el inspector comparten una fila. **Views** pliega las etiquetas. Cada panel desplaza su contenido independientemente.
+- Entre 801 y 1239 px, el inspector sustituye temporalmente al editor junto al lienzo. Hasta 800 px, una barra horizontal permite cambiar de vista. **Graph** recupera el lienzo completo. El diálogo de **Workspace** es modal.
+- **Close** o **Escape** cierran el inspector y devuelven el foco al origen cuando sigue disponible. El título de una entrada de contexto abre su historial. **View result** abre la tarea correspondiente y **Copy result** copia su salida solo por petición expresa. Si el navegador lo impide, se ofrece texto seleccionado de solo lectura.
+- El porcentaje ajusta el zoom al lienzo. Por debajo de 520 px de ancho del SVG se muestran nombre y estado. El inspector conserva el rol completo. La ampliación admite desplazamiento. **Shift** alinea durante el arrastre. Soltar encima de otro nodo restaura la posición previa. **Arrange** aparece con posiciones manuales y pide confirmación para restaurar las coordenadas predeterminadas. Los cambios de panel, orientación o tamaño conservan las posiciones.
+- **Show me where** abre la vista y las opciones necesarias sin ejecutar acciones. La guía comprueba la versión elegida, la consulta de lectura completada y que la copia recomiende exactamente su resultado. El sexto hito de ese paso permite revisar la recomendación. La copia permanece en cola.
 
-Adaptación por resolución (rediseño `0.8.5`):
-
-- **Escritorio (`>= 1100px`, verificado en `1440×900` y `1366×768`):** cabecera compacta (`48px`), mapa de comunicación principal fijo (`position: sticky`) a la izquierda visible de inmediato sin desplazamiento y carril derecho de `392px` con la guía, el banco de trabajo (`Tasks`, `Agents`, `Shared context`, `Efficiency`) y el `Inspector`; fila inferior de `Activity` y `Run summary`.
-- **Tablet y pantallas medianas (`641px – 1099px`, verificado en `760×900`):** flujo vertical de una columna (encabezado → guía → mapa → banco de trabajo en 2 columnas → inspector → actividad → resumen) sin desbordamiento horizontal global.
-- **Móvil (`<= 640px`, verificado en `390×844`):** controles táctiles ampliados (`min-height: 40px` en botones y campos de formulario), formularios en una columna, pestañas desplazables y mapa SVG con desplazamiento horizontal interno intencional.
+La matriz puede requerir desplazamiento horizontal interno. Con muy poca altura se admite desplazamiento vertical de la página. Las pruebas de anchura CSS reducida no equivalen a validar zoom nativo, dispositivos físicos ni conformidad WCAG completa.
 
 ---
 
@@ -92,10 +85,13 @@ dashboard/                          # Fuente única de verdad del frontend reuti
 │   ├── activity-view.js            # Registro de actividad seguro con filtros y selección
 │   ├── summary-view.js             # Resumen de ejecución y distinción simulado vs. desconocido
 │   ├── controller.js               # Coordinador de vistas, ciclo de vida y almacenamiento local
-│   └── main.js                     # Arranque del navegador con SimulatedDataSource
+│   ├── workspace-layout.js         # Navegación, paneles, foco y copia explícita
+│   ├── web-workbench.js            # Formularios, selección, guía y enlace con el núcleo
+│   └── main.js                     # Arranque de BrowserWorkbenchApp
 └── tests/
     ├── dom-harness.js              # Entorno determinista ligero de DOM/SVG/reloj/rAF para node:test
-    └── dashboard.test.js           # Suite funcional (30+ comprobaciones con node:test)
+    ├── browser-integrity.mjs       # A–Z en Chrome con perfil temporal
+    └── dashboard.test.js           # Suite funcional con node:test
 
 demo/                               # Demostración pública autónoma (file:// y GitHub Pages)
 ├── index.html                      # Entrada HTML pública con rutas relativas ./
@@ -247,11 +243,11 @@ En `0.8.0` ([ADR-039](DECISIONS.md#adr-039)) se extrajeron únicamente las primi
 - **Sin dependencia exclusiva del color:** los estados usan texto + indicador circular; los mensajes usan dirección geométrica (estela + flecha tangente) como señal primaria.
 - **Movimiento reducido:** soporte nativo de `prefers-reduced-motion: reduce`.
 - **Protección XSS:** toda renderización utiliza `document.createElement` / `createElementNS` y `textContent`; no existe ningún uso de `innerHTML` en la base de código.
-- **Persistencia local (`localStorage`):** opcional y limitada a preferencias no sensibles de la demo (rutas simuladas, zoom, filtro y posiciones de nodos), validada estrictamente en `loadLocalState()` antes de aplicarse y nunca considerada autorización real.
+- **Persistencia local opcional.** El documento `uao-workspace` v1 incluye el equipo, las rutas aplicadas, el contexto y sus versiones, el zoom, las posiciones y la visibilidad de la guía. Quedan fuera las tareas, sus resultados y la actividad de sesión.
 
 ---
 
-## 12. Limitaciones actuales y prerrequisitos de publicación de la Edición Web Pública (`0.8.6`)
+## 12. Limitaciones actuales y prerrequisitos de publicación de la Edición Web Pública (`0.9.0`)
 
 - **Proveedor determinista simulado:** las salidas de tareas se generan localmente de forma determinista según la entrada del visitante (`BrowserSimulatedProvider`) y se identifican explícitamente como simuladas; no ejecuta inferencia LLM real ni realiza peticiones externas.
 - **Semántica honesta de permisos en cliente:** `PermissionEngine` evalúa políticas reales (`allow`/`deny`, deny-by-default y precedencia de `deny`) dentro de la sesión del navegador y cancela mensajes en tránsito si una ruta se revoca, pero constituye un modelo funcional de sesión en cliente y **no** una frontera de seguridad frente a quien controla o modifica su propio navegador.
@@ -277,7 +273,7 @@ node --test dashboard/tests/dashboard.test.js
 ### Previsualización local estática (equivalente a GitHub Pages)
 
 ```bash
-python -m http.server 8080 --directory demo
+python -m http.server 8080 --bind 127.0.0.1 --directory demo
 ```
 
 Abrir `http://127.0.0.1:8080/` (o directamente `demo/index.html` vía `file://`). Todas las rutas son relativas (`./dashboard.css`, `./demo-bundle.js`) y compatibles con despliegue bajo `/universal-agent-orchestrator/` en GitHub Pages.

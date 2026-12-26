@@ -6,7 +6,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual en `feature/real-agent-integration`** — Hito `0.8.7` de la Edición Web Pública. Pasaron 258 pruebas del núcleo y 46 del dashboard (304 en total) y la aceptación en Chromium A–H e I–N (incluidos 1440, 760 y 390 px) bajo `/universal-agent-orchestrator/`. Queda pendiente la validación independiente con personas.
+> **Estado actual** — Hito `0.9.0` de la Edición Web Pública. Pasaron 258 pruebas del núcleo y 52 del dashboard (310 en total) y la aceptación en Chromium A–Z (320–1920 px CSS) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
 > **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €; publicación en GitHub Pages pendiente de despliegue en la URL prevista `https://dipargu.github.io/universal-agent-orchestrator/`).
 
 ---
@@ -26,7 +26,7 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta 0.8.7)
+### Implementado y probado hoy (hasta 0.9.0)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
@@ -78,7 +78,7 @@ Consulta el [formato JSON y sus límites](docs/ARCHITECTURE.md#formato-uao-works
 | **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
 | **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
 | **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 – 0.8.7** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad, rediseño centrado en el grafo, integridad web y flujo guiado progresivo | **Implementada** (pendientes validación con personas, licencia y publicación autorizada en Pages) |
+| **0.8.0 – 0.9.0** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad, rediseño centrado en el grafo, integridad web y flujo guiado progresivo | **Implementada** (pendientes validación con personas, licencia y publicación autorizada en Pages) |
 | **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
 | **0.9** | Estabilización y preparación del lanzamiento | Planificada |
 | **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |
@@ -157,7 +157,7 @@ npm run typecheck                             # verificación estricta de tipos 
 npm test                                      # compila pruebas a dist-test/ y ejecuta node --test
 npm run control-center                        # inicia el Control Center local en loopback (modo LOCAL; LIVE deshabilitado por defecto)
 node dashboard/scripts/build-demo.mjs         # genera dashboard/src/uao-browser-core.js y demo/ de forma determinista (LF)
-node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (46 pruebas)
+node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (52 pruebas)
 node dashboard/tests/browser-integrity.mjs chromium # o ruta al ejecutable de Chrome, sin instalar dependencias
 ```
 
@@ -170,6 +170,10 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo   # abrir http://12
 ```
 
 También puede abrirse directamente `demo/index.html` en un navegador moderno (`file://`) sin instalar Node.js ni iniciar servidor.
+
+**Graph** abre el lienzo completo. Selecciona un agente o una ruta para inspeccionarlos. Mantén **Shift** al arrastrar para alinear los nodos y pulsa el porcentaje del zoom para ajustar la vista. **Close** o **Escape** cierran el inspector. **Activity** y **Run summary** alternan el panel inferior.
+
+**View result** muestra la salida simulada. **Copy result** la copia bajo petición o permite seleccionarla manualmente si falla el portapapeles. Las tareas y sus resultados duran la sesión actual.
 
 En **Guide**, selecciona cualquier paso, incluso si ya está completo. **Show me where** abre el panel y resalta el control sin activarlo. Desde cero, añade dos agentes para editar una conexión entre ellos.
 
@@ -197,7 +201,7 @@ universal-agent-orchestrator/
 │   └── index.ts        # Punto de entrada público
 ├── scripts/            # Arranque local del Control Center y smoke script opt-in de Antigravity ACP
 ├── tests/              # Pruebas del núcleo, edición web, ACP, puente WSL y Control Center con node:test
-├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 46 pruebas)
+├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 52 pruebas)
 ├── demo/               # Edición web pública estática autónoma generada en LF (file:// y GitHub Pages)
 ├── tools/
 │   └── dev-runner/  # Herramienta interna temporalmente aparcada (fuera del núcleo)
@@ -219,7 +223,7 @@ universal-agent-orchestrator/
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
 - [`docs/DASHBOARD.md`](docs/DASHBOARD.md): documentación del dashboard y de la edición web pública.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-044).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-045).
 - [`docs/BACKLOG.md`](docs/BACKLOG.md): ideas futuras sin compromiso de MVP.
 - [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 

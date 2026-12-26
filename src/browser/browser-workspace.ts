@@ -760,9 +760,9 @@ export class BrowserWorkspaceEngine {
     }
   }
 
-  #notify(): void {
+  #notify(existingSnap?: BrowserWorkspaceSnapshot): void {
     if (!this.#listeners.size) return;
-    const snap = this.getSnapshot();
+    const snap = existingSnap ?? this.getSnapshot();
     for (const listener of this.#listeners) {
       try {
         listener(snap);
@@ -799,8 +799,9 @@ export class BrowserWorkspaceEngine {
       }
     }
     this.#initialize(preset, existingRoutes);
-    this.#notify();
-    return this.getSnapshot();
+    const snap = this.getSnapshot();
+    this.#notify(snap);
+    return snap;
   }
 
   setDirectedRoutes(routes: readonly string[]): number {

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { once } from "node:events";
 
@@ -165,6 +165,24 @@ async function checks() {
   ubtn("dialog", "Reset workspace").click();
   ubtn("dialog", "Confirm reset").click();
   await wait(() => uel("guideExampleBtn"), "I reset");
+
+  // Audit stability check: dragging, selecting and inspecting audit panel do not amplify audit count
+  const readAuditCount = () => Number(uel("footerPolicy").textContent.match(/(\d+)\s+audit decisions/)?.[1] || 0);
+  const auditBeforeUi = readAuditCount();
+  assert(auditBeforeUi > 0, "I initial audit count");
+  const dragNode = uel("node-backend");
+  const dragBox = dragNode.getBoundingClientRect();
+  dragNode.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: dragBox.x + 20, clientY: dragBox.y + 20, pointerId: 9, button: 0 }));
+  for (let i = 1; i <= 25; i++) {
+    dragNode.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: dragBox.x + 20 + i, clientY: dragBox.y + 20 + i, pointerId: 9 }));
+  }
+  dragNode.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, clientX: dragBox.x + 45, clientY: dragBox.y + 45, pointerId: 9 }));
+  uel("wbTab-efficiency").click();
+  const auditSummary = [...uel("wbPane-efficiency").querySelectorAll("summary")].find(s => /Permission audit log/.test(s.textContent));
+  assert(auditSummary?.textContent.includes(`${auditBeforeUi} recorded`), "I audit panel synced");
+  auditSummary.click();
+  auditSummary.click();
+  assert(readAuditCount() === auditBeforeUi, "I no UI audit amplification");
 
   // J: Guide auto-advancement, manual review of completed step, and hidden guide preservation
   uel("guideExampleBtn").click();
@@ -349,6 +367,293 @@ async function checks() {
     assert(guideHeight > 0 && guideHeight < 520, `N ${vw} guide height reasonable (${guideHeight}px)`);
     rf.remove();
   }
+
+  // O–Z exercise visible controls inside the same subpath, including after live resizes.
+  const frame = await openDemo(1536, 864);
+  const win = frame.contentWindow;
+  const get = id => frame.contentDocument.getElementById(id);
+  const find = selector => frame.contentDocument.querySelector(selector);
+  const all = selector => [...frame.contentDocument.querySelectorAll(selector)];
+  const visible = node => !!node?.getClientRects().length;
+  const rect = node => node.getBoundingClientRect();
+  const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  async function resize(width, height) {
+    frame.width = width;
+    frame.height = height;
+    await settle();
+    assert(win.innerWidth === width && win.innerHeight === height, "Z viewport " + width);
+  }
+  function reach(node) {
+    assert(visible(node), "Hidden " + (node?.id || node?.textContent));
+    node.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    const r = rect(node);
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const top = frame.contentDocument.elementFromPoint(x, y);
+    assert(r.width > 0 && r.height > 0 && node.contains(top),
+      "Unreachable " + (node.id || node.textContent) + " at " + win.innerWidth + " over " + top?.className);
+    return node;
+  }
+  function press(id) {
+    const node = reach(typeof id === "string" ? get(id) : id);
+    assert(!node.disabled, "Disabled " + node.id);
+    node.focus();
+    node.click();
+  }
+  function enter(id, value) {
+    const node = reach(get(id));
+    node.value = value;
+    node.dispatchEvent(new win.Event("change", { bubbles: true }));
+    assert(node.value === value, "Field " + id);
+  }
+  function key(key) {
+    frame.contentDocument.activeElement.dispatchEvent(new win.KeyboardEvent("keydown", {
+      key, bubbles: true, cancelable: true,
+    }));
+  }
+  function geometry(label) {
+    const panels = all(".topbar,.guide,#wbFeedback,.rail,.network-panel,#webWorkbenchPanel,.inspector,.bottom,footer").filter(visible);
+    const width = frame.contentDocument.documentElement.clientWidth;
+    const where = label + " " + win.innerWidth + "×" + win.innerHeight;
+    assert(frame.contentDocument.documentElement.scrollWidth <= width + 1, where + " document overflow");
+    if (win.innerHeight >= 720) {
+      assert(frame.contentDocument.documentElement.scrollHeight <= win.innerHeight + 1, where + " document height");
+    }
+    for (const [i, panel] of panels.entries()) {
+      const a = rect(panel);
+      assert(a.width && a.height && a.left >= -1 && a.right <= width + 1, where + " bounds " + panel.className);
+      for (const other of panels.slice(i + 1)) {
+        const b = rect(other);
+        const dx = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const dy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        assert(dx <= 1 || dy <= 1, where + " overlap " + panel.className + " / " + other.className);
+      }
+    }
+    if (visible(get("wbFeedback"))) {
+      assert(get("wbFeedback").clientHeight >= 32, where + " compressed feedback");
+    }
+    const inner = all(".workbench-body,.inspector-body,.workbench-card,.workbench-card-head,.local-task-row,.events,.event-row,.graph-tools,.detail-name,.wb-rec,.route-editor,.local-result-pre");
+    for (const el of [...panels, ...inner.filter(visible)]) {
+      assert(el.scrollWidth <= el.clientWidth + 1, where + " overflow " + el.className + " by " + (el.scrollWidth - el.clientWidth));
+      if (el.scrollHeight > el.clientHeight + 1) {
+        assert(["auto", "scroll"].includes(win.getComputedStyle(el).overflowY), where + " vertical clipping " + el.className);
+      }
+    }
+    if (visible(get("network")) && get("zoomReset").textContent === "100%") {
+      const viewport = rect(get("graphView"));
+      const tools = rect(find(".graph-tools"));
+      assert(tools.bottom <= viewport.top + 1, where + " toolbar covers graph");
+      for (const node of all(".node-bg")) {
+        const r = rect(node);
+        assert(r.left >= viewport.left - 1 && r.right <= viewport.right + 1 &&
+          r.top >= viewport.top - 1 && r.bottom <= viewport.bottom + 1, where + " clipped graph");
+      }
+    }
+  }
+
+  press("reset");
+  const modalButton = text => all("dialog button").find(b => b.textContent === text);
+  press(modalButton("Reset workspace"));
+  press(modalButton("Confirm reset"));
+  press("guideExampleBtn");
+  press("wbTab-agents");
+  const full = rect(get("graphView")).width;
+  geometry("O agent panel");
+  press("workerName");
+  geometry("P inspector");
+  assert(rect(get("graphView")).width < full && visible(get("wbAgentList")), "Q graph shrinks");
+  assert(find("#inspector h3").textContent === "Designer", "P first selection");
+  const second = get("node-frontend");
+  second.focus();
+  key("Enter");
+  assert(find("#inspector h3").textContent === "Frontend", "P switched");
+  key("Escape");
+  assert(!visible(get("inspector")) && frame.contentDocument.activeElement === second, "U return to node");
+  assert(rect(get("graphView")).width === full, "Q restored width");
+  press("closePanel");
+  assert(rect(get("graphView")).width > full, "Q collapsed editor");
+  press("railToggle");
+  assert(get("railToggle").getAttribute("aria-expanded") === "false", "O rail");
+  press("railToggle");
+  get("graphTab").focus();
+  key("ArrowDown");
+  assert(frame.contentDocument.activeElement === get("wbTab-tasks"), "U navigation");
+  press("wbTab-tasks");
+  const help = find(".workbench-head .context-help");
+  press(help);
+  const tip = rect(get("workbenchTip"));
+  assert(tip.width > 0 && tip.left >= 0 && tip.right <= win.innerWidth &&
+    tip.top >= 0 && tip.bottom <= win.innerHeight, "U tooltip bounds");
+  key("Escape");
+  assert(!visible(get("workbenchTip")) && visible(get("wbTaskForm")), "U dismiss help first");
+  const description = "Review " + "M".repeat(480);
+  enter("wbTaskDescription", description);
+  press("wbCreateAndRunBtn");
+  await wait(() => find("[id^=result-]"), "V first task");
+  const resultId = find("[id^=result-]").id;
+  press(resultId);
+  geometry("S task");
+  const expected = find(".local-result-pre").textContent;
+  assert(get("inspectorHeading").textContent === description && expected.includes("Review"), "P matching task");
+  let copied;
+  Object.defineProperty(win.navigator, "clipboard", { configurable: true, value: {
+    writeText: async value => { copied = value; },
+  } });
+  press("copyResult");
+  await wait(() => get("inspector").textContent.includes("Result copied"), "T copy confirmation");
+  assert(copied === expected, "T complete output");
+  win.navigator.clipboard.writeText = async () => { throw Error("denied"); };
+  press("copyResult");
+  await wait(() => find("#inspector textarea"), "T manual alternative");
+  const manual = find("#inspector textarea");
+  assert(manual.readOnly && manual.value === expected && manual.selectionEnd === expected.length &&
+    manual.selectionStart === 0 && frame.contentDocument.activeElement === manual, "T selected output");
+  key("Escape");
+  assert(frame.contentDocument.activeElement === get(resultId), "U result origin");
+
+  await resize(390, 844);
+  assert(!visible(get("network")) && visible(get("wbTaskList")), "R single view");
+  press("guideLocate");
+  assert(frame.contentDocument.activeElement === get("editConnections") && !visible(get("inspector")), "V locate only");
+  press("editConnections");
+  enter("addConnAgentA", "frontend");
+  enter("addConnAgentB", "backend");
+  press("openPairEditorBtn");
+  press(find(".dir-presets button[aria-pressed=false]"));
+  press("applyPolicyBtn");
+  press("guideLocate");
+  assert(frame.contentDocument.activeElement === get("wbContextTitle"), "V publish focus");
+  enter("wbContextTitle", "Context " + "X".repeat(60));
+  enter("wbContextText", "Payment form requirements");
+  press("wbPublishContextBtn");
+  geometry("S context");
+  press(find("#wbContextList .wb-card-title-btn"));
+  assert(visible(get("inspector")) && !visible(get("wbContextList")) &&
+    get("inspector").innerText.includes("Payment form requirements"), "R context detail");
+  press("closeInspector");
+  press("guideLocate");
+  press(find("[id^=use-]"));
+  press("guideLocate");
+  enter("wbTaskDescription", "Check requirements");
+  press("wbCreateAndRunBtn");
+  await wait(() => all("[id^=duplicate-]").length === 2, "V guided task");
+  press("guideLocate");
+  assert(frame.contentDocument.activeElement === find("[id^=duplicate-]"), "V exact duplicate target");
+  press(find("[id^=duplicate-]"));
+  await wait(() => get("uaoGuide").innerText.includes("5 of 5 done"), "V completion");
+  press("guideLocate");
+  assert(visible(get("wbEfficiencyRecs")) && find(".wb-rec").innerText.includes("Reuse recommended"), "V review");
+  press("guideCloseBtn");
+
+  await resize(1366, 768);
+  press("wbTab-tasks");
+  enter("wbTaskDescription", "Cancel this");
+  press("wbCreateAndRunBtn");
+  assert(get("wbCreateAndRunBtn").disabled, "W duplicate run blocked");
+  await wait(() => find(".local-task-row[data-status=running]") && !get("wbQueueTaskBtn").disabled, "W running");
+  enter("wbTaskDescription", "Then inspect this");
+  press("wbQueueTaskBtn");
+  await wait(() => all("[data-status=queued].local-task-row").length === 2, "W queued");
+  press(find(".local-task-row[data-status=running] .btn-danger"));
+  await wait(() => !find("[id^=run-]")?.disabled && find(".local-task-row[data-status=cancelled]"), "W cancelled");
+  press(find("[id^=run-]"));
+  await wait(() => find(".local-task-row [id^=result-]")?.closest(".local-task-row").innerText.includes("Then inspect"), "W succeeded");
+  press(find("[id^=result-]"));
+  assert(get("inspectorHeading").textContent === "Then inspect this", "W inspected");
+  press("closeInspector");
+  press("wbTab-agents");
+  for (let n = 1; n <= 3; n++) {
+    enter("wbAgentName", "W".repeat(38) + n);
+    enter("wbAgentRole", "H".repeat(46));
+    press("wbAddAgentBtn");
+  }
+  assert(all(".node").length === 8, "S maximum agents");
+  const longButton = () => all("#wbAgentList .wb-card-title-btn").at(-1);
+  press(longButton());
+  geometry("S maximum");
+  reach(find("#inspector .connection"));
+  press("closeInspector");
+  press("activityToggle");
+  geometry("Y open");
+  reach(find(".event-row"));
+  press("summaryToggle");
+  assert(visible(find(".summary-body")) && !visible(get("eventList")), "Y switch");
+  key("Escape");
+  assert(!visible(get("operations")) && frame.contentDocument.activeElement === get("summaryToggle"), "Y collapse");
+
+  press("graphTab");
+  const dragged = get("node-design");
+  const pointer = (type, x, y) => {
+    const p = new win.DOMPoint(x, y).matrixTransform(get("network").getScreenCTM());
+    dragged.dispatchEvent(new win.PointerEvent(type, { pointerId: 7, clientX: p.x, clientY: p.y, shiftKey: true }));
+  };
+  pointer("pointerdown", 100, 260);
+  pointer("pointermove", 145, 263);
+  pointer("pointerup", 145, 263);
+  const moved = dragged.getAttribute("transform");
+  assert(moved === "translate(117 230)", "X drag alignment " + moved);
+  press("zoomIn");
+  await wait(() => get("reset").innerText.includes("Saved"), "X save");
+  const portable = JSON.parse(win.localStorage.getItem("uao.public.workspace").split("\n")[1]);
+  assert(portable.version === 1 && portable.agents.length === 8 && !("tasks" in portable) &&
+    !JSON.stringify(portable).includes("Then inspect this"), "X v1 session boundary");
+  const loaded = new Promise(resolve => frame.addEventListener("load", resolve, { once: true }));
+  win.location.reload();
+  await loaded;
+  await wait(() => get("node-design"), "X reload");
+  assert(get("node-design").getAttribute("transform") === moved && get("zoomReset").innerText === "115%", "X restored");
+  press("zoomReset");
+  press("reset");
+  const upload = find("input[type=file]");
+  const files = new DataTransfer();
+  files.items.add(new File([JSON.stringify(portable)], "layout.json"));
+  upload.files = files.files;
+  upload.dispatchEvent(new win.Event("change"));
+  await wait(() => modalButton("Replace workspace"), "X preview");
+  press(modalButton("Replace workspace"));
+  assert(get("node-design").getAttribute("transform") === moved && !find(".local-task-row") &&
+    get("zoomReset").innerText === "115%", "X imported");
+  press("zoomReset");
+  for (const [width, height] of [[1920,1080],[1536,864],[1440,900],[1366,768],[1280,720],
+      [1024,768],[768,1024],[390,844],[360,800],[1152,720],[960,600],[720,450],
+      [320,568],[800,380],[801,640],[1239,720],[1240,720]]) {
+    await resize(width, height);
+    press("wbTab-agents");
+    geometry("Z editor");
+    press(longButton());
+    geometry("Z selection");
+    reach(get("removeAgentBtn"));
+    reach(find("#inspector .connection"));
+    reach(get("closeInspector"));
+    press("activityToggle");
+    geometry("Z activity");
+    press("activityToggle");
+    press("closeInspector");
+    press("graphTab");
+    await settle();
+    geometry("Z canvas");
+    const svgWidth = rect(get("network")).width;
+    for (const n of all(".node")) {
+      const bg = rect(n.querySelector(".node-bg"));
+      const name = rect(n.querySelector(".name"));
+      const status = rect(n.querySelector(".status"));
+      assert(name.left >= bg.left - 1 && name.right <= bg.right + 1 &&
+        status.right <= bg.right + 1 && name.bottom <= status.top, "Z label bounds " + width);
+      if (svgWidth < 520) assert(get("network").dataset.density === "compact", "Z compact graph");
+    }
+    const agent = get("node-design");
+    const box = rect(agent.querySelector(".node-bg"));
+    const hit = frame.contentDocument.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    assert(agent.contains(hit), "Z agent hit at " + width);
+    assert(get("node-design").getAttribute("transform") === moved, "Z positions");
+    reach(get("zoomIn"));
+    reach(get("editConnections"));
+    press("matrixTab");
+    geometry("Z matrix");
+    reach(find(".matrix-cell-btn:not(.is-required)"));
+    press("graphTab");
+  }
+  frame.remove();
 }
 
 const base = "/universal-agent-orchestrator/";
@@ -379,9 +684,10 @@ const server = createServer((req, res) => {
 });
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
-const profile = mkdtempSync(join(process.cwd(), "tmp-uao-browser-"));
+mkdirSync("tmp", { recursive: true });
+const profile = mkdtempSync(join(process.cwd(), "tmp", "uao-browser-"));
 const browser = spawn(process.argv[2] || "chromium", [
-  "--headless=new", "--disable-background-networking", "--disable-sync", "--no-first-run",
+  "--headless=new", "--window-size=1920,1080", "--disable-background-networking", "--disable-sync", "--no-first-run",
   "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
   "--user-data-dir=" + profile, "http://127.0.0.1:" + server.address().port,
 ], { windowsHide: true, stdio: "ignore" });
@@ -391,7 +697,7 @@ try {
     once(browser, "exit").then(() => { throw Error("Browser exited early"); }),
   ]);
   if (result !== "ok") throw Error(result);
-  console.log("Browser integrity A-H and 0.8.7 acceptance I-N passed");
+  console.log("Browser integrity A-H, acceptance I-N and workspace O-Z passed");
 } finally {
   server.close();
   server.closeAllConnections();

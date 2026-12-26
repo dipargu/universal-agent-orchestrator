@@ -104,6 +104,31 @@ export function isDefaultLayout(nodePositions, agents = INITIAL_AGENTS) {
   return true;
 }
 
+export function positionFree(agent, { x, y }, positions, agents) {
+  return agents.every(a => {
+    const p = positions[a.id];
+    return a.id === agent.id || !p || x + agent.w <= p.x || p.x + a.w <= x ||
+      y + agent.h <= p.y || p.y + a.h <= y;
+  });
+}
+
+// Only place new nodes. Existing workspace coordinates always take priority.
+export function availablePosition(agent, positions, agents) {
+  const others = agents.filter(a => a.id !== agent.id && positions[a.id]);
+  const free = (x, y) => positionFree(agent, { x, y }, positions, others);
+  const { x, y } = agent;
+  if (free(x, y)) return { x, y };
+  const xs = [16, ...others.map(a => positions[a.id].x + a.w + 12), ...others.map(a => positions[a.id].x + a.w)];
+  const ys = [16, ...others.map(a => positions[a.id].y + a.h + 12), ...others.map(a => positions[a.id].y + a.h)];
+  for (const top of ys) {
+    for (const left of xs) {
+      if (left + agent.w <= VIEWBOX.width - 16 && top + agent.h <= VIEWBOX.height - 16 &&
+          free(left, top)) return { x: left, y: top };
+    }
+  }
+  return { x, y };
+}
+
 function getNodeBox(agentId, nodePositions, agentsById = null) {
   const def =
     (agentsById && agentsById[agentId]) ||

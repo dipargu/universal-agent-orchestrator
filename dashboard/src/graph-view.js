@@ -6,7 +6,7 @@
  */
 
 import { AGENT_ICONS, VIEWBOX } from "./model.js";
-import { computeConnectionGeometry } from "./geometry.js";
+import { computeConnectionGeometry, positionFree } from "./geometry.js";
 import { bindActivate, createSvgEl } from "./dom-utils.js";
 
 export class GraphView {
@@ -20,6 +20,8 @@ export class GraphView {
    *   onSelectAgent: (agentId: string) => void,
    *   onSelectConnection: (connectionId: string) => void,
    *   onNodeMove: (agentId: string, pos: {x:number,y:number}) => void,
+   *   onNodeMoveEnd?: () => void,
+   *   webCanvas?: boolean,
    * }} options
    */
   constructor(options) {
@@ -38,10 +40,25 @@ export class GraphView {
     this._edgeElements = new Map(); // connectionId -> { line, hit, label }
     this._edgeGeometries = new Map(); // connectionId -> { points, d, labelPos, bidirectional, agentA, agentB }
     this._nodeElements = new Map(); // agentId -> { g, titleEl, nameText, roleText, statusText, agent }
+    this._webCanvas = options.webCanvas;
     this._zoom = 1;
     this._dragState = null;
 
     this._buildNodes();
+    if (this._webCanvas && typeof ResizeObserver === "function") {
+      this._labelObserver = new ResizeObserver(([entry]) => {
+        const width = entry.contentRect.width;
+        const density = width < 520 ? "compact" : width < 780 ? "medium" : "full";
+        if (!width || this._svg.dataset.density === density) return;
+        this._svg.dataset.density = density;
+        this.refitLabels();
+      });
+      this._labelObserver.observe(this._svg);
+    }
+  }
+
+  dispose() {
+    this._labelObserver?.disconnect();
   }
 
   _fitSvgText(textEl, fullText, maxWidthPx, avgCharPx) {
@@ -84,9 +101,10 @@ export class GraphView {
   }
 
   refitLabels() {
+    const compact = this._svg.dataset?.density === "compact";
     for (const entry of this._nodeElements.values()) {
       const { agent, nameText, roleText, statusText } = entry;
-      this._fitSvgText(nameText, agent.name, agent.w - 54, 9.2);
+      this._fitSvgText(nameText, agent.name, agent.w - (compact ? 24 : 54), 9.2);
       this._fitSvgText(roleText, agent.role, agent.w - 26, 6.6);
       const fullStatus = statusText.getAttribute("data-full-text") || statusText.textContent;
       this._fitSvgText(statusText, fullStatus, agent.w - 39, 6.6);
@@ -169,16 +187,13 @@ export class GraphView {
 
       contentGroup.append(icon, nameText, roleText, statusDot, statusText);
       g.append(titleEl, clipPath, bg, contentGroup);
-      bindActivate(g, () => {
-        if (this._dragState && this._dragState.moved) return;
+      bindActivate(g, (event) => {
+        if (event.detail && this._movedNode === g) return;
         this._onSelectAgent(agent.id);
       });
       this._attachNodeDrag(g, agent);
 
       this._nodesLayer.appendChild(g);
-      this._fitSvgText(nameText, agent.name, agent.w - 54, 9.2);
-      this._fitSvgText(roleText, agent.role, agent.w - 26, 6.6);
-      this._fitSvgText(statusText, "Waiting", agent.w - 39, 6.6);
       this._nodeElements.set(agent.id, {
         g,
         titleEl,
@@ -188,6 +203,7 @@ export class GraphView {
         agent,
       });
     }
+    this.refitLabels();
   }
 
   _attachNodeDrag(nodeEl, agent) {
@@ -200,6 +216,9 @@ export class GraphView {
       ) {
         return { x: clientX, y: clientY };
       }
+      // Invert the rendered transform, including letterboxing and canvas scroll.
+      const matrix = this._svg.getScreenCTM?.();
+      if (matrix) return new DOMPoint(clientX, clientY).matrixTransform(matrix.inverse());
       const rect = this._svg.getBoundingClientRect();
       if (!rect.width || !rect.height) return { x: clientX, y: clientY };
       const vb = this._svg.viewBox.baseVal || {
@@ -216,6 +235,8 @@ export class GraphView {
 
     nodeEl.addEventListener("pointerdown", (ev) => {
       if (ev.button !== undefined && ev.button !== 0) return;
+      if (this._dragState) return;
+      this._movedNode = null;
       const startSvg = toSvgPoint(ev.clientX, ev.clientY);
       const current = this._nodePositions[agent.id] || {
         x: agent.x,
@@ -244,6 +265,7 @@ export class GraphView {
     };
     nodeEl.addEventListener("pointermove", (ev) => {
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
+      if (ev.pointerId !== this._dragState.pointerId) return;
       const pt = toSvgPoint(ev.clientX, ev.clientY);
       const dx = pt.x - this._dragState.startSvg.x;
       const dy = pt.y - this._dragState.startSvg.y;
@@ -290,12 +312,20 @@ export class GraphView {
       this._onNodeMove(agent.id, { x: nextX, y: nextY });
     });
 
-    const endDrag = () => {
+    const endDrag = (ev) => {
+      if (ev.pointerId !== this._dragState?.pointerId) return;
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
       clearGuides();
-      const wasMoved = this._dragState.moved;
+      const { moved, originX, originY } = this._dragState;
       this._dragState = null;
-      if (wasMoved) {
+      if (moved) {
+        if (this._webCanvas && (ev.type === "pointercancel" ||
+            !positionFree(agent, this._nodePositions[agent.id], this._nodePositions, this._agents))) {
+          this._nodePositions[agent.id] = { x: originX, y: originY };
+          nodeEl.setAttribute("transform", `translate(${originX} ${originY})`);
+          this._onNodeMove(agent.id, this._nodePositions[agent.id]);
+        }
+        this._movedNode = nodeEl;
         this._onNodeMoveEnd?.();
       }
     };
@@ -306,6 +336,8 @@ export class GraphView {
   }
 
   setAgents(agents, nodePositions) {
+    this._dragState = null;
+    this._movedNode = null;
     this._agents = agents;
     this._agentById = Object.fromEntries(agents.map((a) => [a.id, a]));
     if (nodePositions) {
@@ -328,6 +360,13 @@ export class GraphView {
   setZoom(zoom) {
     const clamped = Math.max(0.6, Math.min(1.8, Math.round(zoom * 100) / 100));
     this._zoom = clamped;
+    if (this._webCanvas && this._svg.style?.setProperty) {
+      this._svg.style.setProperty("--zoom", String(clamped));
+      const canvas = this._svg.parentElement;
+      canvas.scrollLeft = (canvas.scrollWidth - canvas.clientWidth) / 2;
+      canvas.scrollTop = (canvas.scrollHeight - canvas.clientHeight) / 2;
+      return clamped;
+    }
     const vbW = VIEWBOX.width / clamped;
     const vbH = VIEWBOX.height / clamped;
     const vbX = (VIEWBOX.width - vbW) / 2;
@@ -500,7 +539,9 @@ export class GraphView {
       if (refs.titleEl) {
         refs.titleEl.textContent = `${agent.name}\n${agent.role}\nStatus: ${st}`;
       }
-      this._fitSvgText(refs.statusText, st, agent.w - 39, 6.6);
+      if (refs.statusText.getAttribute("data-full-text") !== st) {
+        this._fitSvgText(refs.statusText, st, agent.w - 39, 6.6);
+      }
     }
   }
 }

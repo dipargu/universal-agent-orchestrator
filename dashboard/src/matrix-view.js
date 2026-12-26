@@ -81,6 +81,7 @@ export class MatrixView {
 
           const btn = createEl(this._doc, "button", btnCls, allowed ? "→" : "×");
           btn.type = "button";
+          btn.id = "matrix-" + rowAgent.id + "-to-" + colAgent.id;
           btn.setAttribute("data-from", rowAgent.id);
           btn.setAttribute("data-to", colAgent.id);
           btn.setAttribute("aria-pressed", String(allowed));
@@ -155,7 +156,7 @@ export class MatrixView {
     const resetBtn = createEl(this._doc, "button", "btn-subtle", "Reset defaults");
     resetBtn.type = "button";
     resetBtn.id = "matrixResetBtn";
-    resetBtn.title = "Restore initial 16 directed permissions";
+    resetBtn.title = "Restore the default routes for this workspace";
     resetBtn.addEventListener("click", () => this._onResetPermissions());
     actions.appendChild(resetBtn);
 

@@ -984,3 +984,11 @@ La vista contrasta cada recomendación registrada con `getEfficiencySummary` par
 **Decisión.** Mantener la estructura de 5 pasos del recorrido web y descomponer el quinto paso (*Share context, then duplicate*) en 6 hitos internos sensibles al estado real (`publish`, `attach`, `readonly`, `run`, `duplicate`, `efficiency`), mostrando de forma prominente la acción siguiente y conservando la referencia completa plegada. *Show me where* revela contenedores `<details>` cuando es necesario sin mutar valores ni ejecutar acciones. La guía avanza al siguiente paso incompleto solo cuando el paso expandido transiciona genuinamente a completado, respetando inspección manual de pasos ya completados y el estado oculto.
 
 En el Inspector, las navegaciones explícitas (*View result*, *View task*, *View matching task* y retorno a la tarea de origen) reinician el desplazamiento interno del panel, evitan saltos innecesarios si el panel ya es visible y mueven el foco de teclado al encabezado `#inspectorHeading`. En el grafo SVG, cada nodo combina truncado con elipsis (`getComputedTextLength` con respaldo determinista) y `<clipPath>` por nodo preservando texto completo en `<title>` y `aria-label`. En `BrowserWorkspaceEngine`, `task.started` notifica inmediatamente a los suscriptores y aísla errores del observador de tránsito, permitiendo mantener `Queue for later`, `Duplicate` y `Cancel` operativos mientras `Run task` y `Run` quedan deshabilitados durante una ejecución activa sin introducir un planificador automático.
+
+<a id="adr-045"></a>
+
+## ADR-045 — Paneles y selección en la Edición Web Pública (0.9.0)
+
+El desplazamiento global, el grafo fijo y los anchos mínimos de controles con texto largo dificultaban acceder al inspector y permitían invadir otras tarjetas. `workspace-layout.js` organiza los controles existentes con Grid y Flexbox. En anchuras estrechas las vistas se sustituyen en el flujo. El diálogo nativo se reserva para las operaciones del espacio de trabajo.
+
+El SVG se ajusta al contenedor. El arrastre invierte la transformación de pantalla. El zoom y las coordenadas mantienen el formato v1. La visibilidad de los paneles es transitoria. Solo una acción explícita permite enviar la salida al portapapeles. La interfaz conserva la evaluación de permisos y la ejecución en el núcleo. Una recomendación sigue siendo consultiva.
