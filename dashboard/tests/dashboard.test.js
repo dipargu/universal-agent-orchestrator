@@ -1646,3 +1646,50 @@ describe("UAO 0.8.5 workspace layout and usability", () => {
     assert.equal(readFileSync(resolve(repoRoot, "demo", "dashboard.css"), "utf8"), css);
   });
 });
+describe("Browser recommendation integrity", () => {
+  it("expires the copy across the list, inspector and Efficiency without dispatching it", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0 });
+    const ws = app.workspace;
+    const text = id => doc.getElementById(id).textContent;
+    try {
+      ws.publishContext({ id: "a", title: "title", text: "text" });
+      await ws.createTask({ description: "Check", agentId: "frontend", autoStart: true,
+        contextRefs: [{ scopeId: "workspace", contextId: "a", version: 1 }] });
+      await app._handleDuplicateTask(ws.getSnapshot().tasks[0]);
+      assert.match(text("wbTaskList"), /Reuse recommended/);
+      assert.match(text("inspector"), /Reuse recommended/);
+      assert.match(text("wbPane-efficiency"), /Recommended reuse \(advisory\)1/);
+      assert.match(text("wbFeedback"), /Reuse recommended/);
+      ws.invalidateContext({ contextId: "a" });
+      assert.doesNotMatch(text("wbTaskList") + text("inspector") + text("wbFeedback"), /Reuse recommended/);
+      assert.match(text("inspector"), /Recommendation expired: attached context was invalidated/);
+      assert.match(text("wbPane-efficiency"), /No current recommendations/);
+      assert.match(text("wbPane-efficiency"), /Recommended reuse \(advisory\)0/);
+      assert.equal(ws.getSnapshot().tasks[1].task.status, "queued");
+    } finally { app.dispose(); }
+  });
+
+  it("requires the selected source to be the verified match, even with identical earlier work", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0 });
+    const ws = app.workspace;
+    try {
+      doc.getElementById("guideExampleBtn").click();
+      ws.publishContext({ id: "a", title: "title", text: "text" });
+      const task = { description: "Check", agentId: "frontend", autoStart: true,
+        contextRefs: [{ scopeId: "workspace", contextId: "a", version: 1 }] };
+      await ws.createTask(task);
+      await ws.createTask(task);
+      const [older, newer] = ws.getSnapshot().tasks;
+      const progress = () => doc.getElementById("guideStep5").getAttribute("aria-label");
+      await app._handleDuplicateTask(older);
+      assert.equal(ws.getSnapshot().tasks.at(-1).efficiencyDecision.candidateTaskId, newer.task.id);
+      assert.doesNotMatch(progress(), /completed/);
+      ws.invalidateContext({ contextId: "a" });
+      await app._handleDuplicateTask(ws.getSnapshot().tasks[1]);
+      assert.doesNotMatch(progress(), /completed/);
+      assert.equal(ws.getSnapshot().tasks.length, 3);
+    } finally { app.dispose(); }
+  });
+});

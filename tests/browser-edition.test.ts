@@ -450,3 +450,71 @@ describe("BrowserWorkspaceEngine — authentic TaskEngine, PermissionEngine, Con
     }
   });
 });
+
+describe("Browser workspace integrity", () => {
+  it("only accepts active context actors and preserves operator and agent permissions", () => {
+    const ws = new BrowserWorkspaceEngine();
+    const entry = { id: "policy", title: "Policy", text: "original" };
+    const change = { contextId: entry.id, expectedVersion: 1, text: "changed" };
+    assert.ok(ws.publishContext({ ...entry, actorAgentId: "design" }).ok);
+    assert.ok(ws.removeAgent("design").ok);
+    const before = ws.getSnapshot().contexts;
+    for (const actorAgentId of ["unknown", "design", "", "review"]) {
+      assert.equal(ws.publishContext({ title: "Extra", text: "extra", actorAgentId }).ok, false);
+      assert.equal(ws.updateContext({ ...change, actorAgentId }).ok, false);
+      assert.equal(ws.invalidateContext({ ...change, actorAgentId }).ok, false);
+      assert.deepEqual(ws.getSnapshot().contexts, before);
+    }
+    assert.ok(ws.updateContext(change).ok);
+    assert.ok(ws.invalidateContext({ contextId: entry.id, expectedVersion: 2 }).ok);
+    assert.ok(ws.publishContext({ title: "Operator", text: "allowed" }).ok);
+  });
+
+  it("keeps pinned versions reusable until invalidation, preserving historical evidence", async () => {
+    const ws = new BrowserWorkspaceEngine({ providerDelayMs: 0 });
+    assert.ok(ws.publishContext({ id: "a", title: "title", text: "text" }).ok);
+    const input = { description: "Check", agentId: "frontend",
+      contextRefs: [{ scopeId: "workspace", contextId: "a", version: 1 }] };
+    assert.ok((await ws.createTask({ ...input, autoStart: true })).ok);
+    const copy = await ws.createTask({ ...input, autoStart: false });
+    assert.ok(copy.ok);
+    assert.equal(copy.decision?.kind, "reusable_result");
+    assert.ok(ws.updateContext({ contextId: "a", expectedVersion: 1, text: "new" }).ok);
+    assert.equal(ws.getSnapshot().tasks[1]?.efficiencyDecision?.kind, "reusable_result");
+    assert.equal(ws.getSnapshot().efficiencySummary.reuseRecommended, 1);
+    assert.ok(ws.invalidateContext({ contextId: "a", expectedVersion: 2 }).ok);
+    const snap = ws.getSnapshot();
+    assert.equal(snap.tasks[1]?.task.status, "queued");
+    assert.equal(snap.tasks[1]?.efficiencyDecision, null);
+    assert.equal(snap.tasks[1]?.expiredRecommendation?.kind, "reusable_result");
+    assert.equal(snap.efficiencySummary.reuseRecommended, 0);
+    assert.equal(snap.efficiencySummary.staleRecommendations, 1);
+    const check = ws.evaluateTaskEfficiency(copy.task.id);
+    assert.ok(check.ok);
+    assert.equal(check.decision?.reason, "context_invalidated");
+  });
+
+  it("tracks candidate cancellation, success and explicit disposition of recommended tasks", async () => {
+    const ws = new BrowserWorkspaceEngine({ providerDelayMs: 0 });
+    const input = { description: "Inspect", agentId: "frontend", autoStart: false };
+    const first = await ws.createTask(input);
+    const second = await ws.createTask(input);
+    assert.ok(first.ok && second.ok);
+    assert.equal(second.decision?.kind, "potential_duplicate");
+    assert.ok(ws.cancelTask(first.task.id).ok);
+    assert.equal(ws.getSnapshot().efficiencySummary.redundancyDetected, 0);
+    const third = await ws.createTask(input);
+    assert.ok(third.ok);
+    assert.equal(third.decision?.kind, "potential_duplicate");
+    assert.ok((await ws.startTask(second.task.id)).ok);
+    assert.equal(ws.getSnapshot().tasks[2]?.efficiencyDecision?.kind, "reusable_result");
+    assert.ok(ws.cancelTask(third.task.id).ok);
+    assert.equal(ws.getSnapshot().tasks[2]?.efficiencyDecision, null);
+    const fourth = await ws.createTask(input);
+    assert.ok(fourth.ok);
+    assert.equal(fourth.decision?.kind, "reusable_result");
+    assert.ok((await ws.startTask(fourth.task.id)).ok);
+    assert.equal(ws.getSnapshot().tasks[3]?.efficiencyDecision, null);
+    assert.equal(ws.getSnapshot().efficiencySummary.reuseRecommended, 0);
+  });
+});

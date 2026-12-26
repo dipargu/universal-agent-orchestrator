@@ -970,3 +970,9 @@ Las pruebas manuales del propietario sobre la Edición Web Pública (`0.8.1`) co
 **Decisión.** Un documento de configuración acotado a 1 MiB cabe en una sola entrada de `localStorage` cuando hay cuota disponible. Solo hace falta sustituir esa unidad. Web Locks serializa la comparación de revisiones y la escritura entre pestañas. Si la escritura falla, se conserva la entrada anterior. Las pestañas en conflicto mantienen cambios en memoria y permiten exportarlos.
 
 **Límites.** El [formato v1](ARCHITECTURE.md#formato-uao-workspace-v1) se considera entrada no fiable incluso al abrir la copia local. Solo se instala un candidato construido mediante operaciones autorizadas. El contexto se vuelve a publicar como operador local sin importar procedencia histórica ni conceder identidad a los datos. Se conservan las versiones y la invalidación. Las tareas y su ejecución, los registros, el estado de proveedores y los borradores quedan fuera. El almacenamiento comparte el origen y carece de cifrado propio. La persistencia general del núcleo sigue aplazada.
+
+## ADR-043 — Actores y vigencia en el espacio web (0.8.6)
+
+Al publicar, actualizar o invalidar contexto, solo la ausencia de identificador selecciona al operador. Un identificador explícito requiere un agente activo antes de construir el sujeto y aplicar los permisos del núcleo. Esta validación local no autentica al llamante.
+
+La vista contrasta cada recomendación registrada con `getEfficiencySummary` para esa tarea y el mismo operador. Conserva la última recomendación caducada como información histórica hasta la siguiente evaluación. Consultar la vigencia no ejecuta, cancela, omite ni reutiliza tareas.

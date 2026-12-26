@@ -89,6 +89,7 @@ export interface WorkspaceTaskView {
   readonly task: Task;
   readonly result: TaskResult | null;
   readonly telemetry: TaskTelemetry | undefined;
+  readonly expiredRecommendation: EfficiencyDecision | null;
   readonly efficiencyDecision: EfficiencyDecision | null;
   readonly contextRefs: readonly TaskContextReferenceStatus[];
 }
@@ -1227,6 +1228,11 @@ export class BrowserWorkspaceEngine {
     }
   }
 
+  #contextActor(id: AgentId | undefined): Subject | undefined {
+    if (id === undefined) return OPERATOR_SUBJECT;
+    return this.#activeAgents.has(id) ? agentSubject(id) : undefined;
+  }
+
   publishContext(
     input: PublishWorkspaceContextInput,
   ): WorkspaceActionResult<{ readonly record: ContextRecord }> {
@@ -1240,7 +1246,8 @@ export class BrowserWorkspaceEngine {
       return { ok: false, reason: "Context content cannot be empty." };
     }
 
-    const actor = input.actorAgentId ? agentSubject(input.actorAgentId) : OPERATOR_SUBJECT;
+    const actor = this.#contextActor(input.actorAgentId);
+    if (!actor) return { ok: false, denied: true, reason: "Context actor is not an active agent." };
     try {
       const record = this.#engine.publishContext(actor, {
         ...(input.id ? { id: input.id } : {}),
@@ -1289,7 +1296,8 @@ export class BrowserWorkspaceEngine {
     if (!text) {
       return { ok: false, reason: "Updated context content cannot be empty." };
     }
-    const actor = input.actorAgentId ? agentSubject(input.actorAgentId) : OPERATOR_SUBJECT;
+    const actor = this.#contextActor(input.actorAgentId);
+    if (!actor) return { ok: false, denied: true, reason: "Context actor is not an active agent." };
     try {
       const record = this.#engine.updateContext(actor, scopeId, input.contextId, {
         expectedVersion: input.expectedVersion,
@@ -1331,7 +1339,8 @@ export class BrowserWorkspaceEngine {
     input: InvalidateWorkspaceContextInput,
   ): WorkspaceActionResult<{ readonly record: ContextRecord }> {
     const scopeId = input.scopeId ?? DEFAULT_SCOPE;
-    const actor = input.actorAgentId ? agentSubject(input.actorAgentId) : OPERATOR_SUBJECT;
+    const actor = this.#contextActor(input.actorAgentId);
+    if (!actor) return { ok: false, denied: true, reason: "Context actor is not an active agent." };
     try {
       const record = this.#engine.invalidateContext(actor, scopeId, input.contextId, {
         ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
@@ -1514,13 +1523,17 @@ export class BrowserWorkspaceEngine {
       const result = this.#engine.getResult(OPERATOR_SUBJECT, task.id) ?? null;
       const telemetry = this.#engine.getTaskTelemetry(OPERATOR_SUBJECT, task.id);
       const contextRefs = this.#engine.getTaskContextReferences(OPERATOR_SUBJECT, task.id);
-      const efficiencyDecision = this.#decisionsByTask.get(task.id) ?? null;
+      const recorded = this.#decisionsByTask.get(task.id) ?? null;
+      // Use the same caller and validity checks as the aggregate, without recording a new decision.
+      const expired = (recorded?.kind === "reusable_result" || recorded?.kind === "potential_duplicate") &&
+        this.#engine.getEfficiencySummary(OPERATOR_SUBJECT, [task.id]).redundancyDetected === 0;
       taskViews.push(
         Object.freeze({
           task,
           result,
           telemetry,
-          efficiencyDecision,
+          efficiencyDecision: expired ? null : recorded,
+          expiredRecommendation: expired ? recorded : null,
           contextRefs,
         }),
       );

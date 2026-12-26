@@ -6257,6 +6257,11 @@ class BrowserWorkspaceEngine {
             }
         }
     }
+    #contextActor(id) {
+        if (id === undefined)
+            return OPERATOR_SUBJECT;
+        return this.#activeAgents.has(id) ? agentSubject(id) : undefined;
+    }
     publishContext(input) {
         const scopeId = input.scopeId ?? DEFAULT_SCOPE;
         const title = input.title.trim();
@@ -6267,7 +6272,9 @@ class BrowserWorkspaceEngine {
         if (!text) {
             return { ok: false, reason: "Context content cannot be empty." };
         }
-        const actor = input.actorAgentId ? agentSubject(input.actorAgentId) : OPERATOR_SUBJECT;
+        const actor = this.#contextActor(input.actorAgentId);
+        if (!actor)
+            return { ok: false, denied: true, reason: "Context actor is not an active agent." };
         try {
             const record = this.#engine.publishContext(actor, {
                 ...(input.id ? { id: input.id } : {}),
@@ -6314,7 +6321,9 @@ class BrowserWorkspaceEngine {
         if (!text) {
             return { ok: false, reason: "Updated context content cannot be empty." };
         }
-        const actor = input.actorAgentId ? agentSubject(input.actorAgentId) : OPERATOR_SUBJECT;
+        const actor = this.#contextActor(input.actorAgentId);
+        if (!actor)
+            return { ok: false, denied: true, reason: "Context actor is not an active agent." };
         try {
             const record = this.#engine.updateContext(actor, scopeId, input.contextId, {
                 expectedVersion: input.expectedVersion,
@@ -6354,7 +6363,9 @@ class BrowserWorkspaceEngine {
     }
     invalidateContext(input) {
         const scopeId = input.scopeId ?? DEFAULT_SCOPE;
-        const actor = input.actorAgentId ? agentSubject(input.actorAgentId) : OPERATOR_SUBJECT;
+        const actor = this.#contextActor(input.actorAgentId);
+        if (!actor)
+            return { ok: false, denied: true, reason: "Context actor is not an active agent." };
         try {
             const record = this.#engine.invalidateContext(actor, scopeId, input.contextId, {
                 ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
@@ -6524,12 +6535,16 @@ class BrowserWorkspaceEngine {
             const result = this.#engine.getResult(OPERATOR_SUBJECT, task.id) ?? null;
             const telemetry = this.#engine.getTaskTelemetry(OPERATOR_SUBJECT, task.id);
             const contextRefs = this.#engine.getTaskContextReferences(OPERATOR_SUBJECT, task.id);
-            const efficiencyDecision = this.#decisionsByTask.get(task.id) ?? null;
+            const recorded = this.#decisionsByTask.get(task.id) ?? null;
+            // Use the same caller and validity checks as the aggregate, without recording a new decision.
+            const expired = (recorded?.kind === "reusable_result" || recorded?.kind === "potential_duplicate") &&
+                this.#engine.getEfficiencySummary(OPERATOR_SUBJECT, [task.id]).redundancyDetected === 0;
             taskViews.push(Object.freeze({
                 task,
                 result,
                 telemetry,
-                efficiencyDecision,
+                efficiencyDecision: expired ? null : recorded,
+                expiredRecommendation: expired ? recorded : null,
                 contextRefs,
             }));
             if (task.assignedAgentId && agentStatuses[task.assignedAgentId] !== undefined) {
@@ -14168,7 +14183,8 @@ class BrowserWorkbenchApp {
     const label = `"${shortText(res.task.description, 40)}"`;
     const taskId = res.task.id;
     const finalStatus = res.result?.status || res.task.status;
-    const advisory = this._isRecommendation(res.decision);
+    const decision = snap.tasks.find(t => t.task.id === taskId)?.efficiencyDecision;
+    const advisory = this._isRecommendation(decision);
 
     if (advisory || !this._awaitingResultClick()) {
       this._selection = { type: "task", id: taskId };
@@ -14193,13 +14209,14 @@ class BrowserWorkbenchApp {
     }
     if (advisory) {
       const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
-      const exp = explainDecision(res.decision, descById, res.task.description);
+      const exp = explainDecision(decision, descById, res.task.description);
       text += ` ${exp.title}: ${exp.body}`;
       tone = "warn";
       action = { label: "See recommendation", run: () => this._openTaskResult(taskId) };
     }
     if (finalStatus === "failed") return this._failedTask(taskId, res.result);
     this._setFeedback(text, tone, action);
+    if (advisory) this._feedback.recommendation = decision;
   }
 
   _failedTask(taskId, result) {
@@ -14273,7 +14290,11 @@ class BrowserWorkbenchApp {
         return;
       }
       this._activeWorkbenchTab = "tasks";
-      if (task.status === "succeeded" && contextRefs.length && this._isRecommendation(res.decision)) {
+      const copy = this.workspace.getSnapshot().tasks.find(t => t.task.id === res.task.id);
+      if (task.status === "succeeded" && eq?.taskType === "workspace-analysis" &&
+          copy?.contextRefs.length && copy.contextRefs.every(ref => ref.status !== "invalidated") &&
+          copy.efficiencyDecision?.kind === "reusable_result" &&
+          copy.efficiencyDecision.candidateTaskId === task.id) {
         this._tourMark("contextDuplicate");
       }
       this._afterTaskCreated(res, false, true);
@@ -14784,6 +14805,10 @@ class BrowserWorkbenchApp {
   }
 
   _renderAll(snap) {
+    const previous = this._feedback.recommendation;
+    if (previous && !snap.tasks.some(item => item.efficiencyDecision === previous)) {
+      this._setFeedback("");
+    }
     this._renderHeader(snap);
     this._renderWorkbench(snap);
     this._renderGuide(snap);
@@ -14972,7 +14997,12 @@ class BrowserWorkbenchApp {
         titleWrap.appendChild(tag);
       }
 
-      if (contextRefs.some((r) => r.stale)) {
+      if (item.expiredRecommendation) {
+        titleWrap.appendChild(createEl(this._doc, "span", "wb-badge-stale mono", "Recommendation expired"));
+      }
+      if (contextRefs.some((r) => r.status === "invalidated")) {
+        titleWrap.appendChild(createEl(this._doc, "span", "wb-badge-stale mono", "Invalidated context"));
+      } else if (contextRefs.some((r) => r.stale)) {
         const tag = createEl(this._doc, "span", "wb-badge-stale mono", "Outdated context");
         tag.title = "The context attached to this task has a newer version.";
         titleWrap.appendChild(tag);
@@ -15259,7 +15289,7 @@ class BrowserWorkbenchApp {
           this._doc,
           "p",
           "small muted",
-          "None yet. Run a read-only task, then press Duplicate on it to see how UAO spots repeated work."
+          "No current recommendations. Run a read-only task, then press Duplicate on it to see how UAO spots repeated work."
         )
       );
     }
@@ -15584,6 +15614,11 @@ class BrowserWorkbenchApp {
       body.appendChild(createEl(this._doc, "p", "small muted", waiting));
     }
 
+    if (item.expiredRecommendation) {
+      const reason = contextRefs.some(ref => ref.status === "invalidated") ? "attached context was invalidated"
+        : task.status !== "queued" ? "task is no longer queued" : "the previous match is no longer available";
+      body.appendChild(createEl(this._doc, "p", "small", "Recommendation expired: " + reason + "."));
+    }
     if (this._isRecommendation(efficiencyDecision)) {
       const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
       const exp = explainDecision(efficiencyDecision, descById, task.description);
@@ -15633,6 +15668,9 @@ class BrowserWorkbenchApp {
       addFact(this._doc, dl, "Provider", telemetry.simulated ? "Simulated" : "Real", "mono text-warn");
       addFact(this._doc, dl, "Tokens / Cost / Quota", "Unknown", "mono muted");
       addFact(this._doc, dl, "Human activity", "Unknown", "mono muted");
+    }
+    if (item.expiredRecommendation) {
+      addFact(this._doc, dl, "Historical decision (expired)", item.expiredRecommendation.kind, "mono");
     }
     if (efficiencyDecision) {
       addFact(this._doc, dl, "Decision", efficiencyDecision.kind, "mono");
