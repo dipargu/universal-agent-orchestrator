@@ -37,11 +37,60 @@ export class GraphView {
 
     this._edgeElements = new Map(); // connectionId -> { line, hit, label }
     this._edgeGeometries = new Map(); // connectionId -> { points, d, labelPos, bidirectional, agentA, agentB }
-    this._nodeElements = new Map(); // agentId -> { g, statusText }
+    this._nodeElements = new Map(); // agentId -> { g, titleEl, nameText, roleText, statusText, agent }
     this._zoom = 1;
     this._dragState = null;
 
     this._buildNodes();
+  }
+
+  _fitSvgText(textEl, fullText, maxWidthPx, avgCharPx) {
+    const value = String(fullText || "");
+    textEl.setAttribute("data-full-text", value);
+    textEl.textContent = value;
+    if (!value) return;
+
+    if (typeof textEl.getComputedTextLength === "function") {
+      try {
+        const measured = textEl.getComputedTextLength();
+        if (measured > 0) {
+          if (measured <= maxWidthPx) return;
+          let lo = 1;
+          let hi = value.length - 1;
+          let best = "…";
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const candidate = `${value.slice(0, mid).trimEnd()}…`;
+            textEl.textContent = candidate;
+            if (textEl.getComputedTextLength() <= maxWidthPx) {
+              best = candidate;
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          textEl.textContent = best;
+          return;
+        }
+      } catch {
+        // Fall through to deterministic character-budget truncation.
+      }
+    }
+
+    const maxChars = Math.max(4, Math.floor(maxWidthPx / avgCharPx));
+    if (value.length > maxChars) {
+      textEl.textContent = `${value.slice(0, maxChars - 1).trimEnd()}…`;
+    }
+  }
+
+  refitLabels() {
+    for (const entry of this._nodeElements.values()) {
+      const { agent, nameText, roleText, statusText } = entry;
+      this._fitSvgText(nameText, agent.name, agent.w - 54, 9.2);
+      this._fitSvgText(roleText, agent.role, agent.w - 26, 6.6);
+      const fullStatus = statusText.getAttribute("data-full-text") || statusText.textContent;
+      this._fitSvgText(statusText, fullStatus, agent.w - 39, 6.6);
+    }
   }
 
   _buildNodes() {
@@ -50,6 +99,7 @@ export class GraphView {
 
     for (const agent of this._agents) {
       const pos = this._nodePositions[agent.id] || { x: agent.x, y: agent.y };
+      const clipId = `clip-node-${agent.id}`;
       const g = createSvgEl(this._doc, "g", {
         class: `node${agent.id === "orchestrator" ? " hub" : ""}`,
         id: `node-${agent.id}`,
@@ -61,11 +111,31 @@ export class GraphView {
         "aria-label": `${agent.name} — ${agent.role}, status Waiting`,
       });
 
+      const titleEl = createSvgEl(
+        this._doc,
+        "title",
+        {},
+        `${agent.name}\n${agent.role}\nStatus: Waiting`
+      );
+      const clipPath = createSvgEl(this._doc, "clipPath", { id: clipId });
+      clipPath.appendChild(
+        createSvgEl(this._doc, "rect", {
+          x: "2",
+          y: "2",
+          width: String(Math.max(0, agent.w - 4)),
+          height: String(Math.max(0, agent.h - 4)),
+          rx: "6",
+        })
+      );
       const bg = createSvgEl(this._doc, "rect", {
         class: "node-bg",
         width: agent.w,
         height: agent.h,
         rx: "7",
+      });
+      const contentGroup = createSvgEl(this._doc, "g", {
+        class: "node-content",
+        "clip-path": `url(#${clipId})`,
       });
       const icon = createSvgEl(this._doc, "path", {
         class: "icon",
@@ -97,7 +167,8 @@ export class GraphView {
         "Waiting"
       );
 
-      g.append(bg, icon, nameText, roleText, statusDot, statusText);
+      contentGroup.append(icon, nameText, roleText, statusDot, statusText);
+      g.append(titleEl, clipPath, bg, contentGroup);
       bindActivate(g, () => {
         if (this._dragState && this._dragState.moved) return;
         this._onSelectAgent(agent.id);
@@ -105,7 +176,17 @@ export class GraphView {
       this._attachNodeDrag(g, agent);
 
       this._nodesLayer.appendChild(g);
-      this._nodeElements.set(agent.id, { g, statusText });
+      this._fitSvgText(nameText, agent.name, agent.w - 54, 9.2);
+      this._fitSvgText(roleText, agent.role, agent.w - 26, 6.6);
+      this._fitSvgText(statusText, "Waiting", agent.w - 39, 6.6);
+      this._nodeElements.set(agent.id, {
+        g,
+        titleEl,
+        nameText,
+        roleText,
+        statusText,
+        agent,
+      });
     }
   }
 
@@ -416,7 +497,10 @@ export class GraphView {
         "aria-label",
         `${agent.name} — ${agent.role}, status ${st}`
       );
-      refs.statusText.textContent = st;
+      if (refs.titleEl) {
+        refs.titleEl.textContent = `${agent.name}\n${agent.role}\nStatus: ${st}`;
+      }
+      this._fitSvgText(refs.statusText, st, agent.w - 39, 6.6);
     }
   }
 }

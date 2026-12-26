@@ -1693,3 +1693,240 @@ describe("Browser recommendation integrity", () => {
     } finally { app.dispose(); }
   });
 });
+
+describe("UAO 0.8.7 — Guided workflow, inspector navigation, node readability, and queue usability", () => {
+  it("guides step 5 progressively across all 6 milestones and adapts Show me where without mutating state", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    const byId = id => doc.getElementById(id);
+    try {
+      byId("guideExampleBtn").click();
+      byId("guideStep5").click();
+
+      // Milestone 1: publish shared context
+      assert.match(byId("guideStep5Action").textContent, /Next \(1\/6\)/);
+      byId("guideLocate").click();
+      assert.ok(byId("wbContextTitle").classList.contains("guide-target"));
+
+      // Opening Efficiency early must not complete step 5 or milestone 6
+      byId("wbTab-efficiency").click();
+      assert.doesNotMatch(byId("guideStep5").getAttribute("aria-label"), /completed/);
+      assert.equal(app._tour.flags.efficiencyReviewed, undefined);
+
+      // Publish valid context -> advances to milestone 2 (attach context)
+      byId("wbContextTitle").value = "Session policy";
+      byId("wbContextText").value = "Sessions expire in 15 minutes";
+      app._handlePublishContext();
+      assert.match(byId("guideStep5Action").textContent, /Next \(2\/6\)/);
+      const ctx = app.workspace.getSnapshot().contexts[0].current;
+      byId("guideLocate").click();
+      assert.ok(byId("use-" + ctx.id).classList.contains("guide-target"));
+
+      // Attach context + switch to mutates_state -> milestone 3 (read-only type)
+      byId("use-" + ctx.id).click();
+      byId("wbTaskEffect").value = "mutates_state";
+      byId("wbTaskEffect").dispatchEvent({ type: "change" });
+      assert.match(byId("guideStep5Action").textContent, /Next \(3\/6\)/);
+      byId("guideLocate").click();
+      assert.ok(byId("wbTaskEffect").classList.contains("guide-target"));
+      // Show me where reveals enclosing <details> without changing the select value
+      assert.equal(byId("wbTaskEffect").value, "mutates_state");
+      assert.equal(byId("wbTaskEffect").parentNode.parentNode.parentNode.open, true);
+
+      // Switch to pure_query -> milestone 4 (run to success)
+      byId("wbTaskEffect").value = "pure_query";
+      byId("wbTaskEffect").dispatchEvent({ type: "change" });
+      assert.match(byId("guideStep5Action").textContent, /Next \(4\/6\)/);
+
+      // Failed task shows recovery note and stays on milestone 4
+      byId("wbTaskDescription").value = "[simulate:fail] bad run";
+      await app._handleCreateTask(true);
+      assert.match(byId("guideStep5Action").textContent, /Next \(4\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /failed/i);
+
+      // Successful read-only task -> milestone 5 (duplicate)
+      byId("wbTaskDescription").value = "Check session timeout";
+      await app._handleCreateTask(true);
+      const source = app.workspace.getSnapshot().tasks.at(-1);
+      assert.match(byId("guideStep5Action").textContent, /Next \(5\/6\)/);
+      byId("guideLocate").click();
+      assert.ok(byId("duplicate-" + source.task.id).classList.contains("guide-target"));
+
+      // Duplicate -> step 5 done, copy remains queued, milestone 6 guides to Efficiency
+      await app._handleDuplicateTask(source);
+      assert.match(byId("guideStep5").getAttribute("aria-label"), /completed/);
+      assert.equal(app.workspace.getSnapshot().tasks.at(-1).task.status, "queued");
+      assert.match(byId("guideStep5Action").textContent, /Next \(6\/6\)/);
+
+      // Opening Efficiency with active reuse recommendation completes milestone 6
+      byId("wbTab-efficiency").click();
+      const milestones = byId("guideStep5Milestones").querySelectorAll("li");
+      assert.equal(milestones.length, 6);
+      assert.ok(milestones.every(li => li.classList.contains("done")));
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("auto-advances expanded guidance on genuine completion while preserving manual review and hidden state", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    const byId = id => doc.getElementById(id);
+    try {
+      byId("guideExampleBtn").click();
+      // Explicitly click step 1 while incomplete; completing it must advance to step 2
+      byId("guideStep1").click(); // collapses step 1
+      byId("guideStep1").click(); // expands step 1 explicitly
+      assert.equal(byId("guideStep1").getAttribute("aria-expanded"), "true");
+      app.select("agent", "frontend");
+      assert.equal(byId("guideStep2").getAttribute("aria-expanded"), "true");
+
+      // Manually inspect completed step 1 -> stays on step 1
+      byId("guideStep1").click();
+      assert.equal(byId("guideStep1").getAttribute("aria-expanded"), "true");
+
+      // Hide guide, complete step 2 -> guide must remain hidden
+      byId("guideCloseBtn").click();
+      assert.ok(byId("uaoGuide").classList.contains("hidden"));
+      byId("wbTaskDescription").value = "Check layout";
+      await app._handleCreateTask(true);
+      assert.ok(byId("uaoGuide").classList.contains("hidden"));
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("navigates inspector reliably between result, matching task, and originating task with predictable focus", async () => {
+    const doc = createDashboardDocument();
+    const focused = [];
+    const origCreate = doc.createElement.bind(doc);
+    doc.createElement = tag => {
+      const el = origCreate(tag);
+      el.focus = () => focused.push(el.id || el.tagName);
+      return el;
+    };
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    const byId = id => doc.getElementById(id);
+    try {
+      byId("wbContextTitle").value = "API";
+      byId("wbContextText").value = "v1 contract";
+      app._handlePublishContext();
+      const ctx = app.workspace.getSnapshot().contexts[0].current;
+      byId("use-" + ctx.id).click();
+      byId("wbTaskDescription").value = "Audit API";
+      await app._handleCreateTask(true);
+      const original = app.workspace.getSnapshot().tasks[0];
+      await app._handleDuplicateTask(original);
+      const copy = app.workspace.getSnapshot().tasks[1];
+
+      // Open copy from Efficiency -> stays on Efficiency, selects copy, focuses heading
+      byId("wbTab-efficiency").click();
+      const viewTaskBtn = byId("wbEfficiencyRecs").querySelectorAll("button").find(b => b.textContent === "View task");
+      assert.ok(viewTaskBtn);
+      viewTaskBtn.click();
+      assert.equal(app._activeWorkbenchTab, "efficiency");
+      assert.equal(app._selection.id, copy.task.id);
+      assert.equal(focused.at(-1), "inspectorHeading");
+
+      // Click View matching task -> selects original, shows Back button, focuses heading
+      const matchBtn = byId("viewMatchingTaskBtn");
+      assert.ok(matchBtn);
+      matchBtn.click();
+      assert.equal(app._selection.id, original.task.id);
+      assert.ok(byId("inspectorBackTaskBtn"));
+      assert.equal(focused.at(-1), "inspectorHeading");
+
+      // Click Back to originating task -> returns to copy and clears Back button
+      byId("inspectorBackTaskBtn").click();
+      assert.equal(app._selection.id, copy.task.id);
+      assert.equal(byId("inspectorBackTaskBtn"), null);
+      assert.equal(focused.at(-1), "inspectorHeading");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("truncates long graph node labels safely with clipPath while retaining full accessible text", () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      const longName = "Enterprise Security & Compliance Auditor";
+      const longRole = "Continuous Static Analysis & Policy Verification";
+      const res = app.workspace.addAgent({
+        name: longName,
+        specialty: longRole,
+        contextWriteAllowed: false,
+      });
+      assert.equal(res.ok, true);
+      const node = doc.getElementById("node-" + res.agent.id);
+      assert.ok(node);
+      assert.ok(node.querySelector("clipPath"), "node must include clipPath boundary");
+      const title = node.querySelector("title");
+      assert.ok(title && title.textContent.includes(longName) && title.textContent.includes(longRole));
+      assert.ok(node.getAttribute("aria-label").includes(longName));
+      const nameEl = node.querySelector(".name");
+      const roleEl = node.querySelector(".role");
+      assert.ok(nameEl.textContent.endsWith("…"));
+      assert.ok(roleEl.textContent.endsWith("…"));
+      assert.equal(nameEl.getAttribute("data-full-text"), longName);
+      assert.ok(roleEl.getAttribute("data-full-text").includes(longRole));
+      assert.equal(node.querySelector(".node-bg").getAttribute("width"), "208");
+      assert.equal(node.querySelector(".node-bg").getAttribute("height"), "88");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("allows queuing and cancelling tasks cleanly while another task is actively running", async () => {
+    const doc = createDashboardDocument();
+    const scheduler = new FakeScheduler();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      providerDelayMs: 80,
+      requestFrame: scheduler.requestAnimationFrame,
+      cancelFrame: scheduler.cancelAnimationFrame,
+      reducedMotion: () => true,
+    });
+    const byId = id => doc.getElementById(id);
+    try {
+      byId("wbTaskDescription").value = "Long running task";
+      const runPromise = app._handleCreateTask(true);
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      // While task 1 is running: input already cleared, Run task disabled, Queue for later ENABLED
+      assert.equal(byId("wbTaskDescription").value, "");
+      assert.equal(byId("wbCreateAndRunBtn").disabled, true);
+      assert.equal(byId("wbQueueTaskBtn").disabled, false);
+
+      // User can queue task 2 while task 1 is running
+      byId("wbTaskDescription").value = "Queued while busy";
+      await app._handleCreateTask(false);
+      assert.equal(app.workspace.getSnapshot().tasks.length, 2);
+      const [t1, t2] = app.workspace.getSnapshot().tasks;
+      assert.equal(t1.task.status, "running");
+      assert.equal(t2.task.status, "queued");
+      assert.equal(byId("run-" + t2.task.id).disabled, true);
+      assert.doesNotMatch(byId("wbFeedback").textContent, /Run now/);
+
+      // Trying to Run task while busy refuses cleanly without creating a third task
+      byId("wbTaskDescription").value = "Should not start yet";
+      await app._handleCreateTask(true);
+      assert.equal(app.workspace.getSnapshot().tasks.length, 2);
+      assert.match(byId("wbFeedback").textContent, /Queue for later/);
+
+      // Cancel running task 1 -> frees engine and re-enables Run on task 2
+      app._handleCancelTask(t1.task.id);
+      await runPromise;
+      assert.equal(app.workspace.getSnapshot().tasks[0].task.status, "cancelled");
+      assert.equal(byId("wbCreateAndRunBtn").disabled, false);
+      assert.equal(byId("run-" + t2.task.id).disabled, false);
+      assert.doesNotMatch(byId("wbFeedback").textContent, /View result/);
+
+      // Now task 2 can be explicitly started and finishes cleanly
+      await app._handleStartTask(t2.task.id);
+      assert.equal(app.workspace.getSnapshot().tasks[1].task.status, "succeeded");
+    } finally {
+      app.dispose();
+    }
+  });
+});

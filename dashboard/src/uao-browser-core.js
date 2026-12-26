@@ -5765,14 +5765,19 @@ class BrowserWorkspaceEngine {
         }
         if (this.#onTransit) {
             this.#transitSequence += 1;
-            this.#onTransit({
-                id: `tr-${this.#transitSequence}`,
-                from,
-                to,
-                category,
-                text,
-                ...(taskId !== undefined ? { taskId } : {}),
-            });
+            try {
+                this.#onTransit({
+                    id: `tr-${this.#transitSequence}`,
+                    from,
+                    to,
+                    category,
+                    text,
+                    ...(taskId !== undefined ? { taskId } : {}),
+                });
+            }
+            catch {
+                // Isolate transit observer errors so lifecycle events and snapshots still update.
+            }
         }
     }
     #handleTaskEvent(ev) {
@@ -5811,6 +5816,9 @@ class BrowserWorkspaceEngine {
             text: `${ev.type}: ${shortDesc}`,
             detail: `status=${ev.payload.status}${ev.payload.reason ? ` · reason=${ev.payload.reason}` : ""}`,
         });
+        if (ev.type === "task.started") {
+            this.#notify();
+        }
     }
     #handleContextEvent(ev) {
         const actorAgent = ev.payload.actorSubjectId.startsWith("agent:")

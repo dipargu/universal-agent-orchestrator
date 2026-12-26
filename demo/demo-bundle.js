@@ -5772,14 +5772,19 @@ class BrowserWorkspaceEngine {
         }
         if (this.#onTransit) {
             this.#transitSequence += 1;
-            this.#onTransit({
-                id: `tr-${this.#transitSequence}`,
-                from,
-                to,
-                category,
-                text,
-                ...(taskId !== undefined ? { taskId } : {}),
-            });
+            try {
+                this.#onTransit({
+                    id: `tr-${this.#transitSequence}`,
+                    from,
+                    to,
+                    category,
+                    text,
+                    ...(taskId !== undefined ? { taskId } : {}),
+                });
+            }
+            catch {
+                // Isolate transit observer errors so lifecycle events and snapshots still update.
+            }
         }
     }
     #handleTaskEvent(ev) {
@@ -5818,6 +5823,9 @@ class BrowserWorkspaceEngine {
             text: `${ev.type}: ${shortDesc}`,
             detail: `status=${ev.payload.status}${ev.payload.reason ? ` · reason=${ev.payload.reason}` : ""}`,
         });
+        if (ev.type === "task.started") {
+            this.#notify();
+        }
     }
     #handleContextEvent(ev) {
         const actorAgent = ev.payload.actorSubjectId.startsWith("agent:")
@@ -10395,11 +10403,60 @@ class GraphView {
 
     this._edgeElements = new Map(); // connectionId -> { line, hit, label }
     this._edgeGeometries = new Map(); // connectionId -> { points, d, labelPos, bidirectional, agentA, agentB }
-    this._nodeElements = new Map(); // agentId -> { g, statusText }
+    this._nodeElements = new Map(); // agentId -> { g, titleEl, nameText, roleText, statusText, agent }
     this._zoom = 1;
     this._dragState = null;
 
     this._buildNodes();
+  }
+
+  _fitSvgText(textEl, fullText, maxWidthPx, avgCharPx) {
+    const value = String(fullText || "");
+    textEl.setAttribute("data-full-text", value);
+    textEl.textContent = value;
+    if (!value) return;
+
+    if (typeof textEl.getComputedTextLength === "function") {
+      try {
+        const measured = textEl.getComputedTextLength();
+        if (measured > 0) {
+          if (measured <= maxWidthPx) return;
+          let lo = 1;
+          let hi = value.length - 1;
+          let best = "…";
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const candidate = `${value.slice(0, mid).trimEnd()}…`;
+            textEl.textContent = candidate;
+            if (textEl.getComputedTextLength() <= maxWidthPx) {
+              best = candidate;
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          textEl.textContent = best;
+          return;
+        }
+      } catch {
+        // Fall through to deterministic character-budget truncation.
+      }
+    }
+
+    const maxChars = Math.max(4, Math.floor(maxWidthPx / avgCharPx));
+    if (value.length > maxChars) {
+      textEl.textContent = `${value.slice(0, maxChars - 1).trimEnd()}…`;
+    }
+  }
+
+  refitLabels() {
+    for (const entry of this._nodeElements.values()) {
+      const { agent, nameText, roleText, statusText } = entry;
+      this._fitSvgText(nameText, agent.name, agent.w - 54, 9.2);
+      this._fitSvgText(roleText, agent.role, agent.w - 26, 6.6);
+      const fullStatus = statusText.getAttribute("data-full-text") || statusText.textContent;
+      this._fitSvgText(statusText, fullStatus, agent.w - 39, 6.6);
+    }
   }
 
   _buildNodes() {
@@ -10408,6 +10465,7 @@ class GraphView {
 
     for (const agent of this._agents) {
       const pos = this._nodePositions[agent.id] || { x: agent.x, y: agent.y };
+      const clipId = `clip-node-${agent.id}`;
       const g = createSvgEl(this._doc, "g", {
         class: `node${agent.id === "orchestrator" ? " hub" : ""}`,
         id: `node-${agent.id}`,
@@ -10419,11 +10477,31 @@ class GraphView {
         "aria-label": `${agent.name} — ${agent.role}, status Waiting`,
       });
 
+      const titleEl = createSvgEl(
+        this._doc,
+        "title",
+        {},
+        `${agent.name}\n${agent.role}\nStatus: Waiting`
+      );
+      const clipPath = createSvgEl(this._doc, "clipPath", { id: clipId });
+      clipPath.appendChild(
+        createSvgEl(this._doc, "rect", {
+          x: "2",
+          y: "2",
+          width: String(Math.max(0, agent.w - 4)),
+          height: String(Math.max(0, agent.h - 4)),
+          rx: "6",
+        })
+      );
       const bg = createSvgEl(this._doc, "rect", {
         class: "node-bg",
         width: agent.w,
         height: agent.h,
         rx: "7",
+      });
+      const contentGroup = createSvgEl(this._doc, "g", {
+        class: "node-content",
+        "clip-path": `url(#${clipId})`,
       });
       const icon = createSvgEl(this._doc, "path", {
         class: "icon",
@@ -10455,7 +10533,8 @@ class GraphView {
         "Waiting"
       );
 
-      g.append(bg, icon, nameText, roleText, statusDot, statusText);
+      contentGroup.append(icon, nameText, roleText, statusDot, statusText);
+      g.append(titleEl, clipPath, bg, contentGroup);
       bindActivate(g, () => {
         if (this._dragState && this._dragState.moved) return;
         this._onSelectAgent(agent.id);
@@ -10463,7 +10542,17 @@ class GraphView {
       this._attachNodeDrag(g, agent);
 
       this._nodesLayer.appendChild(g);
-      this._nodeElements.set(agent.id, { g, statusText });
+      this._fitSvgText(nameText, agent.name, agent.w - 54, 9.2);
+      this._fitSvgText(roleText, agent.role, agent.w - 26, 6.6);
+      this._fitSvgText(statusText, "Waiting", agent.w - 39, 6.6);
+      this._nodeElements.set(agent.id, {
+        g,
+        titleEl,
+        nameText,
+        roleText,
+        statusText,
+        agent,
+      });
     }
   }
 
@@ -10774,7 +10863,10 @@ class GraphView {
         "aria-label",
         `${agent.name} — ${agent.role}, status ${st}`
       );
-      refs.statusText.textContent = st;
+      if (refs.titleEl) {
+        refs.titleEl.textContent = `${agent.name}\n${agent.role}\nStatus: ${st}`;
+      }
+      this._fitSvgText(refs.statusText, st, agent.w - 39, 6.6);
     }
   }
 }
@@ -13132,6 +13224,8 @@ class BrowserWorkbenchApp {
     this._zoom = 1;
     this._feedback = { tone: "", text: "" };
     this._busyForm = false;
+    this._duplicating = false;
+    this._inspectorOriginTaskId = null;
     this._preferredAgent = null;
     this._editingContextId = null;
     this._ctxEditDraft = "";
@@ -13312,7 +13406,12 @@ class BrowserWorkbenchApp {
       btn.setAttribute("aria-pressed", String(def.id === this._activeWorkbenchTab));
       btn.addEventListener("click", () => {
         this._activeWorkbenchTab = def.id;
-        this._renderWorkbench(this.workspace.getSnapshot());
+        const snap = this.workspace.getSnapshot();
+        if (def.id === "efficiency") {
+          this._maybeMarkEfficiencyReviewed(snap);
+        }
+        this._renderWorkbench(snap);
+        this._renderGuide(snap);
       });
       this._wbTabBtns[def.id] = btn;
       tabsWrap.appendChild(btn);
@@ -13407,6 +13506,9 @@ class BrowserWorkbenchApp {
     effectField.appendChild(createEl(this._doc, "span", "small muted", "Task type"));
     this._taskEffectSelect = createEl(this._doc, "select");
     this._taskEffectSelect.id = "wbTaskEffect";
+    this._taskEffectSelect.addEventListener("change", () =>
+      this._renderGuide(this.workspace.getSnapshot())
+    );
     for (const [val, label] of [
       ["pure_query", "Read-only query (result can be reused)"],
       ["mutates_state", "Changes state (never reused)"],
@@ -13942,7 +14044,10 @@ class BrowserWorkbenchApp {
     this._save(snap);
   }
 
-  select(type, id) {
+  select(type, id, opts = {}) {
+    if (!opts.preserveOrigin) {
+      this._inspectorOriginTaskId = null;
+    }
     this._selection = { type, id };
     if (type === "agent" && id !== "orchestrator") {
       this._preferredAgent = id;
@@ -13961,6 +14066,7 @@ class BrowserWorkbenchApp {
   }
 
   openAddConnection(seedAgentId = null) {
+    this._inspectorOriginTaskId = null;
     this._selection = { type: "add_connection", seedAgentId };
     this._renderAll(this.workspace.getSnapshot());
   }
@@ -13973,6 +14079,7 @@ class BrowserWorkbenchApp {
     this._refs.graphViewEl.classList.toggle("hidden", !isGraph);
     this._refs.matrixViewEl.classList.toggle("hidden", isGraph);
     this._renderAll(this.workspace.getSnapshot());
+    if (isGraph) this.graphView.refitLabels();
   }
 
   applyPolicyChanges() {
@@ -14110,7 +14217,8 @@ class BrowserWorkbenchApp {
   }
 
   async _handleCreateTask(autoStart) {
-    if (this._busyForm) return;
+    const snap = this.workspace.getSnapshot();
+    if (this._busyForm || snap.exampleRunning) return;
     const agentId = this._taskAgentSelect.value;
     const description = this._taskDescInput.value.trim();
     const priority = this._taskPrioritySelect.value || "normal";
@@ -14126,6 +14234,13 @@ class BrowserWorkbenchApp {
       if (typeof this._taskDescInput.focus === "function") this._taskDescInput.focus();
       return;
     }
+    if (autoStart && snap.executionState.busy) {
+      this._setFeedback(
+        "Another task is already running. Press Queue for later to add this task to the queue, or wait for the active task to finish.",
+        "warn"
+      );
+      return;
+    }
 
     const contextRefs = [];
     if (ctxRefRaw) {
@@ -14136,27 +14251,35 @@ class BrowserWorkbenchApp {
       }
     }
 
-    this._busyForm = true;
-    this._renderWorkbench(this.workspace.getSnapshot());
-    try {
-      const res = await this.workspace.createTask({
-        description,
-        agentId,
-        priority,
-        workEffect,
-        contextRefs,
-        autoStart,
-      });
-      if (!res.ok) {
-        this._failure(res, "Task creation");
-        return;
-      }
-      this._taskDescInput.value = "";
-      this._afterTaskCreated(res, autoStart);
-    } finally {
-      this._busyForm = false;
+    const created = await this.workspace.createTask({
+      description,
+      agentId,
+      priority,
+      workEffect,
+      contextRefs,
+      autoStart: false,
+    });
+    if (!created.ok) {
+      this._failure(created, "Task creation");
       this._renderAll(this.workspace.getSnapshot());
+      return;
     }
+
+    this._taskDescInput.value = "";
+    if (!autoStart) {
+      this._afterTaskCreated(created, false);
+      this._renderAll(this.workspace.getSnapshot());
+      return;
+    }
+
+    const agentName =
+      this.workspace.getSnapshot().agents.find((a) => a.id === created.task.assignedAgentId)?.name ||
+      "the agent";
+    this._setFeedback(
+      `Running "${shortText(created.task.description, 40)}" on ${agentName}. You can queue another task meanwhile.`,
+      "info"
+    );
+    await this._handleStartTask(created.task.id, { createdRes: created });
   }
 
   _isRecommendation(decision) {
@@ -14185,6 +14308,7 @@ class BrowserWorkbenchApp {
     const finalStatus = res.result?.status || res.task.status;
     const decision = snap.tasks.find(t => t.task.id === taskId)?.efficiencyDecision;
     const advisory = this._isRecommendation(decision);
+    const engineBusy = snap.executionState.busy;
 
     if (advisory || !this._awaitingResultClick()) {
       this._selection = { type: "task", id: taskId };
@@ -14194,12 +14318,24 @@ class BrowserWorkbenchApp {
     let tone;
     let action;
     if (autoStart && res.result) {
-      text = `${label} ${finalStatus} on ${agentName}.`;
-      tone = finalStatus === "succeeded" ? "good" : finalStatus === "cancelled" ? "warn" : "bad";
-      action = {
-        label: finalStatus === "failed" ? "View error" : "View result",
-        run: () => this._openTaskResult(taskId),
-      };
+      if (finalStatus === "cancelled") {
+        text = `${label} was cancelled before it finished. Its history is kept.`;
+        tone = "warn";
+        action = { label: "View task", run: () => this._openTaskResult(taskId) };
+      } else {
+        text = `${label} ${finalStatus} on ${agentName}.`;
+        tone = finalStatus === "succeeded" ? "good" : "bad";
+        action = {
+          label: finalStatus === "failed" ? "View error" : "View result",
+          run: () => this._openTaskResult(taskId),
+        };
+      }
+    } else if (engineBusy) {
+      text = duplicate
+        ? `Duplicate of ${label} queued for ${agentName}. Press Run once the active task finishes.`
+        : `Queued ${label} for ${agentName}. Another task is running; press Run on this task once it finishes.`;
+      tone = "good";
+      action = { label: "View task", run: () => this._openTaskResult(taskId) };
     } else {
       text = duplicate
         ? `Duplicate of ${label} queued for ${agentName}.`
@@ -14228,17 +14364,42 @@ class BrowserWorkbenchApp {
       simulated ? "simulated_task_failure" : "Browser task / failed");
   }
 
-  async _handleStartTask(taskId) {
-    if (this._busyForm) return;
-    this._busyForm = true;
-    this._renderWorkbench(this.workspace.getSnapshot());
+  async _handleStartTask(taskId, opts = {}) {
+    const snap = this.workspace.getSnapshot();
+    if (this._busyForm || snap.exampleRunning) return;
+    if (snap.executionState.busy) {
+      this._setFeedback(
+        "Another task is running. Wait for it to finish or cancel it before running this task.",
+        "warn"
+      );
+      return;
+    }
+    this._renderWorkbench(snap);
     try {
       const res = await this.workspace.startTask(taskId);
       if (!res.ok) {
         this._failure(res, "Task start");
       } else {
         const status = res.result.status;
+        if (opts.createdRes) {
+          const updatedTask =
+            this.workspace.getSnapshot().tasks.find((t) => t.task.id === taskId)?.task ||
+            opts.createdRes.task;
+          this._afterTaskCreated(
+            { ...opts.createdRes, task: updatedTask, result: res.result },
+            true
+          );
+          return;
+        }
         if (status === "failed") return this._failedTask(taskId, res.result);
+        if (status === "cancelled") {
+          this._setFeedback(
+            "Task cancelled before it finished. Its history is kept.",
+            "warn",
+            { label: "View task", run: () => this._openTaskResult(taskId) }
+          );
+          return;
+        }
         this._setFeedback(`Task ${status}.`, status === "succeeded" ? "good" : "warn", {
           label: "View result",
           run: () => this._openTaskResult(taskId),
@@ -14248,22 +14409,29 @@ class BrowserWorkbenchApp {
         }
       }
     } finally {
-      this._busyForm = false;
       this._renderAll(this.workspace.getSnapshot());
     }
   }
 
   _handleCancelTask(taskId) {
+    const before = this.workspace.getSnapshot().tasks.find((t) => t.task.id === taskId);
+    const wasRunning = before?.task.status === "running";
     const res = this.workspace.cancelTask(taskId);
     if (!res.ok) {
       this._failure(res, "Cancellation");
       return;
     }
-    this._setFeedback("Task cancelled. It will not run, and its history is kept.", "warn");
+    this._setFeedback(
+      wasRunning
+        ? "Running task cancelled. Its history is kept; you can run another task now."
+        : "Queued task cancelled. It will not run, and its history is kept.",
+      "warn"
+    );
   }
 
   async _handleDuplicateTask(taskView) {
-    if (this._busyForm) return;
+    const snap = this.workspace.getSnapshot();
+    if (this._busyForm || snap.exampleRunning || this._duplicating) return;
     if (taskView.contextRefs.some(ref => ref.status === "invalidated")) {
       this._setFeedback("Cannot duplicate a task with invalidated context. In Shared context, press Use in task on an active entry and run a new task.", "bad", null, "Context reference / invalidated");
       return;
@@ -14275,7 +14443,7 @@ class BrowserWorkbenchApp {
       contextId: r.contextId,
       version: r.version,
     }));
-    this._busyForm = true;
+    this._duplicating = true;
     try {
       const res = await this.workspace.createTask({
         description: task.description,
@@ -14300,14 +14468,17 @@ class BrowserWorkbenchApp {
       this._afterTaskCreated(res, false, true);
       this._selection = { type: "task", id: res.task.id };
       if (!this._isRecommendation(res.decision)) {
+        const busy = this.workspace.getSnapshot().executionState.busy;
         this._setFeedback(
           "Duplicate queued. UAO made no reuse recommendation for it (for example, tasks that change state are never reused).",
           "info",
-          { label: "Run now", run: () => void this._handleStartTask(res.task.id) }
+          busy
+            ? { label: "View task", run: () => this._openTaskResult(res.task.id) }
+            : { label: "Run now", run: () => void this._handleStartTask(res.task.id) }
         );
       }
     } finally {
-      this._busyForm = false;
+      this._duplicating = false;
       this._renderAll(this.workspace.getSnapshot());
       this._feedbackEl.scrollIntoView?.({ block: "nearest", behavior: "instant" });
     }
@@ -14480,17 +14651,42 @@ class BrowserWorkbenchApp {
 
   // --- Navigation helpers ---
 
-  _revealInspector() {
+  _revealInspector(focusInspector = false) {
+    if (this._refs.inspectorBodyEl) {
+      this._refs.inspectorBodyEl.scrollTop = 0;
+    }
     const el = this._root.querySelector(".inspector");
     if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "nearest", behavior: this._reducedMotion() ? "instant" : "smooth" });
+      let needsScroll = true;
+      const win = this._doc.defaultView;
+      if (win && typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        const vh = win.innerHeight || 0;
+        if (vh > 0 && rect.top >= 0 && rect.top < vh - 120) {
+          needsScroll = false;
+        }
+      }
+      if (needsScroll) {
+        el.scrollIntoView({ block: "nearest", behavior: this._reducedMotion() ? "instant" : "smooth" });
+      }
+    }
+    if (focusInspector) {
+      const heading = this._byId("inspectorHeading") || this._refs.inspectorBodyEl;
+      heading?.focus?.({ preventScroll: true });
     }
   }
 
-  _openTaskResult(taskId) {
-    this._activeWorkbenchTab = "tasks";
-    this.select("task", taskId);
-    this._revealInspector();
+  _openTaskResult(taskId, opts = {}) {
+    if (!opts.keepTab) {
+      this._activeWorkbenchTab = "tasks";
+    }
+    if (opts.originTaskId) {
+      this._inspectorOriginTaskId = opts.originTaskId;
+      this.select("task", taskId, { preserveOrigin: true });
+    } else {
+      this.select("task", taskId);
+    }
+    this._revealInspector(true);
   }
 
   _openNewTask(agentId, ctxValue = null) {
@@ -14518,19 +14714,199 @@ class BrowserWorkbenchApp {
 
   // --- Guided tour ---
 
+  _maybeMarkEfficiencyReviewed(snap) {
+    if (!this._tour.flags.contextDuplicate) return;
+    const hasActiveReuse = snap.tasks.some(
+      (t) => t.efficiencyDecision?.kind === "reusable_result"
+    );
+    if (hasActiveReuse) {
+      this._tourMark("efficiencyReviewed");
+    }
+  }
+
+  _stepFiveProgress(snap) {
+    const f = this._tour.flags;
+    const activeContexts = snap.contexts.filter((c) => c.current.status === "active");
+    const latestActiveCtx = activeContexts.at(-1) || null;
+    const selectedRef = this._taskCtxRefSelect.value;
+    const hasSelectedActiveRef = Boolean(
+      selectedRef &&
+        activeContexts.some((c) =>
+          c.history.some((v) => `${v.scopeId}|${v.id}|${v.version}` === selectedRef)
+        )
+    );
+    const selectedEffect = this._taskEffectSelect.value || "pure_query";
+    const isReadOnlySelected = selectedEffect === "pure_query";
+    const hasValidContext = (refs) =>
+      refs.length > 0 && refs.every((r) => r.status !== "invalidated");
+    const matchesSelectedRef = (refs) =>
+      !hasSelectedActiveRef ||
+      refs.some((r) => `${r.scopeId}|${r.contextId}|${r.version}` === selectedRef);
+
+    const eligibleSource = snap.tasks.findLast(
+      ({ task, contextRefs }) =>
+        task.status === "succeeded" &&
+        task.metadata?.equivalence?.taskType === "workspace-analysis" &&
+        snap.agents.some((a) => a.id === task.assignedAgentId) &&
+        hasValidContext(contextRefs) &&
+        matchesSelectedRef(contextRefs)
+    );
+    const runningValidReadOnly = snap.tasks.findLast(
+      ({ task, contextRefs }) =>
+        task.status === "running" &&
+        task.metadata?.equivalence?.taskType === "workspace-analysis" &&
+        hasValidContext(contextRefs) &&
+        matchesSelectedRef(contextRefs)
+    );
+    const queuedValidReadOnly = snap.tasks.findLast(
+      ({ task, contextRefs }) =>
+        task.status === "queued" &&
+        task.metadata?.equivalence?.taskType === "workspace-analysis" &&
+        hasValidContext(contextRefs) &&
+        matchesSelectedRef(contextRefs)
+    );
+    const activeReuseTask = snap.tasks.findLast(
+      (t) => t.efficiencyDecision?.kind === "reusable_result"
+    );
+
+    const m1Done = activeContexts.length > 0 || !!f.contextDuplicate;
+    const m2Done =
+      m1Done &&
+      (!!eligibleSource ||
+        hasSelectedActiveRef ||
+        !!runningValidReadOnly ||
+        !!queuedValidReadOnly ||
+        !!f.contextDuplicate);
+    const m3Done =
+      m2Done &&
+      (!!eligibleSource ||
+        !!runningValidReadOnly ||
+        !!queuedValidReadOnly ||
+        isReadOnlySelected ||
+        !!f.contextDuplicate);
+    const m4Done = m3Done && (!!eligibleSource || !!f.contextDuplicate);
+    const m5Done = !!f.contextDuplicate;
+    const m6Done = !!f.contextDuplicate && !!f.efficiencyReviewed && !!activeReuseTask;
+
+    const milestones = [
+      { id: "publish", label: "Publish shared context", done: m1Done },
+      { id: "attach", label: "Attach context to a task", done: m2Done },
+      { id: "readonly", label: "Select read-only task type", done: m3Done },
+      { id: "run", label: "Run task to success", done: m4Done },
+      { id: "duplicate", label: "Duplicate the successful task", done: m5Done },
+      { id: "efficiency", label: "Check reuse in Efficiency", done: m6Done },
+    ];
+
+    let currentIndex = milestones.findIndex((m) => !m.done);
+    if (currentIndex === -1) currentIndex = 5;
+
+    let actionTitle = milestones[currentIndex].label;
+    let actionText = "";
+    let recoveryNote = "";
+    let target = ["context", "wbContextTitle"];
+
+    const useContextBtn =
+      latestActiveCtx && this._editingContextId !== latestActiveCtx.current.id;
+    const latestWithContext = snap.tasks.findLast((t) => hasValidContext(t.contextRefs));
+    const latestInvalidatedTask = snap.tasks.findLast((t) =>
+      t.contextRefs.some((r) => r.status === "invalidated")
+    );
+
+    if (!m1Done) {
+      actionText =
+        "In Shared context, enter a Title (e.g. Session policy) and Content, then press Add context.";
+      if (snap.contexts.length > 0) {
+        recoveryNote =
+          "Your previous context was invalidated. Publish a new active entry to continue.";
+      }
+      target = ["context", "wbContextTitle"];
+    } else if (!m2Done) {
+      actionText =
+        "Press Use in task on an active entry in Shared context, or choose it under Shared context (optional) in Tasks.";
+      if (latestInvalidatedTask) {
+        recoveryNote =
+          "Tasks using invalidated context cannot be reused. Attach an active context entry to a new task.";
+      } else if (snap.tasks.some((t) => t.task.status === "succeeded")) {
+        recoveryNote =
+          "Earlier tasks without active shared context do not qualify here. Attach an active context entry first.";
+      }
+      target = useContextBtn
+        ? ["context", "use-" + latestActiveCtx.current.id]
+        : ["tasks", "wbTaskContextRef"];
+    } else if (!m3Done) {
+      actionText =
+        "Under More options → Task type in Tasks, choose Read-only query (result can be reused).";
+      recoveryNote =
+        "State-changing tasks are never reused, so duplicating them will not produce a reuse recommendation.";
+      target = ["tasks", "wbTaskEffect"];
+    } else if (!m4Done) {
+      if (runningValidReadOnly) {
+        actionText = "Wait for the running read-only task to finish.";
+        target = ["tasks", "wbTaskList"];
+      } else if (queuedValidReadOnly) {
+        actionText =
+          "Press Run on the queued read-only task and wait for it to succeed.";
+        target = ["tasks", "run-" + queuedValidReadOnly.task.id];
+      } else {
+        actionText =
+          "In Tasks, enter a Task description (e.g. Check session timeout) and press Run task, then wait for success.";
+        if (latestWithContext?.task.status === "failed") {
+          recoveryNote =
+            "The last task with context failed. Remove [simulate:fail] if present and run a new read-only task.";
+        } else if (
+          latestWithContext?.task.metadata?.equivalence?.taskType === "workspace-mutation"
+        ) {
+          recoveryNote =
+            "The last task with context changes state and cannot be reused. Run a read-only task instead.";
+        }
+        target = ["tasks", "wbTaskDescription"];
+      }
+    } else if (!m5Done) {
+      actionText = `Press Duplicate once on "${shortText(eligibleSource.task.description, 42)}". The copy stays queued; UAO will not run it automatically.`;
+      target = ["tasks", "duplicate-" + eligibleSource.task.id];
+    } else if (!m6Done) {
+      if (activeReuseTask) {
+        actionText =
+          "Open Efficiency → Redundancy recommendations to see Reuse recommended. Nothing was skipped automatically; run or cancel the queued copy in Tasks.";
+        target = ["efficiency", "wbEfficiencyRecs"];
+      } else {
+        actionText =
+          "Your earlier reuse recommendation is no longer active (for example, context was invalidated or the copy was run/cancelled).";
+        recoveryNote =
+          "Publish or attach active context, run a read-only task, and duplicate it again to see an active reuse recommendation in Efficiency.";
+        target = ["efficiency", "wbEfficiencyRecs"];
+      }
+    } else {
+      actionTitle = "Reuse recommendation reviewed";
+      actionText =
+        "You verified Reuse recommended in Efficiency. UAO never skips or runs copies automatically; choose Run or Cancel in Tasks.";
+      target = ["efficiency", "wbEfficiencyRecs"];
+    }
+
+    const fullInstructions = [
+      "In Shared context, enter Title and Content and press Add context. If denied, choose You (operator) under Advanced settings → Add as.",
+      "Press Use in task on the active entry (or pick it under Shared context (optional) in Tasks).",
+      "Under More options → Task type, choose Read-only query (result can be reused), enter a description and press Run task.",
+      "Wait for success, then press Duplicate once on that same row. The copy stays queued until you run or cancel it.",
+      "Open Efficiency → Redundancy recommendations to review Reuse recommended. Invalidating context expires the recommendation.",
+    ];
+
+    return {
+      milestones,
+      currentIndex,
+      actionTitle,
+      actionText,
+      recoveryNote,
+      target,
+      fullInstructions,
+    };
+  }
+
   _tourSteps(snap) {
     const f = this._tour.flags;
     const workers = snap.agents.filter(a => a.id !== "orchestrator");
     const result = snap.tasks.findLast(t => t.task.status === "succeeded");
-    const selectedRef = this._taskCtxRefSelect.value;
-    const source = snap.tasks.findLast(({ task, contextRefs }) =>
-      task.status === "succeeded" && task.metadata?.equivalence?.taskType === "workspace-analysis" &&
-      snap.agents.some(a => a.id === task.assignedAgentId) &&
-      contextRefs.length && contextRefs.every(r => r.status !== "invalidated") &&
-      (!selectedRef || contextRefs.some(r => `${r.scopeId}|${r.contextId}|${r.version}` === selectedRef))
-    );
-    const context = snap.contexts.findLast(c => c.current.status === "active");
-    const useContext = context && this._editingContextId !== context.current.id;
+    const stepFive = this._stepFiveProgress(snap);
     const add = ["agents", "wbAgentName"];
     const run = ["tasks", "wbTaskDescription"];
     const missing = "In Agents, enter an Agent name and press Add agent.";
@@ -14566,24 +14942,11 @@ class BrowserWorkbenchApp {
         target: workers.length < 2 ? add : [null, this._selection.type === "add_connection" ? "addConnAgentA" : "editConnections"],
       },
       {
-        label: "Share context, then duplicate", done: !!f.contextDuplicate,
-        instructions: [
-          "Compare repeated work. In Shared context, enter Title (Session policy) and Content (Sessions expire in 15 minutes). Press Add context. If denied, choose You (operator) under Advanced settings → Add as.",
-          "Press Use in task on the active entry. In Tasks, check Shared context (optional), enter Check session timeout in Task description and choose Read-only query (result can be reused) under More options → Task type. Press Run task.",
-          "Wait for success, then press Duplicate on that same row once. Missing or invalid context? Add a new entry and run a new task with it.",
-          "Open Efficiency → Redundancy recommendations. Reuse recommended means a matching result exists. The copy stays queued until you choose Run or Cancel in Tasks.",
-          "Context alone does not trigger a match. Duplicate keeps the original version. If there is no recommendation, check the task type and repeat with a successful read-only task.",
-        ],
-        next: f.contextDuplicate ? "Review the recommendation in Efficiency."
-          : source ? "Press Duplicate on the highlighted task after locating it."
-          : !context ? "Publish an entry first."
-          : selectedRef ? "Check the selected version and run a read-only task."
-          : "Choose Use in task, or select the version in Tasks.",
-        target: f.contextDuplicate ? ["efficiency", "wbTab-efficiency"]
-          : source ? ["tasks", "duplicate-" + source.task.id]
-          : !context ? ["context", "wbContextTitle"]
-          : selectedRef ? run
-          : useContext ? ["context", "use-" + context.current.id] : ["tasks", "wbTaskContextRef"],
+        label: "Share context, then duplicate",
+        done: !!f.contextDuplicate,
+        progressive: stepFive,
+        instructions: stepFive.fullInstructions,
+        target: stepFive.target,
       },
     ];
   }
@@ -14591,10 +14954,20 @@ class BrowserWorkbenchApp {
   _showGuideTarget([tab, id]) {
     if (tab && tab !== this._activeWorkbenchTab) {
       this._activeWorkbenchTab = tab;
-      this._renderWorkbench(this.workspace.getSnapshot());
+      const snap = this.workspace.getSnapshot();
+      if (tab === "efficiency") this._maybeMarkEfficiencyReviewed(snap);
+      this._renderWorkbench(snap);
+      this._renderGuide(snap);
     }
     const target = this._byId(id);
     if (!target) return;
+    let ancestor = target.parentNode;
+    while (ancestor) {
+      if (ancestor.tagName && ancestor.tagName.toLowerCase() === "details") {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentNode;
+    }
     clearTimeout(this._highlightTimer);
     this._highlight?.classList.remove("guide-target");
     this._highlight = target;
@@ -14686,7 +15059,27 @@ class BrowserWorkbenchApp {
 
     const steps = this._tourSteps(snap);
     const doneCount = steps.filter((s) => s.done).length;
-    const current = steps.find((s) => !s.done);
+    const currentIndex = steps.findIndex((s) => !s.done);
+    const current = currentIndex >= 0 ? steps[currentIndex] : undefined;
+
+    // Advance expanded step when the step the user was working on genuinely completes,
+    // without overriding manual inspection of already-completed steps or collapsed state.
+    if (
+      Array.isArray(this._tour.prevDone) &&
+      typeof this._tour.expanded === "number" &&
+      this._tour.expanded >= 0
+    ) {
+      const idx = this._tour.expanded;
+      if (!this._tour.prevDone[idx] && steps[idx]?.done) {
+        const nextAfter = steps.findIndex((s, i) => i > idx && !s.done);
+        if (nextAfter >= 0) {
+          this._tour.expanded = nextAfter;
+        } else if (idx !== 4 && currentIndex >= 0) {
+          this._tour.expanded = currentIndex;
+        }
+      }
+    }
+    this._tour.prevDone = steps.map((s) => s.done);
 
     const head = createEl(this._doc, "div", "guide-head");
     head.append(
@@ -14747,11 +15140,58 @@ class BrowserWorkbenchApp {
     detail.id = "guideDetail";
     detail.hidden = !step;
     if (step) {
-      const instructions = createEl(this._doc, "ol");
-      for (const line of step.instructions) instructions.appendChild(createEl(this._doc, "li", "", line));
-      detail.append(createEl(this._doc, "strong", "", step.label), instructions,
-        mkBtn("Show me where", "", "guideLocate", () => this._showGuideTarget(step.target)));
-      if (step.next) detail.appendChild(createEl(this._doc, "span", "small", step.next));
+      if (step.progressive) {
+        const prog = step.progressive;
+        const actionBox = createEl(this._doc, "div", "guide-current-action");
+        actionBox.id = "guideStep5Action";
+        actionBox.append(
+          createEl(
+            this._doc,
+            "strong",
+            "",
+            `Next (${prog.currentIndex + 1}/6): ${prog.actionTitle}`
+          ),
+          createEl(this._doc, "p", "small", prog.actionText)
+        );
+        if (prog.recoveryNote) {
+          actionBox.appendChild(
+            createEl(this._doc, "p", "small text-warn guide-recovery", prog.recoveryNote)
+          );
+        }
+        const milestonesEl = createEl(this._doc, "ol", "guide-milestones");
+        milestonesEl.id = "guideStep5Milestones";
+        prog.milestones.forEach((m, idx) => {
+          const itemCls = m.done
+            ? "done"
+            : idx === prog.currentIndex
+              ? "current"
+              : "";
+          const li = createEl(this._doc, "li", itemCls, m.label);
+          li.setAttribute("data-milestone", m.id);
+          if (idx === prog.currentIndex && !m.done) {
+            li.setAttribute("aria-current", "step");
+          }
+          milestonesEl.appendChild(li);
+        });
+        const controlsRow = createEl(this._doc, "div", "guide-detail-actions");
+        controlsRow.appendChild(
+          mkBtn("Show me where", "", "guideLocate", () => this._showGuideTarget(step.target))
+        );
+        const more = createEl(this._doc, "details", "guide-more");
+        more.appendChild(createEl(this._doc, "summary", "", "Full instructions"));
+        const fullList = createEl(this._doc, "ol");
+        for (const line of prog.fullInstructions) {
+          fullList.appendChild(createEl(this._doc, "li", "", line));
+        }
+        more.appendChild(fullList);
+        detail.append(actionBox, milestonesEl, controlsRow, more);
+      } else {
+        const instructions = createEl(this._doc, "ol");
+        for (const line of step.instructions) instructions.appendChild(createEl(this._doc, "li", "", line));
+        detail.append(createEl(this._doc, "strong", "", step.label), instructions,
+          mkBtn("Show me where", "", "guideLocate", () => this._showGuideTarget(step.target)));
+        if (step.next) detail.appendChild(createEl(this._doc, "span", "small", step.next));
+      }
     }
     el.append(head, hint, list, detail);
     if (focusId) this._byId(focusId)?.focus?.({ preventScroll: true });
@@ -14778,6 +15218,7 @@ class BrowserWorkbenchApp {
     this._recentConnections.clear();
     this.animator.clear();
     this._editingContextId = null;
+    this._inspectorOriginTaskId = null;
   }
 
   _syncZoomLabel() {
@@ -14920,18 +15361,21 @@ class BrowserWorkbenchApp {
     this._taskCtxRefSelect.value = activeCtxValues.has(prevCtx) ? prevCtx : "";
     this._taskCtxField.classList.toggle("hidden", activeCtxValues.size <= 1);
 
-    const disableSubmit = this._busyForm || snap.exampleRunning;
+    const disableQueue = this._busyForm || snap.exampleRunning;
     const engineBusy = snap.executionState.busy;
-    this._queueTaskBtn.disabled = disableSubmit;
-    this._runTaskBtn.disabled = disableSubmit || engineBusy;
+    this._queueTaskBtn.disabled = disableQueue;
+    this._queueTaskBtn.title = engineBusy
+      ? "Queue this task while the active task finishes"
+      : "Queue this task to run later";
+    this._runTaskBtn.disabled = disableQueue || engineBusy;
     this._runTaskBtn.title = engineBusy
-      ? "Another task is running. Wait for it to finish, cancel it, or queue this one."
+      ? "Another task is running. Wait for it to finish, cancel it, or press Queue for later."
       : "Create the task and run it now";
 
     let hint =
       "Inference is simulated (no real model). Add [simulate:fail] to a description to see a failed task.";
     if (engineBusy) {
-      hint = "A task is running. Run is available when it finishes; you can queue tasks meanwhile.";
+      hint = "A task is running. Run task and Run are disabled until it finishes or is cancelled; Queue for later stays available.";
     } else if (workers.length === 0) {
       hint =
         "No agents yet, so tasks go to the Orchestrator. Open the Agents tab to add one.";
@@ -15026,6 +15470,7 @@ class BrowserWorkbenchApp {
       const addAction = (label, cls, handler, opts = {}) => {
         const btn = createEl(this._doc, "button", cls, label);
         btn.type = "button";
+        if (label === "Run") btn.id = "run-" + task.id;
         if (label === "View result") btn.id = "result-" + task.id;
         if (label === "Duplicate") {
           btn.id = "duplicate-" + task.id;
@@ -15038,7 +15483,7 @@ class BrowserWorkbenchApp {
 
       if (task.status === "queued") {
         addAction("Run", "primary", () => void this._handleStartTask(task.id), {
-          disabled: this._busyForm || snap.executionState.busy,
+          disabled: this._busyForm || snap.exampleRunning || snap.executionState.busy,
           title: snap.executionState.busy
             ? "Another task is running. Wait for it to finish or cancel it."
             : "Run this queued task",
@@ -15046,7 +15491,9 @@ class BrowserWorkbenchApp {
       }
       if (task.status === "queued" || task.status === "running" || task.status === "pending") {
         addAction("Cancel", "btn-danger", () => this._handleCancelTask(task.id), {
-          title: "Stop this task before it completes",
+          title: task.status === "running"
+            ? "Cancel this running task"
+            : "Cancel this queued task before it runs",
         });
       }
       if (task.status === "succeeded" || task.status === "failed") {
@@ -15058,7 +15505,7 @@ class BrowserWorkbenchApp {
       }
       if (task.status === "succeeded") {
         addAction("Duplicate", "", () => void this._handleDuplicateTask(item), {
-          disabled: this._busyForm,
+          disabled: this._busyForm || snap.exampleRunning || this._duplicating,
         });
       }
 
@@ -15261,6 +15708,8 @@ class BrowserWorkbenchApp {
 
     // Plain-English recommendations first; raw metrics and audit stay one click away.
     const recCard = createEl(this._doc, "div", "workbench-card");
+    recCard.id = "wbEfficiencyRecs";
+    recCard.setAttribute("tabindex", "-1");
     recCard.appendChild(
       createEl(this._doc, "h3", "workbench-card-title", "Redundancy recommendations")
     );
@@ -15302,7 +15751,7 @@ class BrowserWorkbenchApp {
       );
       const open = createEl(this._doc, "button", "", "View task");
       open.type = "button";
-      open.addEventListener("click", () => this._openTaskResult(item.task.id));
+      open.addEventListener("click", () => this._openTaskResult(item.task.id, { keepTab: true }));
       row.appendChild(open);
       recCard.appendChild(row);
     }
@@ -15531,8 +15980,33 @@ class BrowserWorkbenchApp {
 
     const { task, result, telemetry, efficiencyDecision, contextRefs } = item;
     const agentNames = Object.fromEntries(snap.agents.map((a) => [a.id, a.name]));
+    const originTask =
+      this._inspectorOriginTaskId && this._inspectorOriginTaskId !== task.id
+        ? snap.tasks.find((t) => t.task.id === this._inspectorOriginTaskId)
+        : null;
+    if (originTask) {
+      const backBtn = createEl(
+        this._doc,
+        "button",
+        "btn-inline inspector-back-btn",
+        `← Back to "${shortText(originTask.task.description, 32)}"`
+      );
+      backBtn.type = "button";
+      backBtn.id = "inspectorBackTaskBtn";
+      backBtn.title = `Return to originating task: ${originTask.task.description}`;
+      backBtn.addEventListener("click", () => {
+        const backId = originTask.task.id;
+        this._inspectorOriginTaskId = null;
+        this._openTaskResult(backId, { keepTab: true });
+      });
+      body.appendChild(backBtn);
+    }
+
     const header = createEl(this._doc, "div", "detail-name");
-    header.appendChild(createEl(this._doc, "h3", "", task.description));
+    const heading = createEl(this._doc, "h3", "", task.description);
+    heading.id = "inspectorHeading";
+    heading.setAttribute("tabindex", "-1");
+    header.appendChild(heading);
     body.appendChild(header);
 
     const statusLine = createEl(this._doc, "div", "wb-status-line");
@@ -15579,7 +16053,8 @@ class BrowserWorkbenchApp {
         "Duplicate task",
         "",
         () => void this._handleDuplicateTask(item),
-        "Queue an identical task and see UAO's redundancy recommendation"
+        "Queue an identical task and see UAO's redundancy recommendation",
+        this._busyForm || snap.exampleRunning || this._duplicating
       );
     }
     if (actions.childNodes.length > 0) body.appendChild(actions);
@@ -15631,7 +16106,13 @@ class BrowserWorkbenchApp {
       if (efficiencyDecision.candidateTaskId) {
         const open = createEl(this._doc, "button", "", "View matching task");
         open.type = "button";
-        open.addEventListener("click", () => this.select("task", efficiencyDecision.candidateTaskId));
+        open.id = "viewMatchingTaskBtn";
+        open.addEventListener("click", () =>
+          this._openTaskResult(efficiencyDecision.candidateTaskId, {
+            keepTab: true,
+            originTaskId: task.id,
+          })
+        );
         box.appendChild(open);
       }
       body.appendChild(box);

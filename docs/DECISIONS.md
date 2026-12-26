@@ -976,3 +976,11 @@ Las pruebas manuales del propietario sobre la Edición Web Pública (`0.8.1`) co
 Al publicar, actualizar o invalidar contexto, solo la ausencia de identificador selecciona al operador. Un identificador explícito requiere un agente activo antes de construir el sujeto y aplicar los permisos del núcleo. Esta validación local no autentica al llamante.
 
 La vista contrasta cada recomendación registrada con `getEfficiencySummary` para esa tarea y el mismo operador. Conserva la última recomendación caducada como información histórica hasta la siguiente evaluación. Consultar la vigencia no ejecuta, cancela, omite ni reutiliza tareas.
+
+<a id="adr-044"></a>
+
+## ADR-044 — Guía progresiva, foco del inspector, legibilidad del grafo y cola en ejecución (0.8.7)
+
+**Decisión.** Mantener la estructura de 5 pasos del recorrido web y descomponer el quinto paso (*Share context, then duplicate*) en 6 hitos internos sensibles al estado real (`publish`, `attach`, `readonly`, `run`, `duplicate`, `efficiency`), mostrando de forma prominente la acción siguiente y conservando la referencia completa plegada. *Show me where* revela contenedores `<details>` cuando es necesario sin mutar valores ni ejecutar acciones. La guía avanza al siguiente paso incompleto solo cuando el paso expandido transiciona genuinamente a completado, respetando inspección manual de pasos ya completados y el estado oculto.
+
+En el Inspector, las navegaciones explícitas (*View result*, *View task*, *View matching task* y retorno a la tarea de origen) reinician el desplazamiento interno del panel, evitan saltos innecesarios si el panel ya es visible y mueven el foco de teclado al encabezado `#inspectorHeading`. En el grafo SVG, cada nodo combina truncado con elipsis (`getComputedTextLength` con respaldo determinista) y `<clipPath>` por nodo preservando texto completo en `<title>` y `aria-label`. En `BrowserWorkspaceEngine`, `task.started` notifica inmediatamente a los suscriptores y aísla errores del observador de tránsito, permitiendo mantener `Queue for later`, `Duplicate` y `Cancel` operativos mientras `Run task` y `Run` quedan deshabilitados durante una ejecución activa sin introducir un planificador automático.
