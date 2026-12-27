@@ -98,6 +98,10 @@ export class MockElement {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
   }
 
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
   appendChild(child) {
     if (child.parentNode) {
       child.parentNode.removeChild(child);
@@ -329,6 +333,7 @@ export function createDashboardDocument() {
   }
 
   const elements = [
+    make("button", "brandHomeBtn", { class: "brand brand-btn", type: "button" }),
     make("span", "workspaceLabel"),
     make("span", "modeIndicator"),
     make("i", "modeDot"),
@@ -344,13 +349,18 @@ export function createDashboardDocument() {
     make("div", "graphFiltersWrap"),
     make("input", "activeOnly", { type: "checkbox" }),
     make("input", "recentOnly", { type: "checkbox" }),
+    make("div", "orientationControls", { class: "orientation-group hidden" }),
+    make("button", "layoutLR", { "aria-pressed": "true" }),
+    make("button", "layoutTB", { "aria-pressed": "false" }),
     make("div", "zoomControlsWrap"),
     make("button", "zoomOut"),
     make("button", "zoomReset"),
     make("button", "zoomIn"),
+    make("button", "fitView", { class: "hidden" }),
     make("button", "resetLayout", { class: "hidden" }),
     make("button", "graphTab", { "aria-pressed": "true" }),
     make("button", "matrixTab", { "aria-pressed": "false" }),
+    make("span", "legendRelKey", { class: "rel-legend hidden" }),
     make("div", "graphView"),
     make("div", "matrixView", { class: "hidden" }),
     make("div", "matrixToolbar"),

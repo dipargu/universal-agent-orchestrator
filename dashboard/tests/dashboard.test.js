@@ -15,7 +15,17 @@ import { decodeWorkspace } from "../src/workspace-file.js";
 import { BrowserWorkbenchApp } from "../src/web-workbench.js";
 import { CoreDataSource } from "../src/core-data-source.js";
 import { INITIAL_AGENTS, STORAGE_KEY, loadLocalState } from "../src/model.js";
-import { computeConnectionGeometry } from "../src/geometry.js";
+import { computeAllConnectionGeometries, computeConnectionGeometry } from "../src/geometry.js";
+import {
+  computeCameraViewBox,
+  computeFitCamera,
+  computeHierarchicalLayout,
+  computeResetZoomCamera,
+  panCameraByScreenDelta,
+  screenToWorld,
+  worldToScreen,
+  zoomCameraAtPoint,
+} from "../src/graph-layout.js";
 import {
   assembleDemoAssets,
   buildDemoAssets,
@@ -1462,7 +1472,11 @@ describe("Public workspace persistence", () => {
       d => d.agents[1].id = "review", d => d.agents.at(-1).id = "other",
       d => d.agents.at(-1).contextWriteAllowed = "false",
       d => d.agents.at(-1).icon = "hub", d => d.agents[4].contextWriteAllowed = true,
-      d => d.agents[0].x = -1, d => d.agents[1].command = "external",
+      d => d.agents[0].x = -100000, d => d.agents[0].y = 1.5, d => d.agents[1].command = "external",
+      d => d.view = { orientation: "diagonal" },
+      d => d.view = { camera: { x: 100000, y: 0 } },
+      d => d.view = { extra: true },
+      d => d.view = { layouts: { lr: { missing: { x: 10, y: 10 } } } },
       d => d.routes.pop(), d => d.routes.push("design->missing"), d => d.routes.push("design->design"),
       d => d.contexts[0].kind = "unknown", d => d.contexts[0].versions = [],
       d => d.contexts[0].versions[0].actor = "operator", d => d.contexts.push(d.contexts[0]),
@@ -1704,7 +1718,7 @@ describe("UAO 0.8.7 — Guided workflow, inspector navigation, node readability,
       byId("guideStep5").click();
 
       // Milestone 1: publish shared context
-      assert.match(byId("guideStep5Action").textContent, /Next \(1\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /Next \(1\/5\)/);
       byId("guideLocate").click();
       assert.ok(byId("wbContextTitle").classList.contains("guide-target"));
 
@@ -1717,7 +1731,7 @@ describe("UAO 0.8.7 — Guided workflow, inspector navigation, node readability,
       byId("wbContextTitle").value = "Session policy";
       byId("wbContextText").value = "Sessions expire in 15 minutes";
       app._handlePublishContext();
-      assert.match(byId("guideStep5Action").textContent, /Next \(2\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /Next \(2\/5\)/);
       const ctx = app.workspace.getSnapshot().contexts[0].current;
       byId("guideLocate").click();
       assert.ok(byId("use-" + ctx.id).classList.contains("guide-target"));
@@ -1726,7 +1740,7 @@ describe("UAO 0.8.7 — Guided workflow, inspector navigation, node readability,
       byId("use-" + ctx.id).click();
       byId("wbTaskEffect").value = "mutates_state";
       byId("wbTaskEffect").dispatchEvent({ type: "change" });
-      assert.match(byId("guideStep5Action").textContent, /Next \(3\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /Next \(3\/5\)/);
       byId("guideLocate").click();
       assert.ok(byId("wbTaskEffect").classList.contains("guide-target"));
       // Show me where reveals enclosing <details> without changing the select value
@@ -1736,27 +1750,28 @@ describe("UAO 0.8.7 — Guided workflow, inspector navigation, node readability,
       // Switch to pure_query -> milestone 4 (run to success)
       byId("wbTaskEffect").value = "pure_query";
       byId("wbTaskEffect").dispatchEvent({ type: "change" });
-      assert.match(byId("guideStep5Action").textContent, /Next \(4\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /Next \(4\/5\)/);
 
       // Failed task shows recovery note and stays on milestone 4
       byId("wbTaskDescription").value = "[simulate:fail] bad run";
       await app._handleCreateTask(true);
-      assert.match(byId("guideStep5Action").textContent, /Next \(4\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /Next \(4\/5\)/);
       assert.match(byId("guideStep5Action").textContent, /failed/i);
 
       // Successful read-only task -> milestone 5 (duplicate)
       byId("wbTaskDescription").value = "Check session timeout";
       await app._handleCreateTask(true);
       const source = app.workspace.getSnapshot().tasks.at(-1);
-      assert.match(byId("guideStep5Action").textContent, /Next \(5\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /Next \(5\/5\)/);
       byId("guideLocate").click();
       assert.ok(byId("duplicate-" + source.task.id).classList.contains("guide-target"));
 
-      // Duplicate -> step 5 done, copy remains queued, milestone 6 guides to Efficiency
+      // Duplicate -> step 5 done, copy remains queued, unambiguous completed messaging (never Next 6/6)
       await app._handleDuplicateTask(source);
       assert.match(byId("guideStep5").getAttribute("aria-label"), /completed/);
       assert.equal(app.workspace.getSnapshot().tasks.at(-1).task.status, "queued");
-      assert.match(byId("guideStep5Action").textContent, /Next \(6\/6\)/);
+      assert.doesNotMatch(byId("uaoGuide").textContent, /Next \(6\/6\)/);
+      assert.match(byId("guideStep5Action").textContent, /Completed/);
 
       // Opening Efficiency with active reuse recommendation completes milestone 6
       byId("wbTab-efficiency").click();
@@ -1971,18 +1986,24 @@ describe("Web workspace interaction regressions", () => {
     const app = new BrowserWorkbenchApp({ root: doc });
     try {
       const node = doc.getElementById("node-design");
+      const startDesign = { ...app._nodePositions.design };
+      const frontendPos = { ...app._nodePositions.frontend };
       const drag = (dx, dy) => {
         node.dispatchEvent({ type: "pointerdown", clientX: 100, clientY: 100 });
         node.dispatchEvent({ type: "pointermove", clientX: 100 + dx, clientY: 100 + dy });
         node.dispatchEvent({ type: "pointerup" });
       };
-      drag(324, 0);
-      assert.deepEqual(app._nodePositions.design, { x: 72, y: 230 });
-      drag(0, 200);
+      // Dropping Designer directly onto Frontend reverts to original position.
+      drag(frontendPos.x - startDesign.x, frontendPos.y - startDesign.y);
+      assert.deepEqual(app._nodePositions.design, startDesign);
+      // Dragging Designer into open space below Bug reviewer is preserved when adding a worker.
+      drag(0, 390);
+      const movedDesign = { ...app._nodePositions.design };
+      assert.equal(movedDesign.y, startDesign.y + 390);
       const worker = app.workspace.addAgent({ name: "Reader", specialty: "Proof" }).agent;
-      assert.deepEqual(app._nodePositions.design, { x: 72, y: 430 });
+      assert.deepEqual(app._nodePositions.design, movedDesign);
       const { x, y } = app._nodePositions[worker.id];
-      assert.ok(Math.abs(x - 72) >= worker.w || Math.abs(y - 430) >= worker.h);
+      assert.ok(Math.abs(x - movedDesign.x) >= worker.w || Math.abs(y - movedDesign.y) >= worker.h);
     } finally { app.dispose(); }
   });
 
@@ -2180,5 +2201,690 @@ describe("Web workspace interaction regressions", () => {
         restoredApp.dispose();
       }
     } finally { app.dispose(); }
+  });
+});
+
+describe("UAO 0.9.1 — Graph camera, hierarchical layout, persistence, navigation, copy and onboarding", () => {
+  it("converts world<->screen coordinates accurately across pan offsets and zoom levels and supports pointer-anchored zoom", () => {
+    const cases = [
+      { cam: { x: 0, y: 0, zoom: 1 }, pt: { x: 250, y: 120 } },
+      { cam: { x: -420.5, y: -180.25, zoom: 0.5 }, pt: { x: -120, y: 400 } },
+      { cam: { x: 960, y: -320, zoom: 2.25 }, pt: { x: 1120, y: -45 } },
+      { cam: { x: -1500, y: 2400, zoom: 0.25 }, pt: { x: -800, y: 2800 } },
+    ];
+    for (const { cam, pt } of cases) {
+      const screen = worldToScreen(pt.x, pt.y, cam);
+      const back = screenToWorld(screen.x, screen.y, cam);
+      assert.ok(Math.abs(back.x - pt.x) < 1e-6);
+      assert.ok(Math.abs(back.y - pt.y) < 1e-6);
+    }
+
+    // Pointer-anchored zoom keeps the world coordinate under the cursor stationary on screen.
+    const cam0 = { x: -200, y: 150, zoom: 0.8 };
+    const anchorScreen = { x: 340, y: 210 };
+    const worldBefore = screenToWorld(anchorScreen.x, anchorScreen.y, cam0);
+    const cam1 = zoomCameraAtPoint(cam0, 1.75, anchorScreen.x, anchorScreen.y);
+    const screenAfter = worldToScreen(worldBefore.x, worldBefore.y, cam1);
+    assert.ok(Math.abs(screenAfter.x - anchorScreen.x) < 0.05);
+    assert.ok(Math.abs(screenAfter.y - anchorScreen.y) < 0.05);
+
+    // Panning delta scales inversely with zoom.
+    const panned = panCameraByScreenDelta({ x: 100, y: 50, zoom: 2 }, 40, -20);
+    assert.equal(panned.x, 80);
+    assert.equal(panned.y, 60);
+
+    // ViewBox maps 1 world unit = zoom CSS pixels (no inverse shrinking on resize).
+    const vbWide = computeCameraViewBox({ x: 10, y: 20, zoom: 1 }, 1200, 700);
+    const vbNarrow = computeCameraViewBox({ x: 10, y: 20, zoom: 1 }, 600, 700);
+    assert.equal(vbWide.width, 1200);
+    assert.equal(vbNarrow.width, 600);
+    assert.equal(vbWide.x, vbNarrow.x);
+
+    // Fit vs Reset zoom have distinct behavior.
+    const nodes = [
+      { id: "a", w: 208, h: 88 },
+      { id: "b", w: 208, h: 88 },
+    ];
+    const farPositions = { a: { x: -1600, y: -900 }, b: { x: 1400, y: 800 } };
+    const fitCam = computeFitCamera(nodes, farPositions, 1000, 600, { padding: 48 });
+    assert.ok(fitCam.zoom < 1, "Fit view must zoom out to frame distant nodes");
+    for (const n of nodes) {
+      const topLeft = worldToScreen(farPositions[n.id].x, farPositions[n.id].y, fitCam);
+      const botRight = worldToScreen(farPositions[n.id].x + n.w, farPositions[n.id].y + n.h, fitCam);
+      assert.ok(topLeft.x >= -1 && topLeft.y >= -1 && botRight.x <= 1001 && botRight.y <= 601);
+    }
+    const resetCam = computeResetZoomCamera(fitCam, 1000, 600);
+    assert.equal(resetCam.zoom, 1);
+  });
+
+  it("supports unbounded dragging into negative/far world coords across zoom levels, Shift alignment, wheel zoom, background pan, keyboard nav and cancel recovery", () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      const node = doc.getElementById("node-design");
+      const startPos = { ...app._nodePositions.design };
+
+      // Drag at zoom 0.5x into negative world coordinates beyond legacy bounds.
+      app.graphView.setCamera({ x: -100, y: -50, zoom: 0.5 });
+      node.dispatchEvent({ type: "pointerdown", clientX: 200, clientY: 200, pointerId: 3, button: 0 });
+      node.dispatchEvent({ type: "pointermove", clientX: 0, clientY: 50, pointerId: 3 });
+      // At zoom 0.5, -200 screen px = -400 world units, -150 screen px = -300 world units.
+      assert.equal(app._nodePositions.design.x, startPos.x - 400);
+      assert.equal(app._nodePositions.design.y, startPos.y - 300);
+      assert.ok(app._nodePositions.design.x < 0, "must allow negative X coordinates");
+      assert.ok(app._nodePositions.design.y < 0, "must allow negative Y coordinates");
+      assert.ok(doc.body.classList.contains("graph-interacting"));
+      node.dispatchEvent({ type: "pointerup", clientX: 0, clientY: 50, pointerId: 3 });
+      assert.equal(doc.body.classList.contains("graph-interacting"), false);
+
+      // Drag at zoom 2x far past the old 1000x550 boundary.
+      const movedPos = { ...app._nodePositions.design };
+      app.graphView.setCamera({ x: 0, y: 0, zoom: 2 });
+      node.dispatchEvent({ type: "pointerdown", clientX: 100, clientY: 100, pointerId: 4, button: 0 });
+      node.dispatchEvent({ type: "pointermove", clientX: 3100, clientY: 2100, pointerId: 4 });
+      // At zoom 2, +3000 screen px = +1500 world units, +2000 screen px = +1000 world units.
+      assert.equal(app._nodePositions.design.x, movedPos.x + 1500);
+      assert.equal(app._nodePositions.design.y, movedPos.y + 1000);
+      assert.ok(app._nodePositions.design.x > 1000 && app._nodePositions.design.y > 550);
+      node.dispatchEvent({ type: "pointerup", clientX: 3100, clientY: 2100, pointerId: 4 });
+
+      // Pointer cancellation restores origin cleanly and clears interaction lock.
+      const beforeCancel = { ...app._nodePositions.design };
+      node.dispatchEvent({ type: "pointerdown", clientX: 100, clientY: 100, pointerId: 5, button: 0 });
+      node.dispatchEvent({ type: "pointermove", clientX: 260, clientY: 260, pointerId: 5, shiftKey: true });
+      node.dispatchEvent({ type: "pointercancel", clientX: 260, clientY: 260, pointerId: 5 });
+      assert.deepEqual(app._nodePositions.design, beforeCancel);
+      assert.equal(doc.body.classList.contains("graph-interacting"), false);
+
+      // Shift alignment works in negative coordinates too.
+      app._nodePositions.backend = { x: -320, y: -180 };
+      app.graphView.setCamera({ x: -500, y: -300, zoom: 1 });
+      const revNode = doc.getElementById("node-review");
+      const revOrigin = { ...app._nodePositions.review };
+      revNode.dispatchEvent({ type: "pointerdown", clientX: 400, clientY: 400, pointerId: 6, button: 0 });
+      revNode.dispatchEvent({
+        type: "pointermove",
+        clientX: 400 + (-318 - revOrigin.x),
+        clientY: 400 + (-40 - revOrigin.y),
+        pointerId: 6,
+        shiftKey: true,
+      });
+      assert.equal(app._nodePositions.review.x, -320, "Shift should snap in negative world coordinates");
+      revNode.dispatchEvent({ type: "pointerup", pointerId: 6 });
+
+      // Fit view recovers off-screen nodes; Reset zoom restores 100% without destroying camera pan.
+      doc.getElementById("fitView").click();
+      assert.ok(app.graphView.getZoom() < 1);
+      doc.getElementById("zoomReset").click();
+      assert.equal(app.graphView.getZoom(), 1);
+      assert.equal(doc.getElementById("zoomReset").textContent, "100%");
+
+      // Wheel zoom preserves Ctrl+wheel (does not preventDefault) while plain wheel zooms the graph.
+      const svg = doc.getElementById("network");
+      let ctrlPrevented = false;
+      svg.dispatchEvent({
+        type: "wheel",
+        ctrlKey: true,
+        deltaY: -120,
+        clientX: 300,
+        clientY: 200,
+        preventDefault() { ctrlPrevented = true; },
+      });
+      assert.equal(ctrlPrevented, false, "Ctrl+wheel must remain untouched for native browser zoom");
+
+      let plainPrevented = false;
+      const zoomBeforeWheel = app.graphView.getZoom();
+      svg.dispatchEvent({
+        type: "wheel",
+        ctrlKey: false,
+        deltaY: -150,
+        clientX: 300,
+        clientY: 200,
+        preventDefault() { plainPrevented = true; },
+      });
+      assert.equal(plainPrevented, true);
+      assert.ok(app.graphView.getZoom() > zoomBeforeWheel);
+
+      // Keyboard navigation pans/zooms/fits without intercepting Ctrl shortcuts.
+      const camBeforeKey = app.graphView.getCamera();
+      let ctrlPlusPrevented = false;
+      svg.dispatchEvent({
+        type: "keydown",
+        key: "+",
+        ctrlKey: true,
+        preventDefault() { ctrlPlusPrevented = true; },
+      });
+      assert.equal(ctrlPlusPrevented, false);
+
+      svg.dispatchEvent({ type: "keydown", key: "ArrowRight" });
+      assert.ok(app.graphView.getCamera().x > camBeforeKey.x);
+      svg.dispatchEvent({ type: "keydown", key: "0" });
+      assert.equal(app.graphView.getZoom(), 1);
+      svg.dispatchEvent({ type: "keydown", key: "f" });
+      assert.ok(app.graphView.getZoom() <= 1);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("computes deterministic LR and TB hierarchical layouts including example team levels, cycles, multiple parents, disconnected nodes and large graphs without mutating permissions", () => {
+    // Example team exact visual levels (LR default and TB alternative).
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      const lr = app._nodePositions;
+      assert.equal(app._orientation, "lr");
+      assert.ok(lr.orchestrator.x < lr.design.x);
+      assert.equal(lr.design.x, lr.frontend.x);
+      assert.equal(lr.frontend.x, lr.review.x);
+      assert.ok(lr.frontend.x < lr.backend.x);
+      assert.ok(lr.design.y < lr.frontend.y && lr.frontend.y < lr.review.y);
+
+      // Move a node manually in LR, switch to TB, move a node in TB, switch back -> both preserved!
+      app._nodePositions.design = { x: -240, y: -120 };
+      const routesBefore = [...app.policyStore.exportRoutes()].sort();
+      const revBefore = app._snap().policyRevision;
+      const auditBefore = app._snap().auditSnapshot.totalRecorded;
+
+      doc.getElementById("layoutTB").click();
+      assert.equal(app._orientation, "tb");
+      const tb = app._nodePositions;
+      assert.ok(tb.orchestrator.y < tb.design.y);
+      assert.equal(tb.design.y, tb.frontend.y);
+      assert.equal(tb.frontend.y, tb.review.y);
+      assert.ok(tb.frontend.y < tb.backend.y);
+      app._nodePositions.backend = { x: 920, y: 640 };
+
+      doc.getElementById("layoutLR").click();
+      assert.deepEqual(app._nodePositions.design, { x: -240, y: -120 });
+
+      doc.getElementById("layoutTB").click();
+      assert.deepEqual(app._nodePositions.backend, { x: 920, y: 640 });
+
+      // Explicit Auto-arrange resets active orientation only and preserves the other orientation!
+      doc.getElementById("resetLayout").click();
+      assert.notDeepEqual(app._nodePositions.backend, { x: 920, y: 640 });
+      assert.ok(app._nodePositions.frontend.y < app._nodePositions.backend.y);
+
+      doc.getElementById("layoutLR").click();
+      assert.deepEqual(app._nodePositions.design, { x: -240, y: -120 });
+
+      // Changing communication routes never alters hierarchical layout or permissions during auto-arrange.
+      assert.deepEqual([...app.policyStore.exportRoutes()].sort(), routesBefore);
+      assert.equal(app._snap().policyRevision, revBefore);
+      assert.equal(app._snap().auditSnapshot.totalRecorded, auditBefore);
+    } finally {
+      app.dispose();
+    }
+
+    // Cycle handling, multiple parents (DAG), disconnected agents, missing parents, variable dimensions.
+    const complexAgents = [
+      { id: "orchestrator", coreRole: "orchestrator", w: 220, h: 88 },
+      { id: "a", w: 208, h: 88, delegationParentId: "orchestrator" },
+      { id: "b", w: 240, h: 96, delegationParentIds: ["a", "c"] }, // cycle b <-> c & multi-parent
+      { id: "c", w: 208, h: 88, delegationParentId: "b" },
+      { id: "d", w: 260, h: 104, delegationParentIds: ["a", "b"] }, // multi-parent downstream
+      { id: "orphan", w: 208, h: 88, delegationParentId: "removed-agent" },
+      { id: "isolated", w: 208, h: 88, delegationParentIds: [] },
+    ];
+    for (const orientation of ["lr", "tb"]) {
+      const layout = computeHierarchicalLayout(complexAgents, {
+        orientation,
+        useExampleVisualHints: false,
+        fallbackToOrchestrator: false,
+      });
+      assert.equal(Object.keys(layout).length, complexAgents.length);
+      for (const ag of complexAgents) {
+        assert.ok(Number.isFinite(layout[ag.id].x) && Number.isFinite(layout[ag.id].y));
+      }
+      // Verify zero pairwise overlaps across all variable-dimension nodes.
+      for (let i = 0; i < complexAgents.length; i++) {
+        for (let j = i + 1; j < complexAgents.length; j++) {
+          const u = complexAgents[i];
+          const v = complexAgents[j];
+          const pu = layout[u.id];
+          const pv = layout[v.id];
+          const overlaps = !(
+            pu.x + u.w <= pv.x ||
+            pv.x + v.w <= pu.x ||
+            pu.y + u.h <= pv.y ||
+            pv.y + v.h <= pu.y
+          );
+          assert.equal(overlaps, false, `Overlap in ${orientation} between ${u.id} and ${v.id}`);
+        }
+      }
+      // Downstream node d must sit strictly after a along primary axis.
+      if (orientation === "lr") {
+        assert.ok(layout.orchestrator.x < layout.a.x && layout.a.x < layout.d.x);
+      } else {
+        assert.ok(layout.orchestrator.y < layout.a.y && layout.a.y < layout.d.y);
+      }
+    }
+
+    // Large graph (40 nodes) completes deterministically with zero overlaps.
+    const largeAgents = Array.from({ length: 40 }, (_, i) => ({
+      id: i === 0 ? "orchestrator" : `agent-${i}`,
+      coreRole: i === 0 ? "orchestrator" : "worker",
+      w: i === 0 ? 220 : 208,
+      h: 88,
+      delegationParentId: i === 0 ? null : i <= 5 ? "orchestrator" : `agent-${Math.floor((i - 1) / 3)}`,
+    }));
+    const largeLayout = computeHierarchicalLayout(largeAgents, {
+      orientation: "lr",
+      useExampleVisualHints: false,
+    });
+    assert.equal(Object.keys(largeLayout).length, 40);
+    for (let i = 0; i < largeAgents.length; i++) {
+      for (let j = i + 1; j < largeAgents.length; j++) {
+        const u = largeAgents[i];
+        const v = largeAgents[j];
+        const pu = largeLayout[u.id];
+        const pv = largeLayout[v.id];
+        const overlaps = !(
+          pu.x + u.w <= pv.x ||
+          pv.x + v.w <= pu.x ||
+          pu.y + u.h <= pv.y ||
+          pv.y + v.h <= pu.y
+        );
+        assert.equal(overlaps, false, `Large graph overlap between ${u.id} and ${v.id}`);
+      }
+    }
+  });
+
+  it("preserves legacy 0.9.0 v1 workspaces without clamping and persists negative positions, orientation, camera and independent layouts", () => {
+    const legacyV1 = JSON.stringify({
+      format: "uao-workspace",
+      version: 1,
+      preset: "example",
+      guideHidden: true,
+      zoom: 1.15,
+      agents: [
+        { id: "orchestrator", name: "Orchestrator", role: "Main agent · routing & policy", icon: "hub", contextWriteAllowed: true, x: 390, y: 32 },
+        { id: "design", name: "Designer", role: "UI specification", icon: "design", contextWriteAllowed: true, x: 72, y: 230 },
+        { id: "frontend", name: "Frontend", role: "Interface implementation", icon: "code", contextWriteAllowed: true, x: 396, y: 230 },
+        { id: "backend", name: "Backend", role: "API implementation", icon: "database", contextWriteAllowed: true, x: 720, y: 230 },
+        { id: "review", name: "Bug reviewer", role: "QA · read-only context", icon: "check", contextWriteAllowed: false, x: 396, y: 430 },
+      ],
+      routes: [
+        "orchestrator->design", "design->orchestrator",
+        "orchestrator->frontend", "frontend->orchestrator",
+        "orchestrator->backend", "backend->orchestrator",
+        "orchestrator->review", "review->orchestrator",
+      ],
+      contexts: [],
+    });
+
+    const decodedLegacy = decodeWorkspace(legacyV1);
+    assert.deepEqual(decodedLegacy.positions.orchestrator, { x: 390, y: 32 });
+    assert.deepEqual(decodedLegacy.positions.design, { x: 72, y: 230 });
+    assert.equal(decodedLegacy.zoom, 1.15);
+    assert.equal(decodedLegacy.guideHidden, true);
+
+    // Round-trip negative coords, orientation, camera pan/zoom, and independent layouts.
+    const host = {
+      localStorage: new MemoryStorage(),
+      navigator: { locks: { request: async (_, write) => write() } },
+      crypto: globalThis.crypto,
+    };
+    const app1 = new BrowserWorkbenchApp({ root: createDashboardDocument(), browser: host, reducedMotion: () => true });
+    try {
+      app1._nodePositions.design = { x: -380, y: -210 };
+      app1.setLayoutOrientation("tb");
+      app1._nodePositions.backend = { x: 1420, y: 980 };
+      app1.graphView.setCamera({ x: -125.5, y: 240.25, zoom: 0.75 }, { persist: true });
+      app1._save();
+
+      const app2 = new BrowserWorkbenchApp({ root: createDashboardDocument(), browser: host, reducedMotion: () => true });
+      try {
+        assert.equal(app2._orientation, "tb");
+        assert.deepEqual(app2._nodePositions.backend, { x: 1420, y: 980 });
+        assert.equal(app2.graphView.getCamera().x, -125.5);
+        assert.equal(app2.graphView.getCamera().y, 240.25);
+        assert.equal(app2.graphView.getZoom(), 0.75);
+
+        app2.setLayoutOrientation("lr");
+        assert.deepEqual(app2._nodePositions.design, { x: -380, y: -210 });
+      } finally {
+        app2.dispose();
+      }
+    } finally {
+      app1.dispose();
+    }
+  });
+
+  it("fans out connection ports cleanly and keeps endpoints attached in negative/unbounded coordinates", () => {
+    const agents = [
+      { id: "orchestrator", w: 220, h: 88, x: -400, y: -100 },
+      { id: "design", w: 208, h: 88, x: -76, y: -228 },
+      { id: "frontend", w: 208, h: 88, x: -76, y: -100 },
+      { id: "review", w: 208, h: 88, x: -76, y: 28 },
+    ];
+    const positions = Object.fromEntries(agents.map((a) => [a.id, { x: a.x, y: a.y }]));
+    const conns = [
+      { id: "od", agentA: "orchestrator", agentB: "design", aToB: true, bToA: true, bidirectional: true, peer: false, label: "" },
+      { id: "of", agentA: "orchestrator", agentB: "frontend", aToB: true, bToA: true, bidirectional: true, peer: false, label: "" },
+      { id: "or", agentA: "orchestrator", agentB: "review", aToB: true, bToA: true, bidirectional: true, peer: false, label: "" },
+    ];
+    const geoms = computeAllConnectionGeometries(conns, positions, agents);
+    const startYs = conns.map((c) => geoms.get(c.id).points[0].y);
+    assert.equal(new Set(startYs).size, 3, "Ports leaving Orchestrator must fan out cleanly");
+    for (const c of conns) {
+      const pts = geoms.get(c.id).points;
+      assert.ok(pts[0].x >= -180 && pts[0].x <= -175, "Start endpoint attached to Orchestrator right edge");
+      assert.ok(pts.at(-1).x >= -80 && pts.at(-1).x <= -75, "End endpoint attached to target left edge");
+    }
+  });
+
+  it("provides brand home navigation, actionable footer audit link, Copy result across views, completed guide state, and zero UI audit inflation", async () => {
+    const doc = createDashboardDocument();
+    let clipboardText = null;
+    let clipboardShouldFail = false;
+    const app = new BrowserWorkbenchApp({ root: doc, providerDelayMs: 0, reducedMotion: () => true });
+    doc.defaultView = {
+      navigator: {
+        clipboard: {
+          writeText: async (txt) => {
+            if (clipboardShouldFail) throw new Error("denied");
+            clipboardText = txt;
+          },
+        },
+      },
+      confirm: () => true,
+    };
+    try {
+      // Create and run a task to produce a result.
+      doc.getElementById("wbTaskDescription").value = "Verify copy result flow";
+      await app._handleCreateTask(true);
+      const taskView = app._snap().tasks[0];
+      const expectedOutput = taskView.result.output;
+      assert.equal(typeof expectedOutput, "string");
+
+      // Record audit count after real task execution; all subsequent UI operations must add 0 audit entries.
+      const auditAfterTask = app._snap().auditSnapshot.totalRecorded;
+
+      // 1. Copy result from result notification banner.
+      const bannerCopy = doc.getElementById("feedbackCopyResult");
+      assert.ok(bannerCopy, "Result notification should include Copy result action");
+      bannerCopy.click();
+      await Promise.resolve();
+      assert.equal(clipboardText, expectedOutput);
+
+      // 2. Copy result from completed task card without modifying task state.
+      clipboardText = null;
+      const cardCopy = doc.getElementById("copy-" + taskView.task.id);
+      assert.ok(cardCopy, "Completed task card should include Copy result button");
+      cardCopy.click();
+      await Promise.resolve();
+      assert.equal(clipboardText, expectedOutput);
+      assert.equal(app._snap().tasks.length, 1);
+
+      // 3. Copy result from agent inspector latest result view.
+      clipboardText = null;
+      app.select("agent", taskView.task.assignedAgentId);
+      const agentCopy = doc.getElementById("agentCopyResult");
+      assert.ok(agentCopy, "Agent inspector should expose Copy result for its latest succeeded task");
+      agentCopy.click();
+      await Promise.resolve();
+      assert.equal(clipboardText, expectedOutput);
+
+      // 4. Graceful clipboard failure opens inspector manual-copy fallback without mutating task state.
+      clipboardShouldFail = true;
+      await app._copyTaskOutput(taskView.task.id, expectedOutput);
+      const fallbackArea = doc.getElementById("inspector").querySelector("textarea");
+      assert.ok(fallbackArea && fallbackArea.value === expectedOutput);
+      assert.match(doc.getElementById("wbFeedback").textContent, /Clipboard unavailable/);
+
+      // 5. UAO brand home button returns to Graph without discarding drafts, tasks, or custom coordinates.
+      doc.getElementById("wbTaskDescription").value = "Unsent draft";
+      app._nodePositions.design = { x: -200, y: -150 };
+      app.setNetworkTab("matrix");
+      doc.getElementById("brandHomeBtn").click();
+      assert.equal(app._activeNetworkTab, "graph");
+      assert.equal(doc.getElementById("wbTaskDescription").value, "Unsent draft");
+      assert.equal(app._snap().tasks.length, 1);
+      assert.deepEqual(app._nodePositions.design, { x: -200, y: -150 });
+
+      // 6. Actionable footer audit button opens Efficiency -> Permission audit log with zero new audit decisions.
+      const footerAuditBtn = doc.getElementById("footerAuditBtn");
+      assert.ok(footerAuditBtn, "Footer must render interactive audit decision counter button");
+      assert.match(footerAuditBtn.textContent, new RegExp(`${auditAfterTask} audit decisions`));
+      footerAuditBtn.click();
+      assert.equal(app._activeWorkbenchTab, "efficiency");
+      assert.equal(doc.getElementById("wbAuditDetails").open, true);
+
+      // 7. Orientation switch, auto-arrange, panning, zooming, and panel navigation must NOT append audit decisions.
+      doc.getElementById("layoutTB").click();
+      doc.getElementById("resetLayout").click();
+      doc.getElementById("layoutLR").click();
+      doc.getElementById("fitView").click();
+      doc.getElementById("zoomReset").click();
+      app.graphView.panByScreenDelta(80, -40);
+      assert.equal(app._snap().auditSnapshot.totalRecorded, auditAfterTask);
+
+      // 8. Completed onboarding state shows unambiguous compact state without "Next (6/6)".
+      app._tour = {
+        kind: "example",
+        hidden: false,
+        flags: { agentSelected: true, resultViewed: true, routeApplied: true, contextDuplicate: true },
+        prevDone: [true, true, true, true, false],
+        expanded: 4,
+      };
+      app._renderGuide(app._snap());
+      const guideText = doc.getElementById("uaoGuide").textContent;
+      assert.match(guideText, /5 of 5 done · Complete/);
+      assert.doesNotMatch(guideText, /Next \(6\/6\)/);
+      assert.ok(doc.getElementById("guideEfficiencyBtn"), "Completed guide must keep Efficiency accessible");
+      assert.equal(doc.getElementById("guideDetail").hidden, true, "Completed guide starts compact");
+      // Clicking step 5 lets user review it cleanly without implying another required step.
+      doc.getElementById("guideStep5").click();
+      assert.equal(doc.getElementById("guideDetail").hidden, false);
+      assert.doesNotMatch(doc.getElementById("guideDetail").textContent, /Next \(6\/6\)/);
+      assert.match(doc.getElementById("guideDetail").textContent, /Completed/);
+      // Hiding and reopening guide works cleanly.
+      doc.getElementById("guideCloseBtn").click();
+      assert.ok(doc.getElementById("uaoGuide").classList.contains("hidden"));
+      doc.getElementById("guideToggle").click();
+      assert.equal(doc.getElementById("uaoGuide").classList.contains("hidden"), false);
+      // Still zero audit inflation!
+      assert.equal(app._snap().auditSnapshot.totalRecorded, auditAfterTask);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("highlights incoming, outgoing and bidirectional connections on hover, focus and selection without mutating permissions, storage or audit", () => {
+    const storage = new MemoryStorage();
+    let setItemCalls = 0;
+    const origSetItem = storage.setItem.bind(storage);
+    storage.setItem = (k, v) => {
+      setItemCalls += 1;
+      return origSetItem(k, v);
+    };
+    const host = {
+      localStorage: storage,
+      navigator: { locks: { request: async (_, write) => write() } },
+      crypto: globalThis.crypto,
+    };
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({ root: doc, browser: host, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      const edge = (id) => doc.getElementById("line-" + id);
+      const node = (id) => doc.getElementById("node-" + id);
+      const legendRel = doc.getElementById("legendRelKey");
+
+      // Neutral state by default (no hover, focus, or selection).
+      assert.equal(app.graphView.getActiveHighlightAgentId(), null);
+      assert.equal(edge("df").classList.contains("rel-outgoing"), false);
+      assert.equal(edge("bf").classList.contains("dimmed"), false);
+      assert.equal(node("backend").classList.contains("dimmed"), false);
+      assert.equal(legendRel.classList.contains("hidden"), true);
+
+      const auditBefore = app._snap().auditSnapshot.totalRecorded;
+      const writesBefore = setItemCalls;
+      const routesBefore = [...app.policyStore.exportRoutes()].sort();
+
+      // 1. Hover Designer -> outgoing df (green), bidirectional od/rd (purple), unrelated edges/backend dimmed.
+      node("design").dispatchEvent({ type: "pointerenter" });
+      assert.equal(app.graphView.getActiveHighlightAgentId(), "design");
+      assert.equal(edge("df").classList.contains("rel-outgoing"), true);
+      assert.equal(edge("df").getAttribute("data-relation"), "outgoing");
+      assert.equal(edge("od").classList.contains("rel-bidirectional"), true);
+      assert.equal(edge("rd").classList.contains("rel-bidirectional"), true);
+      assert.equal(edge("bf").classList.contains("dimmed"), true);
+      assert.equal(edge("ob").classList.contains("dimmed"), true);
+      assert.equal(node("design").classList.contains("focus-subject"), true);
+      assert.equal(node("frontend").classList.contains("related"), true);
+      assert.equal(node("orchestrator").classList.contains("related"), true);
+      assert.equal(node("review").classList.contains("related"), true);
+      assert.equal(node("backend").classList.contains("dimmed"), true);
+      assert.equal(legendRel.classList.contains("hidden"), false);
+
+      // Leave Designer -> neutral restored cleanly.
+      node("design").dispatchEvent({ type: "pointerleave" });
+      assert.equal(app.graphView.getActiveHighlightAgentId(), null);
+      assert.equal(edge("df").classList.contains("rel-outgoing"), false);
+      assert.equal(edge("bf").classList.contains("dimmed"), false);
+      assert.equal(node("backend").classList.contains("dimmed"), false);
+      assert.equal(legendRel.classList.contains("hidden"), true);
+
+      // 2. Select Frontend -> incoming df & bf (blue), bidirectional of & rf (purple).
+      app.select("agent", "frontend");
+      assert.equal(edge("df").classList.contains("rel-incoming"), true);
+      assert.equal(edge("bf").classList.contains("rel-incoming"), true);
+      assert.equal(edge("of").classList.contains("rel-bidirectional"), true);
+      assert.equal(edge("rf").classList.contains("rel-bidirectional"), true);
+      assert.equal(edge("od").classList.contains("dimmed"), true);
+      assert.equal(edge("rb").classList.contains("dimmed"), true);
+
+      // Temporary hover on Backend previews Backend without destroying Frontend selection.
+      node("backend").dispatchEvent({ type: "pointerenter" });
+      assert.equal(app._selection.id, "frontend");
+      assert.equal(edge("bf").classList.contains("rel-outgoing"), true);
+      assert.equal(edge("ob").classList.contains("rel-bidirectional"), true);
+      assert.equal(edge("df").classList.contains("dimmed"), true);
+      assert.equal(node("design").classList.contains("dimmed"), true);
+
+      // Ending hover restores selected Frontend's highlighting.
+      node("backend").dispatchEvent({ type: "pointerleave" });
+      assert.equal(app.graphView.getActiveHighlightAgentId(), "frontend");
+      assert.equal(edge("df").classList.contains("rel-incoming"), true);
+      assert.equal(edge("bf").classList.contains("rel-incoming"), true);
+
+      // 3. Keyboard focusin temporarily previews Designer, focusout restores Frontend selection.
+      node("design").dispatchEvent({ type: "focusin" });
+      assert.equal(app.graphView.getActiveHighlightAgentId(), "design");
+      assert.equal(edge("df").classList.contains("rel-outgoing"), true);
+      node("design").dispatchEvent({ type: "focusout" });
+      assert.equal(app.graphView.getActiveHighlightAgentId(), "frontend");
+      assert.equal(edge("df").classList.contains("rel-incoming"), true);
+
+      // 4. Clearing selection restores neutral state.
+      app._dismissInspector(false);
+      assert.equal(app.graphView.getActiveHighlightAgentId(), null);
+      assert.equal(edge("df").classList.contains("rel-incoming"), false);
+      assert.equal(edge("od").classList.contains("dimmed"), false);
+      assert.equal(legendRel.classList.contains("hidden"), true);
+
+      // Zero mutations, zero storage writes, zero audit entries from highlighting interactions!
+      assert.equal(setItemCalls, writesBefore);
+      assert.equal(app._snap().auditSnapshot.totalRecorded, auditBefore);
+      assert.deepEqual([...app.policyStore.exportRoutes()].sort(), routesBefore);
+
+      // 5. Highlighting works identically across TB orientation and manual repositioning (never inferred from coordinates).
+      app.setLayoutOrientation("tb");
+      app._nodePositions.design = { x: 950, y: 120 };
+      app._nodePositions.frontend = { x: -120, y: 500 };
+      app.graphView.setNodePositions(app._nodePositions);
+      app._renderGraph(app._snap());
+      node("design").dispatchEvent({ type: "pointerenter" });
+      assert.equal(edge("df").classList.contains("rel-outgoing"), true);
+      node("design").dispatchEvent({ type: "pointerleave" });
+
+      // 6. Changing directed permissions immediately updates highlight semantics.
+      app.policyStore.stageRoute("design", "frontend", false);
+      app.policyStore.stageRoute("frontend", "design", true);
+      app.applyPolicyChanges();
+      node("design").dispatchEvent({ type: "pointerenter" });
+      assert.equal(edge("df").classList.contains("rel-incoming"), true);
+      assert.equal(edge("df").classList.contains("rel-outgoing"), false);
+      node("design").dispatchEvent({ type: "pointerleave" });
+
+      // 7. Removing an agent while hovered/selected cleanly clears highlighting and leaves no dimmed remnants.
+      const added = app.workspace.addAgent({ name: "Temp Analyst", specialty: "Review" }).agent;
+      app.select("agent", added.id);
+      node(added.id).dispatchEvent({ type: "pointerenter" });
+      assert.equal(app.graphView.getActiveHighlightAgentId(), added.id);
+      app.workspace.removeAgent(added.id);
+      assert.equal(app.graphView.getActiveHighlightAgentId(), null);
+      assert.equal(node("orchestrator").classList.contains("dimmed"), false);
+      assert.equal(edge("od").classList.contains("dimmed"), false);
+
+      // 8. Active-only filter keeps inactive edges hidden even while hovering an agent.
+      doc.getElementById("activeOnly").click();
+      node("design").dispatchEvent({ type: "pointerenter" });
+      assert.equal(edge("df").classList.contains("hidden"), true);
+      node("design").dispatchEvent({ type: "pointerleave" });
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("preserves legacy 0.9.0 saved layouts without overwriting them while supporting orientation switching, auto-arrange and agent addition", () => {
+    const legacyRaw = JSON.stringify({
+      format: "uao-workspace",
+      version: 1,
+      preset: "example",
+      guideHidden: false,
+      zoom: 1,
+      agents: [
+        { id: "orchestrator", name: "Orchestrator", role: "Main agent · routing & policy", icon: "hub", contextWriteAllowed: true, x: 390, y: 32 },
+        { id: "design", name: "Designer", role: "UI specification", icon: "design", contextWriteAllowed: true, x: 72, y: 230 },
+        { id: "frontend", name: "Frontend", role: "Interface implementation", icon: "code", contextWriteAllowed: true, x: 396, y: 230 },
+        { id: "backend", name: "Backend", role: "API implementation", icon: "database", contextWriteAllowed: true, x: 720, y: 230 },
+        { id: "review", name: "Bug reviewer", role: "QA · read-only context", icon: "check", contextWriteAllowed: false, x: 396, y: 430 },
+      ],
+      routes: [
+        "orchestrator->design", "design->orchestrator",
+        "orchestrator->frontend", "frontend->orchestrator",
+        "orchestrator->backend", "backend->orchestrator",
+        "orchestrator->review", "review->orchestrator",
+      ],
+      contexts: [],
+    });
+
+    const storage = new MemoryStorage();
+    storage.setItem("uao.public.workspace", "11111111-1111-4111-8111-111111111111\n" + legacyRaw);
+    const host = {
+      localStorage: storage,
+      navigator: { locks: { request: async (_, write) => write() } },
+      crypto: globalThis.crypto,
+    };
+
+    const app = new BrowserWorkbenchApp({ root: createDashboardDocument(), browser: host, reducedMotion: () => true });
+    try {
+      // Legacy workspace loads safely with default L->R selected while preserving exact legacy coordinates.
+      assert.equal(app._orientation, "lr");
+      assert.deepEqual(app._nodePositions.orchestrator, { x: 390, y: 32 });
+      assert.deepEqual(app._nodePositions.design, { x: 72, y: 230 });
+
+      // Adding a new agent does NOT move any existing manually/legacy positioned agent.
+      const added = app.workspace.addAgent({ name: "Extra Worker", specialty: "Testing" }).agent;
+      assert.deepEqual(app._nodePositions.orchestrator, { x: 390, y: 32 });
+      assert.deepEqual(app._nodePositions.design, { x: 72, y: 230 });
+      assert.ok(app._nodePositions[added.id]);
+
+      // Switching to T->B computes vertical hierarchy while preserving LR positions independently.
+      app.setLayoutOrientation("tb");
+      assert.ok(app._nodePositions.orchestrator.y < app._nodePositions.design.y);
+      app.setLayoutOrientation("lr");
+      assert.deepEqual(app._nodePositions.orchestrator, { x: 390, y: 32 });
+
+      // Explicit Auto-arrange applies true L->R hierarchy (Orchestrator leftmost).
+      app.autoArrangeLayout();
+      assert.ok(app._nodePositions.orchestrator.x < app._nodePositions.design.x);
+      assert.ok(app._nodePositions.frontend.x < app._nodePositions.backend.x);
+    } finally {
+      app.dispose();
+    }
   });
 });

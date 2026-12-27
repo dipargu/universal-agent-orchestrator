@@ -17,9 +17,17 @@ import { MatrixView } from "./matrix-view.js";
 import { ActivityView } from "./activity-view.js";
 import { checkContextAddition, decodeWorkspace, encodeWorkspace } from "./workspace-file.js";
 import { WorkspaceStorage } from "./workspace-storage.js";
-import { mountWorkspaceLayout, appendResultCopy } from "./workspace-layout.js";
+import { mountWorkspaceLayout, appendResultCopy, copyTextToClipboard } from "./workspace-layout.js";
 import { workspaceMenu } from "./workspace-menu.js";
-import { availablePosition, isDefaultLayout } from "./geometry.js";
+import { availablePosition } from "./geometry.js";
+import {
+  computeFitCamera,
+  computeHierarchicalLayout,
+  DEFAULT_ORIENTATION,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  VALID_ORIENTATIONS,
+} from "./graph-layout.js";
 
 function formatDurationMs(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "Unknown";
@@ -37,12 +45,8 @@ function addFact(doc, dl, label, value, valueClass = "") {
   dl.appendChild(row);
 }
 
-function buildDefaultPositions(agents) {
-  const map = {};
-  for (const ag of agents) {
-    map[ag.id] = { x: ag.x, y: ag.y };
-  }
-  return map;
+function buildDefaultPositions(agents, orientation = DEFAULT_ORIENTATION) {
+  return computeHierarchicalLayout(agents, { orientation });
 }
 
 const STATUS_LABEL = {
@@ -165,29 +169,107 @@ export class BrowserWorkbenchApp {
     this.workspace = restored?.engine ?? new BrowserWorkspaceEngine(this._engineOptions);
     this._tour.hidden = restored?.guideHidden ?? false;
     this._zoom = restored?.zoom ?? 1;
+    this._orientation = restored?.orientation ?? DEFAULT_ORIENTATION;
+    this._restoredCamera = restored?.camera ?? null;
+    this._initialized = false;
 
     const initialSnap = this.workspace.getSnapshot();
     this._snapshot = initialSnap;
-    this._nodePositions = restored?.positions ?? buildDefaultPositions(initialSnap.agents);
+    this._layoutsByOrientation = this._initOrientationLayouts(
+      initialSnap.agents,
+      restored?.layouts,
+      restored?.positions,
+      this._orientation
+    );
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
     this._bindWorkspace(initialSnap);
     this._configureHeaderAndChrome();
     this._buildWorkbenchDeck();
     if (this._doc.defaultView) {
       this._layout = mountWorkspaceLayout(this._doc, this._refs, this._wbTabBtns, this._guideToggleBtn, restore => {
-        this._selection = { type: "none" };
-        const snap = this._snap();
-        this._renderGraph(snap);
-        this._renderWorkbench(snap);
-        this._layout.hideInspector(restore);
-        this._renderGuide(snap);
+        this._dismissInspector(restore);
       });
     }
     this._initViews(options, initialSnap);
     this._bindControls();
 
-    this._zoom = this.graphView.setZoom(this._zoom);
+    this._applyInitialCamera(initialSnap, Boolean(restored));
+    this._syncOrientationControls();
     this._syncZoomLabel();
     this._renderAll(initialSnap);
+    this._initialized = true;
+  }
+
+  _initOrientationLayouts(agents, restoredLayouts, restoredPositions, activeOrientation) {
+    const map = {};
+    if (restoredLayouts && typeof restoredLayouts === "object") {
+      for (const orient of VALID_ORIENTATIONS) {
+        if (restoredLayouts[orient]) {
+          map[orient] = Object.fromEntries(
+            Object.entries(restoredLayouts[orient]).map(([id, p]) => [id, { x: p.x, y: p.y }])
+          );
+        }
+      }
+    }
+    if (restoredPositions) {
+      map[activeOrientation] = {
+        ...(map[activeOrientation] || {}),
+        ...Object.fromEntries(
+          Object.entries(restoredPositions).map(([id, p]) => [id, { x: p.x, y: p.y }])
+        ),
+      };
+    }
+    if (!map[activeOrientation]) {
+      map[activeOrientation] = buildDefaultPositions(agents, activeOrientation);
+    } else {
+      for (const ag of agents) {
+        if (!map[activeOrientation][ag.id]) {
+          map[activeOrientation][ag.id] = availablePosition(
+            ag,
+            map[activeOrientation],
+            agents,
+            activeOrientation
+          );
+        }
+      }
+    }
+    return map;
+  }
+
+  _applyInitialCamera(snap, hasRestoredRecord) {
+    if (this._restoredCamera) {
+      this.graphView.setCamera(this._restoredCamera, { notify: false });
+      this._zoom = this.graphView.getZoom();
+      this._restoredCamera = null;
+      return;
+    }
+    const vp = this.graphView._measureViewport();
+    const fit = computeFitCamera(snap.agents, this._nodePositions, vp.width, vp.height, {
+      maxFitZoom: 1,
+    });
+    if (hasRestoredRecord && this._zoom !== 1) {
+      const visibleW = vp.width / this._zoom;
+      const visibleH = vp.height / this._zoom;
+      const centerX = fit.x + (vp.width / fit.zoom) / 2;
+      const centerY = fit.y + (vp.height / fit.zoom) / 2;
+      this.graphView.setCamera(
+        { x: centerX - visibleW / 2, y: centerY - visibleH / 2, zoom: this._zoom },
+        { notify: false }
+      );
+      this._zoom = this.graphView.getZoom();
+      return;
+    }
+    this.graphView.setCamera(fit, { notify: false });
+    this._zoom = this.graphView.getZoom();
+  }
+
+  _dismissInspector(restore = false) {
+    this._selection = { type: "none" };
+    const snap = this._snap();
+    this._renderGraph(snap);
+    this._renderWorkbench(snap);
+    this._layout?.hideInspector(restore);
+    this._renderGuide(snap);
   }
 
   // Reuse the latest engine-pushed snapshot so pure UI renders do not trigger
@@ -218,6 +300,7 @@ export class BrowserWorkbenchApp {
     return {
       mainEl: this._root.querySelector("main"),
       workspaceEl: this._root.querySelector(".workspace"),
+      brandHomeBtn: this._byId("brandHomeBtn"),
       workspaceLabel: this._byId("workspaceLabel"),
       modeIndicator: this._byId("modeIndicator"),
       modeDot: this._byId("modeDot"),
@@ -231,9 +314,13 @@ export class BrowserWorkbenchApp {
       playBtn: this._byId("play"),
       activeOnlyInput: this._byId("activeOnly"),
       recentOnlyInput: this._byId("recentOnly"),
+      orientationControlsEl: this._byId("orientationControls"),
+      layoutLRBtn: this._byId("layoutLR"),
+      layoutTBBtn: this._byId("layoutTB"),
       zoomOutBtn: this._byId("zoomOut"),
       zoomInBtn: this._byId("zoomIn"),
       zoomResetBtn: this._byId("zoomReset"),
+      fitViewBtn: this._byId("fitView"),
       resetLayoutBtn: this._byId("resetLayout"),
       graphTab: this._byId("graphTab"),
       matrixTab: this._byId("matrixTab"),
@@ -272,9 +359,12 @@ export class BrowserWorkbenchApp {
       "Clear the team to the Orchestrator only and build your own agents and tasks";
 
     this._refs.editConnectionsBtn.title = "";
-    this._refs.resetLayoutBtn.textContent = "Arrange";
-    this._refs.resetLayoutBtn.title = "Restore default agent positions";
-    this._refs.resetLayoutBtn.setAttribute("aria-label", "Arrange agents at default positions");
+    this._refs.orientationControlsEl?.classList.remove("hidden");
+    this._refs.fitViewBtn?.classList.remove("hidden");
+    this._refs.resetLayoutBtn.classList.remove("hidden");
+    this._refs.resetLayoutBtn.textContent = "Auto-arrange";
+    this._refs.resetLayoutBtn.title = "Auto-arrange agents in the current layout orientation";
+    this._refs.resetLayoutBtn.setAttribute("aria-label", "Auto-arrange agents in current orientation");
     this._guideToggleBtn = createEl(this._doc, "button", "toggle-btn", "Guide");
     this._guideToggleBtn.type = "button";
     this._guideToggleBtn.id = "guideToggle";
@@ -624,11 +714,23 @@ export class BrowserWorkbenchApp {
       nodesLayerEl: this._refs.nodesLayerEl,
       agents: initialSnap.agents,
       nodePositions: this._nodePositions,
+      camera: this._restoredCamera || { x: 0, y: 0, zoom: this._zoom },
       onSelectAgent: (id) => this.select("agent", id),
       onSelectConnection: (id) => this.select("connection", id),
+      onBackgroundClick: () => {
+        if (this._layout?.inspecting) this._dismissInspector(false);
+      },
+      onCameraChange: (cam) => {
+        this._zoom = cam.zoom;
+        this._syncZoomLabel();
+      },
+      onCameraChangeEnd: () => {
+        if (this._initialized) this._save();
+      },
       onNodeMoveEnd: () => this._save(),
       onNodeMove: (agentId, pos) => {
         this._nodePositions[agentId] = pos;
+        this._layoutsByOrientation[this._orientation] = this._nodePositions;
         this._renderGraph(this._snap());
         this.animator.refreshGeometry();
       },
@@ -726,8 +828,15 @@ export class BrowserWorkbenchApp {
       }
     });
 
+    this._refs.brandHomeBtn?.addEventListener("click", () => {
+      this.returnToGraphWorkspace();
+    });
+
     this._refs.graphTab.addEventListener("click", () => this.setNetworkTab("graph"));
     this._refs.matrixTab.addEventListener("click", () => this.setNetworkTab("matrix"));
+
+    this._refs.layoutLRBtn?.addEventListener("click", () => this.setLayoutOrientation("lr"));
+    this._refs.layoutTBBtn?.addEventListener("click", () => this.setLayoutOrientation("tb"));
 
     this._refs.activeOnlyInput.addEventListener("change", () => {
       this._filterMode = this._refs.activeOnlyInput.checked ? "active" : "all";
@@ -754,20 +863,19 @@ export class BrowserWorkbenchApp {
     });
 
     this._refs.zoomResetBtn.addEventListener("click", () => {
-      this._zoom = this.graphView.fitToView();
+      this._zoom = this.graphView.resetZoom();
+      this._syncZoomLabel();
+      this._save();
+    });
+
+    this._refs.fitViewBtn?.addEventListener("click", () => {
+      this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
       this._syncZoomLabel();
       this._save();
     });
 
     this._refs.resetLayoutBtn.addEventListener("click", () => {
-      if (this._doc.defaultView && !this._doc.defaultView.confirm("Replace your manual positions with the default layout?")) return;
-      const snap = this._snap();
-      this._nodePositions = buildDefaultPositions(snap.agents);
-      this.graphView.setNodePositions(this._nodePositions);
-      this._renderGraph(snap);
-      this.animator.refreshGeometry();
-      this._syncLayoutResetButton(snap);
-      this._save(snap);
+      this.autoArrangeLayout();
     });
   }
 
@@ -850,7 +958,7 @@ export class BrowserWorkbenchApp {
       "Browser workspace / " + operation + (res.denied ? " / permission denied" : " / request rejected"));
   }
 
-  // Optional `action` ({ label, run }) renders a button next to the message.
+  // Optional `action` ({ label, run, id? } or array of actions) renders buttons next to the message.
   _setFeedback(text, tone = "info", action = null, diagnostic = "") {
     this._feedback = { text: text || "", tone };
     if (!this._feedbackEl) return;
@@ -870,18 +978,39 @@ export class BrowserWorkbenchApp {
         createEl(this._doc, "code", "", diagnostic));
       this._feedbackEl.appendChild(details);
     }
-    if (action) {
-      const btn = createEl(this._doc, "button", "wb-feedback-action", action.label);
-      btn.id = "feedbackAction";
+    const actions = Array.isArray(action) ? action : action ? [action] : [];
+    actions.forEach((item, index) => {
+      if (!item) return;
+      const btn = createEl(this._doc, "button", "wb-feedback-action", item.label);
+      btn.id = item.id || (index === 0 ? "feedbackAction" : `feedbackAction${index}`);
       btn.type = "button";
-      btn.addEventListener("click", action.run);
+      btn.addEventListener("click", item.run);
       this._feedbackEl.appendChild(btn);
-    }
+    });
     const close = createEl(this._doc, "button", "btn-quiet wb-feedback-close", "Dismiss");
     close.type = "button";
     close.addEventListener("click", () => this._setFeedback(""));
     this._feedbackEl.appendChild(close);
     if (tone === "bad") this._feedbackEl.scrollIntoView?.({ block: "nearest", behavior: "instant" });
+  }
+
+  async _copyTaskOutput(taskId, output) {
+    const ok = await copyTextToClipboard(this._doc, output);
+    if (ok) {
+      this._setFeedback("Result copied to clipboard.", "good", {
+        label: "View result",
+        run: () => this._openTaskResult(taskId),
+      });
+      return true;
+    }
+    this._setFeedback(
+      "Clipboard unavailable. Result opened in the Inspector for manual copying.",
+      "warn",
+      { label: "View result", run: () => this._openTaskResult(taskId) }
+    );
+    this._openTaskResult(taskId, { keepTab: true });
+    this._taskResultCopyControl?.showManualFallback();
+    return false;
   }
 
   _enqueueTransit(transit) {
@@ -912,12 +1041,20 @@ export class BrowserWorkbenchApp {
 
   _syncAgentsToViews(snap) {
     const activeIds = snap.agents.map((a) => a.id);
-    // Preserve moved positions for surviving agents, seed default positions for new ones.
-    const nextPositions = Object.fromEntries(activeIds.map(id => [id, this._nodePositions[id]]));
-    for (const ag of snap.agents) {
-      nextPositions[ag.id] ??= availablePosition(ag, nextPositions, snap.agents);
+    // Preserve moved positions for surviving agents across orientations; seed free world slots for new ones.
+    for (const orient of VALID_ORIENTATIONS) {
+      const prev = this._layoutsByOrientation[orient];
+      if (!prev && orient !== this._orientation) continue;
+      const next = {};
+      for (const id of activeIds) {
+        if (prev?.[id]) next[id] = prev[id];
+      }
+      for (const ag of snap.agents) {
+        next[ag.id] ??= availablePosition(ag, next, snap.agents, orient);
+      }
+      this._layoutsByOrientation[orient] = next;
     }
-    this._nodePositions = nextPositions;
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
 
     this.policyStore.syncAgents(activeIds, snap.directedRoutes);
     this.graphView.setAgents(snap.agents, this._nodePositions);
@@ -932,6 +1069,61 @@ export class BrowserWorkbenchApp {
       this._selection = { type: "none" };
       this._layout?.hideInspector();
     }
+  }
+
+  returnToGraphWorkspace() {
+    this.setNetworkTab("graph");
+  }
+
+  openAuditLog() {
+    this._activeWorkbenchTab = "efficiency";
+    this._effOpen.audit = true;
+    this._layout?.showPanel("efficiency");
+    const snap = this._snap();
+    this._maybeMarkEfficiencyReviewed(snap);
+    this._renderWorkbench(snap);
+    this._renderGuide(snap);
+    const details = this._byId("wbAuditDetails");
+    if (details) details.open = true;
+    const summary = this._byId("wbAuditSummary");
+    summary?.scrollIntoView?.({ block: "nearest", behavior: "instant" });
+    summary?.focus?.({ preventScroll: true });
+  }
+
+  setLayoutOrientation(orientation) {
+    if (!VALID_ORIENTATIONS.includes(orientation) || orientation === this._orientation) return;
+    const snap = this._snap();
+    this._layoutsByOrientation[this._orientation] = this._nodePositions;
+    this._orientation = orientation;
+    if (!this._layoutsByOrientation[orientation]) {
+      this._layoutsByOrientation[orientation] = buildDefaultPositions(snap.agents, orientation);
+    } else {
+      const existing = this._layoutsByOrientation[orientation];
+      for (const ag of snap.agents) {
+        if (!existing[ag.id]) {
+          existing[ag.id] = availablePosition(ag, existing, snap.agents, orientation);
+        }
+      }
+    }
+    this._nodePositions = this._layoutsByOrientation[orientation];
+    this.graphView.setNodePositions(this._nodePositions);
+    this._renderGraph(snap);
+    this.animator.refreshGeometry();
+    this._syncOrientationControls();
+    this._save(snap);
+  }
+
+  autoArrangeLayout() {
+    const snap = this._snap();
+    const arranged = buildDefaultPositions(snap.agents, this._orientation);
+    this._layoutsByOrientation[this._orientation] = arranged;
+    this._nodePositions = arranged;
+    this.graphView.setNodePositions(this._nodePositions);
+    this._renderGraph(snap);
+    this.animator.refreshGeometry();
+    this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
+    this._syncZoomLabel();
+    this._save(snap);
   }
 
   _onWorkspaceSnapshot(snap) {
@@ -1048,8 +1240,14 @@ export class BrowserWorkbenchApp {
   _confirmStart() {
     const snap = this._snap();
     if (this._busyForm || snap.executionState.busy) return false;
+    const expected = buildDefaultPositions(snap.agents, this._orientation);
+    const layoutMoved = snap.agents.some(({ id }) => {
+      const a = this._nodePositions[id];
+      const b = expected[id];
+      return a && b && (Math.round(a.x) !== Math.round(b.x) || Math.round(a.y) !== Math.round(b.y));
+    });
     const changed = snap.tasks.length || snap.contexts.length || snap.preset !== "example" ||
-      snap.policyRevision > 1 || !isDefaultLayout(this._nodePositions, snap.agents);
+      snap.policyRevision > 1 || layoutMoved;
     return !changed || !this._doc.defaultView ||
       this._doc.defaultView.confirm("Replace your current workspace with this starting point? Export first to keep a copy.");
   }
@@ -1086,8 +1284,13 @@ export class BrowserWorkbenchApp {
     if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("empty");
-    this._nodePositions = buildDefaultPositions(snap.agents);
+    this._layoutsByOrientation = {
+      [this._orientation]: buildDefaultPositions(snap.agents, this._orientation),
+    };
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
     this._syncAgentsToViews(snap);
+    this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
+    this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
     this.setNetworkTab("graph");
@@ -1100,7 +1303,12 @@ export class BrowserWorkbenchApp {
   }
 
   _encode(snap = this._snap()) {
-    return encodeWorkspace(snap, this._nodePositions, this._tour.hidden, this._zoom);
+    const cam = this.graphView ? this.graphView.getCamera() : { x: 0, y: 0, zoom: this._zoom };
+    return encodeWorkspace(snap, this._nodePositions, this._tour.hidden, this._zoom, {
+      orientation: this._orientation,
+      camera: { x: cam.x, y: cam.y },
+      layouts: this._layoutsByOrientation,
+    });
   }
 
   _save(snap, replace = false) {
@@ -1124,9 +1332,16 @@ export class BrowserWorkbenchApp {
     this.workspace = engine;
     this._bindWorkspace(snap);
     this._tour = { kind: "welcome", hidden: candidate?.guideHidden ?? false, flags: {} };
-    this._nodePositions = candidate?.positions ?? buildDefaultPositions(snap.agents);
-    this._zoom = this.graphView.setZoom(candidate?.zoom ?? 1);
-    this._syncZoomLabel();
+    this._orientation = candidate?.orientation ?? DEFAULT_ORIENTATION;
+    this._layoutsByOrientation = this._initOrientationLayouts(
+      snap.agents,
+      candidate?.layouts,
+      candidate?.positions,
+      this._orientation
+    );
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
+    this._restoredCamera = candidate?.camera ?? null;
+    this._zoom = candidate?.zoom ?? 1;
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "tasks";
     this.setNetworkTab("graph");
@@ -1139,6 +1354,9 @@ export class BrowserWorkbenchApp {
     this._filterMode = "all";
     this._refs.activeOnlyInput.checked = this._refs.recentOnlyInput.checked = false;
     this._syncAgentsToViews(snap);
+    this._applyInitialCamera(snap, Boolean(candidate));
+    this._syncOrientationControls();
+    this._syncZoomLabel();
     this._setFeedback(candidate ? "Workspace imported." : "Workspace reset.", "info");
     this._renderAll(snap);
     this._save(snap, true);
@@ -1256,10 +1474,23 @@ export class BrowserWorkbenchApp {
       } else {
         text = `${label} ${finalStatus} on ${agentName}.`;
         tone = finalStatus === "succeeded" ? "good" : "bad";
-        action = {
+        const viewAction = {
           label: finalStatus === "failed" ? "View error" : "View result",
           run: () => this._openTaskResult(taskId),
         };
+        if (finalStatus === "succeeded" && typeof res.result.output === "string") {
+          const outputText = res.result.output;
+          action = [
+            viewAction,
+            {
+              id: "feedbackCopyResult",
+              label: "Copy result",
+              run: () => void this._copyTaskOutput(taskId, outputText),
+            },
+          ];
+        } else {
+          action = viewAction;
+        }
       }
     } else if (engineBusy) {
       text = duplicate
@@ -1331,10 +1562,21 @@ export class BrowserWorkbenchApp {
           );
           return;
         }
-        this._setFeedback(`Task ${status}.`, status === "succeeded" ? "good" : "warn", {
-          label: "View result",
-          run: () => this._openTaskResult(taskId),
-        });
+        const startActions = [
+          {
+            label: "View result",
+            run: () => this._openTaskResult(taskId),
+          },
+        ];
+        if (status === "succeeded" && typeof res.result.output === "string") {
+          const outputText = res.result.output;
+          startActions.push({
+            id: "feedbackCopyResult",
+            label: "Copy result",
+            run: () => void this._copyTaskOutput(taskId, outputText),
+          });
+        }
+        this._setFeedback(`Task ${status}.`, status === "succeeded" ? "good" : "warn", startActions);
         if (!this._layout?.inspecting && !this._awaitingResultClick()) {
           this._selection = { type: "task", id: taskId };
         }
@@ -1713,6 +1955,7 @@ export class BrowserWorkbenchApp {
     ];
 
     let currentIndex = milestones.findIndex((m) => !m.done);
+    const requiredComplete = m5Done;
     if (currentIndex === -1) currentIndex = 5;
 
     let actionTitle = milestones[currentIndex].label;
@@ -1780,17 +2023,19 @@ export class BrowserWorkbenchApp {
       actionText = `Press Duplicate once on "${shortText(eligibleSource.task.description, 42)}". The copy stays queued; UAO will not run it automatically.`;
       target = ["tasks", "duplicate-" + eligibleSource.task.id];
     } else if (!m6Done) {
+      actionTitle = activeReuseTask
+        ? "Reuse recommendation ready in Efficiency"
+        : "Step completed";
       if (activeReuseTask) {
         actionText =
-          "Open Efficiency → Redundancy recommendations to see Reuse recommended. Nothing was skipped automatically; run or cancel the queued copy in Tasks.";
-        target = ["efficiency", "wbEfficiencyRecs"];
+          "Your duplicated task stays queued with a reuse recommendation. Open Efficiency → Redundancy recommendations to inspect it, or run/cancel the queued copy in Tasks. Nothing runs automatically.";
       } else {
         actionText =
-          "Your earlier reuse recommendation is no longer active (for example, context was invalidated or the copy was run/cancelled).";
+          "This step is complete. Your earlier reuse recommendation is no longer active (for example, context was invalidated or the copy was run/cancelled).";
         recoveryNote =
-          "Publish or attach active context, run a read-only task, and duplicate it again to see an active reuse recommendation in Efficiency.";
-        target = ["efficiency", "wbEfficiencyRecs"];
+          "Publish or attach active context, run a read-only task, and duplicate it again to see a new active reuse recommendation in Efficiency.";
       }
+      target = ["efficiency", "wbEfficiencyRecs"];
     } else {
       actionTitle = "Reuse recommendation reviewed";
       actionText =
@@ -1810,6 +2055,8 @@ export class BrowserWorkbenchApp {
       sourceId: eligibleSource?.task.id,
       milestones,
       currentIndex,
+      requiredComplete,
+      efficiencyReviewed: m6Done,
       actionTitle,
       actionText,
       recoveryNote,
@@ -1979,12 +2226,20 @@ export class BrowserWorkbenchApp {
 
     const steps = this._tourSteps(snap);
     const doneCount = steps.filter((s) => s.done).length;
+    const allDone = doneCount === steps.length;
     const currentIndex = steps.findIndex((s) => !s.done);
     const current = currentIndex >= 0 ? steps[currentIndex] : undefined;
 
     // Advance expanded step when the step the user was working on genuinely completes,
-    // without overriding manual inspection of already-completed steps or collapsed state.
-    if (
+    // and transition into a compact completion state when all 5 steps finish.
+    const wasAllDone =
+      Array.isArray(this._tour.prevDone) &&
+      this._tour.prevDone.length === steps.length &&
+      this._tour.prevDone.every(Boolean);
+
+    if (allDone && !wasAllDone) {
+      this._tour.expanded = -1;
+    } else if (
       Array.isArray(this._tour.prevDone) &&
       typeof this._tour.expanded === "number" &&
       this._tour.expanded >= 0
@@ -2001,18 +2256,39 @@ export class BrowserWorkbenchApp {
     }
     this._tour.prevDone = steps.map((s) => s.done);
 
+    el.classList.toggle("guide-complete", allDone);
+
     const head = createEl(this._doc, "div", "guide-head");
     head.append(
       createEl(
         this._doc,
         "strong",
         "",
-        this._tour.kind === "example" ? "Example tour" : "Getting started"
+        allDone
+          ? "Guide complete"
+          : this._tour.kind === "example"
+            ? "Example tour"
+            : "Getting started"
       ),
-      createEl(this._doc, "span", "small mono muted", `${doneCount} of ${steps.length} done`)
+      createEl(
+        this._doc,
+        "span",
+        allDone ? "small mono text-good" : "small mono muted",
+        allDone ? `${doneCount} of ${steps.length} done · Complete` : `${doneCount} of ${steps.length} done`
+      )
     );
     const headActions = createEl(this._doc, "div", "guide-actions");
-    if (this._tour.kind === "example") {
+    if (allDone) {
+      headActions.appendChild(
+        mkBtn(
+          "Open Efficiency",
+          "",
+          "guideEfficiencyBtn",
+          () => this._showGuideTarget(["efficiency", "wbEfficiencyRecs"]),
+          "Open Efficiency to inspect advisory reuse recommendations"
+        )
+      );
+    } else if (this._tour.kind === "example") {
       const auto = mkBtn(
         "Auto-play demo",
         "",
@@ -2040,8 +2316,8 @@ export class BrowserWorkbenchApp {
     head.appendChild(headActions);
 
     const list = createEl(this._doc, "ol", "guide-steps");
-    const selected = this._tour.expanded ?? (current ? steps.indexOf(current) : 4);
-    const step = steps[selected];
+    const selected = this._tour.expanded ?? (current ? steps.indexOf(current) : -1);
+    const step = selected >= 0 ? steps[selected] : undefined;
     steps.forEach((s, i) => {
       const li = createEl(this._doc, "li", s.done ? "done" : s === current ? "current" : "");
       if (s === current) li.setAttribute("aria-current", "step");
@@ -2055,8 +2331,14 @@ export class BrowserWorkbenchApp {
       li.appendChild(button);
       list.appendChild(li);
     });
-    const hint = createEl(this._doc, "p", "guide-hint small",
-      (current ? "" : "Tour complete. ") + "Select any step for help, including completed steps.");
+    const hint = createEl(
+      this._doc,
+      "p",
+      "guide-hint small",
+      allDone
+        ? "All 5 steps are complete. Queued duplicate tasks stay paused until you run or cancel them. Click any step to review, open Efficiency, or hide this guide."
+        : "Select any step for help, including completed steps."
+    );
     const detail = createEl(this._doc, "div", "guide-detail");
     detail.id = "guideDetail";
     detail.hidden = !step;
@@ -2065,13 +2347,11 @@ export class BrowserWorkbenchApp {
         const prog = step.progressive;
         const actionBox = createEl(this._doc, "div", "guide-current-action");
         actionBox.id = "guideStep5Action";
+        const headingText = prog.requiredComplete
+          ? `Completed · ${prog.actionTitle}`
+          : `Next (${prog.currentIndex + 1}/5): ${prog.actionTitle}`;
         actionBox.append(
-          createEl(
-            this._doc,
-            "strong",
-            "",
-            `Next (${prog.currentIndex + 1}/6): ${prog.actionTitle}`
-          ),
+          createEl(this._doc, "strong", "", headingText),
           createEl(this._doc, "p", "small", prog.actionText)
         );
         if (prog.recoveryNote) {
@@ -2084,19 +2364,24 @@ export class BrowserWorkbenchApp {
         prog.milestones.forEach((m, idx) => {
           const itemCls = m.done
             ? "done"
-            : idx === prog.currentIndex
+            : !prog.requiredComplete && idx === prog.currentIndex
               ? "current"
               : "";
           const li = createEl(this._doc, "li", itemCls, m.label);
           li.setAttribute("data-milestone", m.id);
-          if (idx === prog.currentIndex && !m.done) {
+          if (!prog.requiredComplete && idx === prog.currentIndex && !m.done) {
             li.setAttribute("aria-current", "step");
           }
           milestonesEl.appendChild(li);
         });
         const controlsRow = createEl(this._doc, "div", "guide-detail-actions");
         controlsRow.appendChild(
-          mkBtn("Show me where", "", "guideLocate", () => this._showGuideTarget(step.target))
+          mkBtn(
+            prog.requiredComplete ? "Open Efficiency" : "Show me where",
+            "",
+            "guideLocate",
+            () => this._showGuideTarget(step.target)
+          )
         );
         const more = createEl(this._doc, "details", "guide-more");
         more.appendChild(createEl(this._doc, "summary", "", "Full instructions"));
@@ -2116,7 +2401,7 @@ export class BrowserWorkbenchApp {
       }
     }
     el.append(head, list, detail);
-    if (!step || !current) el.appendChild(hint);
+    if (!step || allDone) el.appendChild(hint);
     if (focusId) this._byId(focusId)?.focus?.({ preventScroll: true });
   }
 
@@ -2124,8 +2409,13 @@ export class BrowserWorkbenchApp {
     if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("example");
-    this._nodePositions = buildDefaultPositions(snap.agents);
+    this._layoutsByOrientation = {
+      [this._orientation]: buildDefaultPositions(snap.agents, this._orientation),
+    };
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
     this._syncAgentsToViews(snap);
+    this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
+    this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
     this.setNetworkTab("graph");
@@ -2148,18 +2438,22 @@ export class BrowserWorkbenchApp {
   }
 
   _syncZoomLabel() {
-    this._refs.zoomOutBtn.disabled = this._zoom <= 0.6;
-    this._refs.zoomInBtn.disabled = this._zoom >= 1.8;
-    this._refs.zoomResetBtn.setAttribute("aria-label", Math.round(this._zoom * 100) + "% · Fit graph");
+    this._refs.zoomOutBtn.disabled = this._zoom <= MIN_ZOOM;
+    this._refs.zoomInBtn.disabled = this._zoom >= MAX_ZOOM;
+    this._refs.zoomResetBtn.setAttribute(
+      "aria-label",
+      `${Math.round(this._zoom * 100)}% · Reset zoom to 100%`
+    );
     this._refs.zoomResetBtn.textContent = `${Math.round(this._zoom * 100)}%`;
   }
 
-  _syncLayoutResetButton(snap) {
-    const moved = snap.agents.some(({ id, x, y }) => {
-      const pos = this._nodePositions[id];
-      return pos && (pos.x !== x || pos.y !== y);
-    });
-    this._refs.resetLayoutBtn.classList.toggle("hidden", !moved);
+  _syncOrientationControls() {
+    this._refs.layoutLRBtn?.setAttribute("aria-pressed", String(this._orientation === "lr"));
+    this._refs.layoutTBBtn?.setAttribute("aria-pressed", String(this._orientation === "tb"));
+  }
+
+  _syncLayoutResetButton() {
+    this._refs.resetLayoutBtn.classList.remove("hidden");
   }
 
   _toViewSnapshot(snap) {
@@ -2436,6 +2730,14 @@ export class BrowserWorkbenchApp {
           task.status === "succeeded" ? "" : "btn-danger",
           () => this._openTaskResult(task.id)
         );
+      }
+      if (task.status === "succeeded" && typeof item.result?.output === "string") {
+        const copyBtn = createEl(this._doc, "button", "", "Copy result");
+        copyBtn.type = "button";
+        copyBtn.id = "copy-" + task.id;
+        copyBtn.title = "Copy this task's simulated result";
+        copyBtn.addEventListener("click", () => void this._copyTaskOutput(task.id, item.result.output));
+        actions.appendChild(copyBtn);
       }
       if (task.status === "succeeded") {
         addAction("Duplicate", "", () => void this._handleDuplicateTask(item), {
@@ -2793,6 +3095,9 @@ export class BrowserWorkbenchApp {
         ? `Permission audit log (${auditSnap.totalRecorded} recorded · ${auditSnap.entries.length}/${auditSnap.maxEntries} retained · ${auditSnap.droppedEntries} evicted)`
         : `Permission audit log (${auditSnap.totalRecorded} recorded · ${auditSnap.entries.length}/${auditSnap.maxEntries} retained)`;
     const audit = makeDetails("audit", auditLabel);
+    audit.id = "wbAuditDetails";
+    const auditSummaryEl = audit.querySelector("summary");
+    if (auditSummaryEl) auditSummaryEl.id = "wbAuditSummary";
     audit.appendChild(
       createEl(
         this._doc,
@@ -2924,6 +3229,33 @@ export class BrowserWorkbenchApp {
       this._openConnections(agent.id)
     );
     body.insertBefore(bar, body.childNodes[1] || null);
+
+    // Expose latest succeeded task result for this agent with convenient Copy result access.
+    const latestSucceeded = snap.tasks.findLast(
+      (t) =>
+        t.task.assignedAgentId === agent.id &&
+        t.task.status === "succeeded" &&
+        typeof t.result?.output === "string"
+    );
+    if (latestSucceeded) {
+      const resultSection = createEl(this._doc, "div", "agent-latest-result");
+      resultSection.append(
+        createEl(this._doc, "div", "section-label", "Latest task result"),
+        createEl(this._doc, "p", "small muted", shortText(latestSucceeded.task.description, 80))
+      );
+      const viewBtn = createEl(this._doc, "button", "", "View result");
+      viewBtn.type = "button";
+      viewBtn.id = "agentViewResult";
+      viewBtn.addEventListener("click", () => this._openTaskResult(latestSucceeded.task.id));
+      const copyCtrl = appendResultCopy(this._doc, resultSection, latestSucceeded.result.output, {
+        id: "agentCopyResult",
+      });
+      if (copyCtrl?.row) {
+        copyCtrl.row.insertBefore(viewBtn, copyCtrl.row.firstChild);
+      }
+      const noteEl = body.querySelector(".permission-note");
+      body.insertBefore(resultSection, noteEl || null);
+    }
   }
 
   _renderTaskInspector(taskId, snap) {
@@ -3029,7 +3361,10 @@ export class BrowserWorkbenchApp {
               : "Task failed. Check the agent and context before retrying."
             : "(no output)";
       body.appendChild(createEl(this._doc, "pre", "local-result-pre mono", text));
-      if (typeof result.output === "string") appendResultCopy(this._doc, body, result.output);
+      this._taskResultCopyControl =
+        typeof result.output === "string"
+          ? appendResultCopy(this._doc, body, result.output)
+          : null;
       body.appendChild(
         createEl(
           this._doc,
@@ -3202,7 +3537,19 @@ export class BrowserWorkbenchApp {
       auditSnap.droppedEntries > 0
         ? `${auditSnap.totalRecorded} audit decisions (${auditSnap.entries.length} retained)`
         : `${auditSnap.totalRecorded} audit decisions`;
-    this._refs.footerPolicyEl.textContent = `Policy v${snap.policyRevision} · ${routeCount} directed routes · ${auditSummary}`;
+    const metaSpan = createEl(
+      this._doc,
+      "span",
+      "footer-policy-meta",
+      `Policy v${snap.policyRevision} · ${routeCount} directed routes · `
+    );
+    const auditBtn = createEl(this._doc, "button", "footer-audit-btn mono", auditSummary);
+    auditBtn.type = "button";
+    auditBtn.id = "footerAuditBtn";
+    auditBtn.title = "Open permission audit log in Efficiency";
+    auditBtn.setAttribute("aria-label", `${auditSummary}. Open permission audit log`);
+    auditBtn.addEventListener("click", () => this.openAuditLog());
+    this._refs.footerPolicyEl.replaceChildren(metaSpan, auditBtn);
   }
 
   dispose() {

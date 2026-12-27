@@ -2,7 +2,7 @@
 
 Documento canónico de diseño, interacción y arquitectura del frontend oficial de **Universal Agent Orchestrator (UAO)** y su demostración pública independiente.
 
-> **Edición Web Pública 0.9.0**. Tanto `demo/` como `dashboard/index.html` ejecutan el núcleo real en el navegador con `BrowserSimulatedProvider`. Se mantienen separados el Control Center local de Node y la simulación histórica de `DashboardController`. La prueba A–Z usa Chrome en bucle local bajo `/universal-agent-orchestrator/`. La publicación sigue pendiente.
+> **Edición Web Pública 0.9.1**. Tanto `demo/` como `dashboard/index.html` ejecutan el núcleo real en el navegador con `BrowserSimulatedProvider`. Se mantienen separados el Control Center local de Node y la simulación histórica de `DashboardController`. La prueba A–AG usa Chrome en bucle local bajo `/universal-agent-orchestrator/`. La publicación sigue pendiente.
 
 ---
 
@@ -50,15 +50,15 @@ Reglas geométricas:
 
 ## 3. Distribución y adaptación responsiva
 
-La cabecera de la edición web reúne el modo simulado, la guía y **Workspace** con el estado del guardado local. La guía y los avisos ocupan filas propias. El área inferior alterna **Activity** y **Run summary**. Las tareas en cola siguen en **Tasks**.
+La cabecera de la edición web reúne la marca **UAO** (botón interactivo para volver al grafo sin perder borradores, tareas ni posiciones), el modo simulado, la guía y **Workspace** con el estado del guardado local. La guía y los avisos ocupan filas propias. El pie de página expone botones diferenciados para **Activity**, **Run summary** y el contador interactivo de decisiones de auditoría (que abre directamente el registro en **Efficiency** sin generar nuevas entradas). Las tareas en cola siguen en **Tasks**.
 
 - Desde 1240 px, la navegación, el editor, el grafo y el inspector comparten una fila. **Views** pliega las etiquetas. Cada panel desplaza su contenido independientemente.
-- Entre 801 y 1239 px, el inspector sustituye temporalmente al editor junto al lienzo. Hasta 800 px, una barra horizontal permite cambiar de vista. **Graph** recupera el lienzo completo. El diálogo de **Workspace** es modal.
-- **Close** o **Escape** cierran el inspector y devuelven el foco al origen cuando sigue disponible. El título de una entrada de contexto abre su historial. **View result** abre la tarea correspondiente y **Copy result** copia su salida solo por petición expresa. Si el navegador lo impide, se ofrece texto seleccionado de solo lectura.
-- El porcentaje ajusta el zoom al lienzo. Por debajo de 520 px de ancho del SVG se muestran nombre y estado. El inspector conserva el rol completo. La ampliación admite desplazamiento. **Shift** alinea durante el arrastre. Soltar encima de otro nodo restaura la posición previa. **Arrange** aparece con posiciones manuales y pide confirmación para restaurar las coordenadas predeterminadas. Los cambios de panel, orientación o tamaño conservan las posiciones.
-- **Show me where** abre la vista y las opciones necesarias sin ejecutar acciones. La guía comprueba la versión elegida, la consulta de lectura completada y que la copia recomiende exactamente su resultado. El sexto hito de ese paso permite revisar la recomendación. La copia permanece en cola.
+- Entre 801 y 1239 px, el inspector sustituye temporalmente al editor junto al lienzo. Hasta 800 px, una barra horizontal permite cambiar de vista. **Graph** (o la marca **UAO**) recupera el lienzo completo. El diálogo de **Workspace** es modal.
+- **Close** o **Escape** cierran el inspector y devuelven el foco al origen cuando sigue disponible. El título de una entrada de contexto abre su historial. **View result** abre la tarea correspondiente y **Copy result** está disponible en el inspector de tarea, tarjetas de tareas completadas, avisos de resultado y el último resultado en el inspector de agente. Si el navegador impide el acceso al portapapeles, se ofrece texto seleccionado de solo lectura.
+- **Cámara extensible, disposición jerárquica y resaltado semántico (`0.9.1`):** el lienzo SVG utiliza coordenadas de mundo sin el límite rígido `1000×550` (admite coordenadas negativas y positivas en `[-50000, 50000]`), paneo de fondo, zoom anclado al puntero con rueda (preservando `Ctrl/Meta+rueda` y atajos nativos del navegador), pellizco táctil, auto-paneo de borde al arrastrar y navegación por teclado (flechas, `+`/`-`, `0`, `F`). El botón de porcentaje (`100%`) restablece el zoom al 100 % en el centro actual, mientras **Fit** encuadra todos los nodos visibles con margen para recuperar agentes fuera de pantalla. Abrir paneles o aumentar el zoom nativo del navegador no encoge inversamente los nodos ni sobrescribe posiciones manuales. **Shift** alinea durante el arrastre y soltar sobre otro nodo restaura la posición previa. Los selectores **L → R** (predeterminado) y **T → B** cambian la orientación jerárquica conservando disposiciones manuales independientes por orientación, y **Auto-arrange** reorganiza explícitamente la orientación activa sin alterar permisos ni delegación. Al pasar el puntero, enfocar con teclado o seleccionar un agente, el mapa resalta sus conexiones directas según permisos dirigidos reales (azul entrante, verde saliente, morado bidireccional) con leyenda contextual temporal, mantiene legibles los agentes relacionados y atenúa suavemente los no relacionados sin mutar estado ni auditoría.
+- **Show me where** abre la vista y las opciones necesarias sin ejecutar acciones. Al completar los 5 pasos del recorrido, la guía muestra un estado compacto inequívoco (`5 of 5 done · Complete`, sin `Next (6/6)`), permite revisar cualquier paso completado u ocultar/reabrir la guía y ofrece acceso directo a **Efficiency** sin ejecutar copias en cola.
 
-La matriz puede requerir desplazamiento horizontal interno. Con muy poca altura se admite desplazamiento vertical de la página. Las pruebas de anchura CSS reducida no equivalen a validar zoom nativo, dispositivos físicos ni conformidad WCAG completa.
+La matriz puede requerir desplazamiento horizontal interno. Con muy poca altura se admite desplazamiento vertical de la página. El zoom nativo de Chrome (100 %, 125 %, 150 % y 200 %) se ha verificado además de las anchuras CSS reducidas; siguen pendientes las pruebas en dispositivos físicos y una auditoría WCAG completa.
 
 ---
 
@@ -75,8 +75,9 @@ dashboard/                          # Fuente única de verdad del frontend reuti
 ├── src/
 │   ├── dom-utils.js                # Helpers seguros de DOM/SVG (solo textContent, sin innerHTML)
 │   ├── model.js                    # Agentes iniciales, pares, rutas iniciales y persistencia validada
+│   ├── graph-layout.js             # Cámara en coordenadas de mundo y disposición jerárquica (LR / TB)
 │   ├── policy-store.js             # Fuente única de verdad de permisos dirigidos y revisiones
-│   ├── geometry.js                 # Rutas ortogonales canónicas/dinámicas, tangentes y carriles
+│   ├── geometry.js                 # Rutas ortogonales sin límites rígidos, puertos, etiquetas y carriles
 │   ├── animator.js                 # Animador concurrente SVG rAF (punto + estela + flecha + lotes)
 │   ├── data-source.js              # Contrato DashboardDataSource y SimulatedDataSource
 │   ├── graph-view.js               # Renderizado incremental del mapa SVG, zoom, filtros y arrastre

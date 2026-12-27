@@ -9,7 +9,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
+    <button type="button" class="brand brand-btn" id="brandHomeBtn" aria-label="UAO — Return to main Graph workspace" title="Return to main Graph workspace">
       <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
         <rect x="11" y="2" width="6" height="6" rx="1"/>
         <path d="M14 8v6M5 19v-5h18v5M14 14v5"/>
@@ -18,7 +18,7 @@
         <rect x="20" y="19" width="6" height="6" rx="1"/>
       </svg>
       UAO <span>Universal Agent Orchestrator</span>
-    </div>
+    </button>
     <div class="topright">
       <span class="small muted mono workspace-id" id="workspaceLabel">workspace / example</span>
       <span class="mode-pill" id="modeIndicator" data-mode="local_simulation">
@@ -68,11 +68,16 @@
                 <input id="recentOnly" type="checkbox">Recent
               </label>
             </div>
-            <div class="zoom-group" id="zoomControlsWrap" role="group" aria-label="Graph zoom controls">
-              <button id="zoomOut" type="button" aria-label="Zoom out" title="Zoom out">−</button>
-              <button id="zoomReset" type="button" aria-label="Fit graph to view" title="Fit to view">100%</button>
-              <button id="zoomIn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
-              <button id="resetLayout" class="hidden" type="button" title="Restore default node coordinates">Layout</button>
+            <div class="orientation-group hidden" id="orientationControls" role="group" aria-label="Graph layout orientation">
+              <button id="layoutLR" type="button" aria-pressed="true" title="Arrange hierarchy left to right">L → R</button>
+              <button id="layoutTB" type="button" aria-pressed="false" title="Arrange hierarchy top to bottom">T → B</button>
+            </div>
+            <div class="zoom-group" id="zoomControlsWrap" role="group" aria-label="Graph camera controls">
+              <button id="zoomOut" type="button" aria-label="Zoom out" title="Zoom out (−)">−</button>
+              <button id="zoomReset" type="button" aria-label="Reset zoom to 100%" title="Reset zoom to 100% (0)">100%</button>
+              <button id="zoomIn" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+              <button id="fitView" class="hidden" type="button" aria-label="Fit all agents in view" title="Fit all visible agents into view (F)">Fit</button>
+              <button id="resetLayout" class="hidden" type="button" title="Auto-arrange agents in the current layout orientation">Layout</button>
             </div>
             <div class="tabs" role="group" aria-label="Network view mode">
               <button id="graphTab" type="button" aria-pressed="true">Graph</button>
@@ -84,11 +89,26 @@
         <div class="graph" id="graphView">
           <svg id="network" viewBox="0 0 1000 550" role="group" aria-label="Directed agent communication graph">
             <defs>
-              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                <path d="M1 1L9 5L1 9" fill="none" stroke="#9ca39e" stroke-width="1.5"/>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 1.4 L9.5 5 L0 8.6 L2.4 5 Z" fill="#a6b0a9"/>
               </marker>
-              <marker id="arrowActive" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                <path d="M1 1L9 5L1 9" fill="none" stroke="#b4cf91" stroke-width="1.5"/>
+              <marker id="arrowActive" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 1.4 L9.5 5 L0 8.6 L2.4 5 Z" fill="#b4d794"/>
+              </marker>
+              <marker id="arrowSelected" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 1.4 L9.5 5 L0 8.6 L2.4 5 Z" fill="#d8ebc4"/>
+              </marker>
+              <marker id="arrowPending" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 1.4 L9.5 5 L0 8.6 L2.4 5 Z" fill="#efc689"/>
+              </marker>
+              <marker id="arrowIncoming" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="9.5" markerHeight="9.5" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 1.4 L9.5 5 L0 8.6 L2.4 5 Z" fill="#6cb2eb"/>
+              </marker>
+              <marker id="arrowOutgoing" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="9.5" markerHeight="9.5" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 1.4 L9.5 5 L0 8.6 L2.4 5 Z" fill="#7ad49b"/>
+              </marker>
+              <marker id="arrowBidirectional" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="9.5" markerHeight="9.5" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 1.4 L9.5 5 L0 8.6 L2.4 5 Z" fill="#b896f2"/>
               </marker>
             </defs>
             <g id="edges"></g>
@@ -119,6 +139,11 @@
           <span class="active-legend">
             <svg viewBox="0 0 28 14" aria-hidden="true"><path stroke-width="2" d="M2 7h14"/><circle cx="17" cy="7" r="2.8" fill="currentColor"/><path stroke-width="1.6" d="M20 4l4 3-4 3"/></svg>
             In-transit message
+          </span>
+          <span class="rel-legend hidden" id="legendRelKey">
+            <span class="rel-chip rel-chip-in"><svg viewBox="0 0 20 12" aria-hidden="true"><path d="M18 6H3M8 2 3 6l5 4"/></svg>Incoming</span>
+            <span class="rel-chip rel-chip-out"><svg viewBox="0 0 20 12" aria-hidden="true"><path d="M2 6h15M12 2l5 4-5 4"/></svg>Outgoing</span>
+            <span class="rel-chip rel-chip-bi"><svg viewBox="0 0 20 12" aria-hidden="true"><path d="M3 6h14M7 2 3 6l4 4M13 2l4 4-4 4"/></svg>Bidirectional</span>
           </span>
           <span class="finding-legend">
             <i class="dot" style="background:var(--warn)" aria-hidden="true"></i>

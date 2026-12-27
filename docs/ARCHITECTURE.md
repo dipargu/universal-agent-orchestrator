@@ -294,20 +294,21 @@ El transporte futuro distinguirá mensaje enviado, recibido, solicitud validada,
 
 ### Formato uao-workspace v1
 
-La edición pública guarda un único documento JSON en UTF-8 de hasta 1 MiB. El archivo admite exclusivamente los campos siguientes.
+La edición pública guarda un único documento JSON en UTF-8 de hasta 1 MiB. El archivo admite los campos obligatorios siguientes y un objeto opcional aditivo `view` de presentación introducido en `0.9.1` (retrocompatible con archivos v1 previos sin `view`).
 
 | Campo | Contrato |
 |---|---|
 | `format`, `version` | `"uao-workspace"` y el número `1` |
-| `preset`, `guideHidden`, `zoom` | `example` o `empty`, booleano y número de 0,6 a 1,8 con hasta dos decimales |
-| `agents` | Lista ordenada de 1 a 8 objetos con `id`, `name`, `role`, `icon`, `contextWriteAllowed` booleano y coordenadas enteras `x`, `y` dentro del grafo. Primero el orquestador fijo. Los miembros predefinidos conservan identidad, orden relativo y permisos. Los personalizados son trabajadores con los iconos `code`, `design`, `database` o `check`. El rol visible de solo lectura incluye el sufijo ` · read-only context`. |
+| `preset`, `guideHidden`, `zoom` | `example` o `empty`, booleano y número de `0,1` a `2,5` con hasta dos decimales (superconjunto compatible con `0,6`–`1,8`) |
+| `agents` | Lista ordenada de 1 a 8 objetos con `id`, `name`, `role`, `icon`, `contextWriteAllowed` booleano y coordenadas enteras de mundo `x`, `y` en `[-50000, 50000]` (incluidas coordenadas negativas). Primero el orquestador fijo. Los miembros predefinidos conservan identidad, orden relativo y permisos. Los personalizados son trabajadores con los iconos `code`, `design`, `database` o `check`. El rol visible de solo lectura incluye el sufijo ` · read-only context`. |
 | `routes` | Hasta 56 cadenas únicas `origen->destino` entre agentes distintos existentes. Se exigen ambos sentidos con el orquestador. Las demás direcciones ausentes quedan denegadas. |
 | `contexts` | Lista del ámbito fijo `workspace`. Cada entrada tiene `id`, `kind` del contrato del núcleo, `invalidated` booleano y `versions` con 1 a 50 objetos de texto `{title, text}` en orden consecutivo desde v1. Máximo de 1.000 versiones y 1.000 KiB de JSON compacto de contexto en total. |
+| `view` *(opcional, 0.9.1+)* | Objeto de preferencias puramente visuales con lista cerrada de claves: `orientation` (`"lr"` o `"tb"`), `camera` (`{ x, y }` finitos en `[-60000, 60000]`) y `layouts` (mapas opcionales independientes por orientación `"lr"` / `"tb"` con posiciones enteras válidas para agentes existentes). Nunca contiene tareas, borradores, permisos sin aplicar ni métricas de sesión. |
 
 `dashboard/src/workspace-file.js` proyecta únicamente estos campos y construye un `BrowserWorkspaceEngine` aislado. Registra agentes mediante la API del adaptador, comprueba los identificadores derivados del nombre y sus sufijos, aplica las rutas y reproduce publicaciones y actualizaciones con la versión esperada. Invalida al final cuando corresponde. El operador local es el propietario nuevo. El motor registra las operaciones de reconstrucción de esta sesión. El archivo carece de autoridad para identificar sujetos, restaurar privilegios del host, elegir proveedores o atribuir eventos anteriores.
 
 `workspace-storage.js` antepone al JSON local una revisión UUID y un salto de línea en la clave `uao.public.workspace`. Bajo un Web Lock exclusivo compara el registro actual con la base leída antes de sustituirlo mediante un solo `setItem`. Los eventos `storage` y `pageshow` permiten avisar antes del siguiente intento. Las ediciones pendientes se agrupan y la posición se guarda al soltar el nodo. Sin bloqueo seguro se mantiene la exportación manual. El diálogo de `workspace-menu.js` exige confirmación para sustituir el espacio y el controlador impide el reemplazo durante una ejecución.
 
-### Disposición de la edición web 0.9.0
+### Disposición y cámara del grafo en la edición web (`0.9.0` – `0.9.1`)
 
-`workspace-layout.js` organiza los paneles de la edición web sin introducir estado persistente. `BrowserWorkbenchApp` enlaza la selección con las vistas y el adaptador del núcleo. `GraphView` separa la escala visible de las coordenadas del documento v1. El generador incluye el módulo de presentación solo en el paquete web. Véase [ADR-045](DECISIONS.md#adr-045).
+`workspace-layout.js` organiza los paneles de la edición web sin introducir estado persistente. `graph-layout.js` concentra la matemática de cámara independiente (`worldToScreen`, `screenToWorld`, zoom anclado al puntero, encuadre y restablecimiento) y el algoritmo de disposición jerárquica (`lr` por defecto, `tb` alternativo) estrictamente separado de los permisos de comunicación y de la delegación en tiempo de ejecución. `GraphView` proyecta el `viewBox` del SVG en función de `viewport / camera.zoom` para evitar el encogimiento inverso ante cambios de panel o zoom nativo del navegador. Véanse [ADR-045](DECISIONS.md#adr-045) y [ADR-046](DECISIONS.md#adr-046).

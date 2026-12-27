@@ -46,6 +46,7 @@ const MODULE_ORDER = [
   "uao-browser-core.js",
   "dom-utils.js",
   "model.js",
+  "graph-layout.js",
   "policy-store.js",
   "geometry.js",
   "animator.js",
@@ -247,7 +248,7 @@ function stripModuleSyntax(source) {
     /^\s*import\s+[\s\S]*?\s+from\s+["']\.\/[^"']+["'];?\s*$/gm,
     ""
   );
-  out = out.replace(/^export\s+(?=(const|let|var|function|class)\b)/gm, "");
+  out = out.replace(/^export\s+(?=(?:async\s+function|const|let|var|function|class)\b)/gm, "");
   return out.trim();
 }
 

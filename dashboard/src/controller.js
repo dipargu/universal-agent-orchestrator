@@ -111,6 +111,7 @@ export class DashboardController {
 
   _queryRefs() {
     return {
+      brandHomeBtn: this._byId("brandHomeBtn"),
       workspaceLabel: this._byId("workspaceLabel"),
       modeIndicator: this._byId("modeIndicator"),
       modeDot: this._byId("modeDot"),
@@ -254,6 +255,10 @@ export class DashboardController {
   }
 
   _bindControls() {
+    this._refs.brandHomeBtn?.addEventListener("click", () => {
+      this.setTab("graph");
+    });
+
     this._refs.playBtn.addEventListener("click", () => {
       const snap = this.dataSource.getSnapshot();
       if (snap.status === "Running") {

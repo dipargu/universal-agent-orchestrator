@@ -6,7 +6,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual** — Hito `0.9.0` de la Edición Web Pública. Pasaron 258 pruebas del núcleo y 52 del dashboard (310 en total) y la aceptación en Chromium A–Z (320–1920 px CSS) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
+> **Estado actual** — Hito `0.9.1` de la Edición Web Pública. Pasaron 258 pruebas del núcleo y 60 del dashboard (318 en total), más la aceptación en Chromium A–AG (`320–1920` px CSS, resaltado semántico, recarga real y zoom nativo `100%–200%`) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
 > **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €; publicación en GitHub Pages pendiente de despliegue en la URL prevista `https://dipargu.github.io/universal-agent-orchestrator/`).
 
 ---
@@ -26,7 +26,7 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta 0.9.0)
+### Implementado y probado hoy (hasta 0.9.1)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.

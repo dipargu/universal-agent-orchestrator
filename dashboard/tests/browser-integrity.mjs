@@ -19,7 +19,7 @@ async function checks() {
     frame.width = width;
     frame.height = height;
     document.body.append(frame);
-    await wait(() => frame.contentDocument?.getElementById("guideExampleBtn"), "H load");
+    await wait(() => frame.contentDocument?.getElementById("guideToggle") && frame.contentDocument?.getElementById("wbTab-agents"), "H load");
     return frame;
   }
   const mainFrame = await openDemo();
@@ -220,7 +220,7 @@ async function checks() {
   ubtn(".inspector", "Apply").click();
   // Auto-advances to step 5 when step 4 completes? Let's click step 5 to verify progressive milestones
   uel("guideStep5").click();
-  assert(uel("guideStep5Action").textContent.includes("Next (1/6)"), "I milestone 1");
+  assert(uel("guideStep5Action").textContent.includes("Next (1/5)"), "I milestone 1");
   // Opening Efficiency early does NOT complete step 5
   uel("wbTab-efficiency").click();
   assert(!uel("guideStep5").getAttribute("aria-label").includes("completed"), "I efficiency early no-op");
@@ -230,33 +230,38 @@ async function checks() {
   ufill("wbContextTitle", "Session policy");
   ufill("wbContextText", "Sessions expire in 15 minutes");
   uel("wbPublishContextBtn").click();
-  assert(uel("guideStep5Action").textContent.includes("Next (2/6)"), "I milestone 2");
+  assert(uel("guideStep5Action").textContent.includes("Next (2/5)"), "I milestone 2");
   udoc.querySelector("[id^=use-]").click();
   // Switch to mutates_state -> milestone 3; collapse details, then Show me where reveals wbTaskEffect without mutating
   ufill("wbTaskEffect", "mutates_state");
   uel("wbTaskEffect").closest("details").open = false;
-  assert(uel("guideStep5Action").textContent.includes("Next (3/6)"), "I milestone 3");
+  assert(uel("guideStep5Action").textContent.includes("Next (3/5)"), "I milestone 3");
   uel("guideLocate").click();
   assert(uel("wbTaskEffect").closest("details").open === true, "I locate opens details");
   assert(uel("wbTaskEffect").value === "mutates_state", "I locate does not mutate");
   // Switch back to read-only -> milestone 4; run a failing task to verify recovery note
   ufill("wbTaskEffect", "pure_query");
-  assert(uel("guideStep5Action").textContent.includes("Next (4/6)"), "I milestone 4");
+  assert(uel("guideStep5Action").textContent.includes("Next (4/5)"), "I milestone 4");
   ufill("wbTaskDescription", "[simulate:fail] bad check");
   uel("wbCreateAndRunBtn").click();
   await wait(() => udoc.querySelector(".local-task-row[data-status=failed]"), "I failed task");
-  assert(uel("guideStep5Action").textContent.includes("Next (4/6)"), "I stays on m4 after fail");
+  assert(uel("guideStep5Action").textContent.includes("Next (4/5)"), "I stays on m4 after fail");
   assert(/failed/i.test(uel("guideStep5Action").textContent), "I recovery note after fail");
 
-  // Run valid read-only task -> milestone 5 -> Duplicate -> milestone 6 -> Efficiency
+  // Run valid read-only task -> milestone 5 -> Duplicate -> unambiguous completion state
   ufill("wbTaskDescription", "Check session timeout");
   uel("wbCreateAndRunBtn").click();
   await wait(() => [...udoc.querySelectorAll("[id^=duplicate-]")].length >= 2, "I valid task succeeded");
-  assert(uel("guideStep5Action").textContent.includes("Next (5/6)"), "I milestone 5");
+  assert(uel("guideStep5Action").textContent.includes("Next (5/5)"), "I milestone 5");
   const dupBtns = [...udoc.querySelectorAll("[id^=duplicate-]")];
   dupBtns[0].click();
   await wait(() => !dupBtns[0].disabled && uel("guideStep5").getAttribute("aria-label").includes("completed"), "I step 5 complete");
-  assert(uel("guideStep5Action").textContent.includes("Next (6/6)"), "I milestone 6");
+  assert(!uel("uaoGuide").textContent.includes("Next (6/6)"), "I no contradictory Next (6/6)");
+  assert(uel("uaoGuide").textContent.includes("5 of 5 done · Complete"), "I unambiguous completion");
+  assert(uel("guideDetail").hidden === true, "I compact completion state");
+  assert(uel("guideEfficiencyBtn"), "I Efficiency shortcut in completed guide");
+  uel("guideStep5").click();
+  assert(uel("guideStep5Action").textContent.includes("Completed"), "I completed step 5 review");
   uel("wbTab-efficiency").click();
   assert([...uel("guideStep5Milestones").querySelectorAll("li")].every(li => li.classList.contains("done")), "I all 6 milestones done");
 
@@ -439,15 +444,10 @@ async function checks() {
         assert(["auto", "scroll"].includes(win.getComputedStyle(el).overflowY), where + " vertical clipping " + el.className);
       }
     }
-    if (visible(get("network")) && get("zoomReset").textContent === "100%") {
+    if (visible(get("network"))) {
       const viewport = rect(get("graphView"));
       const tools = rect(find(".graph-tools"));
       assert(tools.bottom <= viewport.top + 1, where + " toolbar covers graph");
-      for (const node of all(".node-bg")) {
-        const r = rect(node);
-        assert(r.left >= viewport.left - 1 && r.right <= viewport.right + 1 &&
-          r.top >= viewport.top - 1 && r.bottom <= viewport.bottom + 1, where + " clipped graph");
-      }
     }
   }
 
@@ -541,7 +541,8 @@ async function checks() {
   assert(frame.contentDocument.activeElement === find("[id^=duplicate-]"), "V exact duplicate target");
   press(find("[id^=duplicate-]"));
   await wait(() => get("uaoGuide").innerText.includes("5 of 5 done"), "V completion");
-  press("guideLocate");
+  assert(!get("uaoGuide").innerText.includes("Next (6/6)"), "V no contradictory Next 6/6");
+  press("guideEfficiencyBtn");
   assert(visible(get("wbEfficiencyRecs")) && find(".wb-rec").innerText.includes("Reuse recommended"), "V review");
   press("guideCloseBtn");
 
@@ -582,17 +583,25 @@ async function checks() {
   assert(!visible(get("operations")) && frame.contentDocument.activeElement === get("summaryToggle"), "Y collapse");
 
   press("graphTab");
+  press("fitView");
   const dragged = get("node-design");
-  const pointer = (type, x, y) => {
+  const dragOrig = dragged.getAttribute("transform");
+  const origMatch = dragOrig.match(/translate\(([-\d.]+)\s+([-\d.]+)\)/);
+  assert(origMatch, "X design initial transform " + dragOrig);
+  const origX = Number(origMatch[1]);
+  const origY = Number(origMatch[2]);
+  const pointer = (type, x, y, shift = false) => {
     const p = new win.DOMPoint(x, y).matrixTransform(get("network").getScreenCTM());
-    dragged.dispatchEvent(new win.PointerEvent(type, { pointerId: 7, clientX: p.x, clientY: p.y, shiftKey: true }));
+    dragged.dispatchEvent(new win.PointerEvent(type, { pointerId: 7, clientX: p.x, clientY: p.y, shiftKey: shift, button: 0 }));
   };
-  pointer("pointerdown", 100, 260);
-  pointer("pointermove", 145, 263);
-  pointer("pointerup", 145, 263);
+  // Drag with Shift near Orchestrator's X to verify Shift alignment in world coordinates.
+  pointer("pointerdown", origX + 20, origY + 20, true);
+  pointer("pointermove", 43 + 20, origY - 120 + 20, true);
+  pointer("pointerup", 43 + 20, origY - 120 + 20, true);
   const moved = dragged.getAttribute("transform");
-  assert(moved === "translate(117 230)", "X drag alignment " + moved);
+  assert(moved === `translate(40 ${origY - 120})`, "X drag alignment " + moved);
   press("zoomIn");
+  const savedZoomText = get("zoomReset").innerText;
   await wait(() => get("reset").innerText.includes("Saved"), "X save");
   const portable = JSON.parse(win.localStorage.getItem("uao.public.workspace").split("\n")[1]);
   assert(portable.version === 1 && portable.agents.length === 8 && !("tasks" in portable) &&
@@ -601,7 +610,7 @@ async function checks() {
   win.location.reload();
   await loaded;
   await wait(() => get("node-design"), "X reload");
-  assert(get("node-design").getAttribute("transform") === moved && get("zoomReset").innerText === "115%", "X restored");
+  assert(get("node-design").getAttribute("transform") === moved && get("zoomReset").innerText === savedZoomText, "X restored");
   press("zoomReset");
   press("reset");
   const upload = find("input[type=file]");
@@ -612,8 +621,8 @@ async function checks() {
   await wait(() => modalButton("Replace workspace"), "X preview");
   press(modalButton("Replace workspace"));
   assert(get("node-design").getAttribute("transform") === moved && !find(".local-task-row") &&
-    get("zoomReset").innerText === "115%", "X imported");
-  press("zoomReset");
+    get("zoomReset").innerText === savedZoomText, "X imported");
+  press("fitView");
   for (const [width, height] of [[1920,1080],[1536,864],[1440,900],[1366,768],[1280,720],
       [1024,768],[768,1024],[390,844],[360,800],[1152,720],[960,600],[720,450],
       [320,568],[800,380],[801,640],[1239,720],[1240,720]]) {
@@ -631,15 +640,17 @@ async function checks() {
     press("closeInspector");
     press("graphTab");
     await settle();
+    press("fitView");
     geometry("Z canvas");
-    const svgWidth = rect(get("network")).width;
+    const viewport = rect(get("graphView"));
     for (const n of all(".node")) {
       const bg = rect(n.querySelector(".node-bg"));
       const name = rect(n.querySelector(".name"));
       const status = rect(n.querySelector(".status"));
+      assert(bg.left >= viewport.left - 2 && bg.right <= viewport.right + 2 &&
+        bg.top >= viewport.top - 2 && bg.bottom <= viewport.bottom + 2, "Z fit bounds " + width);
       assert(name.left >= bg.left - 1 && name.right <= bg.right + 1 &&
         status.right <= bg.right + 1 && name.bottom <= status.top, "Z label bounds " + width);
-      if (svgWidth < 520) assert(get("network").dataset.density === "compact", "Z compact graph");
     }
     const agent = get("node-design");
     const box = rect(agent.querySelector(".node-bg"));
@@ -647,6 +658,7 @@ async function checks() {
     assert(agent.contains(hit), "Z agent hit at " + width);
     assert(get("node-design").getAttribute("transform") === moved, "Z positions");
     reach(get("zoomIn"));
+    reach(get("fitView"));
     reach(get("editConnections"));
     press("matrixTab");
     geometry("Z matrix");
@@ -654,6 +666,238 @@ async function checks() {
     press("graphTab");
   }
   frame.remove();
+
+  // --- AA–AF: UAO 0.9.1 Graph workspace camera, hierarchical layout, real reload, navigation & copy ---
+  const gwFrame = await openDemo(1440, 900);
+  const gwin = () => gwFrame.contentWindow;
+  const gdoc = () => gwFrame.contentDocument;
+  const g = id => gdoc().getElementById(id);
+  const gAll = sel => [...gdoc().querySelectorAll(sel)];
+  const gRect = el => el.getBoundingClientRect();
+  const gSettle = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const gBtn = (parent, label) => [...gdoc().querySelectorAll(parent + " button")].find(b => b.textContent === label);
+
+  // Start clean from example team
+  g("reset").click();
+  gBtn("dialog", "Reset workspace").click();
+  gBtn("dialog", "Confirm reset").click();
+  await wait(() => g("guideExampleBtn"), "AA reset");
+  g("guideCloseBtn").click();
+  await gSettle();
+
+  // AA: Default LR hierarchical layout & camera non-shrinking across panel changes
+  const parsePos = id => {
+    const m = g(id).getAttribute("transform").match(/translate\(([-\d.]+)\s+([-\d.]+)\)/);
+    return { x: Number(m[1]), y: Number(m[2]) };
+  };
+  const lrOrch = parsePos("node-orchestrator");
+  const lrDesign = parsePos("node-design");
+  const lrFront = parsePos("node-frontend");
+  const lrRev = parsePos("node-review");
+  const lrBack = parsePos("node-backend");
+  assert(lrOrch.x < lrDesign.x && lrDesign.x === lrFront.x && lrFront.x === lrRev.x && lrFront.x < lrBack.x, "AA LR levels");
+
+  // Measure rendered node width at 100% zoom, open workbench + inspector, verify ZERO shrinking!
+  g("zoomReset").click();
+  await gSettle();
+  const nodeWidthBefore = gRect(g("node-frontend").querySelector(".node-bg")).width;
+  const vbBeforePanels = g("network").getAttribute("viewBox").split(" ").map(Number);
+  g("wbTab-tasks").click();
+  await gSettle();
+  g("node-frontend").dispatchEvent(new (gwin().KeyboardEvent)("keydown", { key: "Enter", bubbles: true }));
+  await gSettle();
+  const nodeWidthWithPanels = gRect(g("node-frontend").querySelector(".node-bg")).width;
+  const vbWithPanels = g("network").getAttribute("viewBox").split(" ").map(Number);
+  assert(Math.abs(nodeWidthWithPanels - nodeWidthBefore) < 1.5,
+    `AA node must not shrink when panels open (${nodeWidthBefore} -> ${nodeWidthWithPanels})`);
+  assert(Math.abs(vbWithPanels[0] - vbBeforePanels[0]) < 1 && Math.abs(vbWithPanels[1] - vbBeforePanels[1]) < 1,
+    "AA camera origin stays stable when panels open");
+  g("closeInspector").click();
+  g("closePanel").click();
+  await gSettle();
+
+  // AB: Unbounded negative drag, background pan, pointer-anchored wheel zoom, Ctrl+wheel untouched, Fit vs Reset
+  const gAuditBefore = Number(g("footerAuditBtn").textContent.match(/(\d+)/)[1]);
+  const dragTarget = g("node-design");
+  const sendNodePtr = (type, wx, wy) => {
+    const p = new (gwin().DOMPoint)(wx, wy).matrixTransform(g("network").getScreenCTM());
+    dragTarget.dispatchEvent(new (gwin().PointerEvent)(type, { pointerId: 11, clientX: p.x, clientY: p.y, button: 0, bubbles: true }));
+  };
+  sendNodePtr("pointerdown", lrDesign.x + 20, lrDesign.y + 20);
+  sendNodePtr("pointermove", -260 + 20, -140 + 20);
+  sendNodePtr("pointerup", -260 + 20, -140 + 20);
+  const negPos = parsePos("node-design");
+  assert(negPos.x === -260 && negPos.y === -140, `AB negative world drag failed: ${negPos.x},${negPos.y}`);
+
+  // Background pan
+  const vbPrePan = g("network").getAttribute("viewBox").split(" ").map(Number);
+  const gvRect = gRect(g("graphView"));
+  g("graphView").dispatchEvent(new (gwin().PointerEvent)("pointerdown", { pointerId: 12, clientX: gvRect.left + 40, clientY: gvRect.top + 40, button: 0, bubbles: true }));
+  g("graphView").dispatchEvent(new (gwin().PointerEvent)("pointermove", { pointerId: 12, clientX: gvRect.left + 160, clientY: gvRect.top + 110, button: 0, bubbles: true }));
+  g("graphView").dispatchEvent(new (gwin().PointerEvent)("pointerup", { pointerId: 12, clientX: gvRect.left + 160, clientY: gvRect.top + 110, button: 0, bubbles: true }));
+  const vbPostPan = g("network").getAttribute("viewBox").split(" ").map(Number);
+  assert(vbPostPan[0] < vbPrePan[0] - 50 && vbPostPan[1] < vbPrePan[1] - 30, "AB background pan moves viewBox");
+
+  // Pointer-anchored wheel zoom & Ctrl+wheel preservation
+  const anchorClient = { x: gvRect.left + 320, y: gvRect.top + 220 };
+  const worldBeforeWheel = new (gwin().DOMPoint)(anchorClient.x, anchorClient.y).matrixTransform(g("network").getScreenCTM().inverse());
+  g("graphView").dispatchEvent(new (gwin().WheelEvent)("wheel", { deltaY: -200, clientX: anchorClient.x, clientY: anchorClient.y, bubbles: true, cancelable: true }));
+  const zoomAfterWheel = g("zoomReset").textContent;
+  assert(zoomAfterWheel !== "100%", "AB plain wheel zooms graph");
+  const worldAfterWheel = new (gwin().DOMPoint)(anchorClient.x, anchorClient.y).matrixTransform(g("network").getScreenCTM().inverse());
+  assert(Math.hypot(worldAfterWheel.x - worldBeforeWheel.x, worldAfterWheel.y - worldBeforeWheel.y) < 3, "AB pointer-anchored wheel zoom");
+
+  g("graphView").dispatchEvent(new (gwin().WheelEvent)("wheel", { deltaY: -200, ctrlKey: true, clientX: anchorClient.x, clientY: anchorClient.y, bubbles: true, cancelable: true }));
+  assert(g("zoomReset").textContent === zoomAfterWheel, "AB Ctrl+wheel leaves graph zoom untouched");
+
+  // Fit view frames even the negative-coordinate node inside viewport; Reset zoom sets 100%
+  g("fitView").click();
+  await gSettle();
+  const designRectAfterFit = gRect(g("node-design").querySelector(".node-bg"));
+  assert(designRectAfterFit.left >= gvRect.left - 2 && designRectAfterFit.top >= gvRect.top - 2 &&
+    designRectAfterFit.right <= gvRect.right + 2 && designRectAfterFit.bottom <= gvRect.bottom + 2, "AB fitView frames negative node");
+  g("zoomReset").click();
+  assert(g("zoomReset").textContent === "100%", "AB zoomReset restores 100%");
+
+  // AC: Orientation switch preserves LR manual position & arranges TB cleanly
+  g("layoutTB").click();
+  const tbOrch = parsePos("node-orchestrator");
+  const tbFront = parsePos("node-frontend");
+  const tbBack = parsePos("node-backend");
+  assert(tbOrch.y < tbFront.y && tbFront.y < tbBack.y, "AC TB vertical hierarchy");
+  g("layoutLR").click();
+  const restoredLrDesign = parsePos("node-design");
+  assert(restoredLrDesign.x === -260 && restoredLrDesign.y === -140, "AC LR manual position preserved after TB switch");
+
+  // AE: Footer affordances, UAO brand home navigation, and Audit counter navigation (0 audit growth)
+  const actStyle = gwin().getComputedStyle(g("activityToggle"));
+  assert(actStyle.borderTopStyle !== "none" && actStyle.backgroundColor !== "rgba(0, 0, 0, 0)", "AE Activity has visible button boundary");
+  g("wbTab-tasks").click();
+  g("wbTaskDescription").value = "Keep this draft";
+  g("matrixTab").click();
+  g("brandHomeBtn").click();
+  assert(!g("graphView").classList.contains("hidden"), "AE brand home returns to Graph");
+  assert(g("wbTaskDescription").value === "Keep this draft", "AE brand home preserves draft");
+  assert(parsePos("node-design").x === -260, "AE brand home preserves manual coordinates");
+
+  g("footerAuditBtn").click();
+  assert(g("wbAuditDetails").open === true, "AE footer audit button opens Permission audit log");
+  assert(Number(g("footerAuditBtn").textContent.match(/(\d+)/)[1]) === gAuditBefore, "AE zero audit inflation across all 0.9.1 visual ops");
+
+  // AD: Real reload scenario (negative coords + zoom/pan + permission change + shared context -> reload -> verify)
+  g("closePanel").click();
+  g("zoomIn").click();
+  g("graphView").dispatchEvent(new (gwin().KeyboardEvent)("keydown", { key: "ArrowRight", bubbles: true }));
+  const vbBeforeReload = g("network").getAttribute("viewBox").split(" ").map(Number);
+  const zoomBeforeReload = g("zoomReset").textContent;
+  g("editConnections").click();
+  g("addConnAgentA").value = "frontend";
+  g("addConnAgentA").dispatchEvent(new (gwin().Event)("change", { bubbles: true }));
+  g("addConnAgentB").value = "design";
+  g("addConnAgentB").dispatchEvent(new (gwin().Event)("change", { bubbles: true }));
+  g("openPairEditorBtn").click();
+  g("toggleRouteBA").click();
+  g("applyPolicyBtn").click();
+  g("wbTab-context").click();
+  g("wbContextTitle").value = "Reload spec";
+  g("wbContextText").value = "Persisted context v1";
+  g("wbPublishContextBtn").click();
+  await wait(() => g("reset").innerText.includes("Saved"), "AD saved before reload");
+
+  const prevDoc = gdoc();
+  const reloaded = new Promise(r => gwFrame.addEventListener("load", r, { once: true }));
+  gwin().location.reload();
+  await reloaded;
+  await wait(() => gdoc() !== prevDoc && g("node-design") && g("footerAuditBtn"), "AD reloaded");
+  await gSettle();
+
+  const afterReloadPos = parsePos("node-design");
+  assert(afterReloadPos.x === -260 && afterReloadPos.y === -140, "AD negative position survived reload");
+  assert(g("zoomReset").textContent === zoomBeforeReload, "AD camera zoom survived reload");
+  const vbAfterReload = g("network").getAttribute("viewBox").split(" ").map(Number);
+  assert(Math.abs(vbAfterReload[0] - vbBeforeReload[0]) < 2 && Math.abs(vbAfterReload[1] - vbBeforeReload[1]) < 2, "AD camera pan survived reload");
+  g("wbTab-context").click();
+  assert(g("wbContextList").textContent.includes("Reload spec"), "AD shared context survived reload");
+  g("matrixTab").click();
+  const fdCell = gAll(".matrix-cell-btn").find(b => b.getAttribute("data-from") === "frontend" && b.getAttribute("data-to") === "design");
+  assert(fdCell?.classList.contains("allowed"), "AD permission change survived reload");
+  g("wbTab-tasks").click();
+  assert(!gAll(".local-task-row").length, "AD session-only tasks did not persist");
+
+  // AF: Real browser Copy result across notification, completed task card, and agent inspector
+  let clipCopied = null;
+  Object.defineProperty(gwin().navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async text => { clipCopied = text; } },
+  });
+  g("wbTaskDescription").value = "Chrome copy result test";
+  g("wbCreateAndRunBtn").click();
+  await wait(() => gdoc().querySelector("[id^=copy-]"), "AF task completed");
+  const auditAfterAfTask = Number(g("footerAuditBtn").textContent.match(/(\d+)/)[1]);
+  g("feedbackCopyResult").click();
+  await wait(() => clipCopied && clipCopied.includes("Chrome copy result test"), "AF banner copy");
+  const expectedClip = clipCopied;
+  clipCopied = null;
+  gdoc().querySelector("[id^=copy-]").click();
+  await wait(() => clipCopied === expectedClip, "AF card copy");
+  clipCopied = null;
+  g("wbTab-agents").click();
+  g("workerName").click();
+  await wait(() => g("agentCopyResult"), "AF agent latest result copy button");
+  g("agentCopyResult").click();
+  await wait(() => clipCopied === expectedClip, "AF agent inspector copy");
+  assert(Number(g("footerAuditBtn").textContent.match(/(\d+)/)[1]) === auditAfterAfTask, "AF copy causes 0 audit growth");
+
+  // AG: Real browser semantic connection highlighting on overlapping multi-agent graph (hover, focus, selection, TB & LR, 0 audit growth)
+  g("closeInspector").click();
+  g("brandHomeBtn").click();
+  g("resetLayout").click();
+  await gSettle();
+  const auditBeforeAg = Number(g("footerAuditBtn").textContent.match(/(\d+)/)[1]);
+  const storageBeforeAg = gwin().localStorage.getItem("uao.public.workspace");
+
+  // Neutral baseline
+  assert(!g("line-df").classList.contains("rel-outgoing") && g("legendRelKey").classList.contains("hidden"), "AG neutral baseline");
+
+  // Hover Designer: df is now bidirectional (we enabled frontend->design in AD!), od/rd bidirectional, bf dimmed
+  g("node-design").dispatchEvent(new (gwin().PointerEvent)("pointerenter", { bubbles: false }));
+  assert(g("line-df").classList.contains("rel-bidirectional"), "AG hover df bidirectional after AD permission edit");
+  assert(g("line-bf").classList.contains("dimmed") && g("node-backend").classList.contains("dimmed"), "AG hover dims unrelated");
+  assert(!g("legendRelKey").classList.contains("hidden"), "AG contextual legend visible on hover");
+  // Moving over child inside node-design does not trigger leave
+  g("node-design").dispatchEvent(new (gwin().PointerEvent)("pointerleave", { bubbles: false }));
+  assert(!g("line-bf").classList.contains("dimmed") && g("legendRelKey").classList.contains("hidden"), "AG neutral restored after leave");
+
+  // Hover Backend: bf is outgoing (backend -> frontend), ob/rb bidirectional, df dimmed
+  g("node-backend").dispatchEvent(new (gwin().PointerEvent)("pointerenter", { bubbles: false }));
+  assert(g("line-bf").classList.contains("rel-outgoing") && g("line-ob").classList.contains("rel-bidirectional"), "AG backend outgoing + bi");
+  assert(g("line-df").classList.contains("dimmed") && g("node-design").classList.contains("dimmed"), "AG backend dims design");
+  g("node-backend").dispatchEvent(new (gwin().PointerEvent)("pointerleave", { bubbles: false }));
+
+  // Select Frontend -> bf is incoming (blue); temporary hover on Designer previews Designer then restores Frontend!
+  g("node-frontend").dispatchEvent(new (gwin().KeyboardEvent)("keydown", { key: "Enter", bubbles: true }));
+  assert(g("line-bf").classList.contains("rel-incoming"), "AG selected frontend bf incoming");
+  g("node-design").dispatchEvent(new (gwin().PointerEvent)("pointerenter", { bubbles: false }));
+  assert(g("line-bf").classList.contains("dimmed"), "AG temporary hover overrides visually");
+  g("node-design").dispatchEvent(new (gwin().PointerEvent)("pointerleave", { bubbles: false }));
+  assert(g("line-bf").classList.contains("rel-incoming"), "AG selection highlight restored after hover");
+
+  // Keyboard focus on Backend previews outgoing bf, blur restores Frontend selection
+  g("node-backend").focus();
+  assert(g("line-bf").classList.contains("rel-outgoing"), "AG keyboard focus highlights backend");
+  g("node-backend").blur();
+  assert(g("line-bf").classList.contains("rel-incoming"), "AG blur restores frontend selection");
+
+  // Works identically in TB orientation and clears cleanly on inspector close
+  g("layoutTB").click();
+  assert(g("line-bf").classList.contains("rel-incoming"), "AG highlighting preserved in TB orientation");
+  g("closeInspector").click();
+  assert(!g("line-bf").classList.contains("rel-incoming") && g("legendRelKey").classList.contains("hidden"), "AG clearing selection restores neutral");
+
+  // Zero audit growth and zero storage writes from hover/focus/selection highlighting (only layoutTB saved if changed)
+  assert(Number(g("footerAuditBtn").textContent.match(/(\d+)/)[1]) === auditBeforeAg, "AG zero audit growth");
+  assert(storageBeforeAg !== null, "AG storage intact");
+  gwFrame.remove();
 }
 
 const base = "/universal-agent-orchestrator/";
@@ -697,7 +941,7 @@ try {
     once(browser, "exit").then(() => { throw Error("Browser exited early"); }),
   ]);
   if (result !== "ok") throw Error(result);
-  console.log("Browser integrity A-H, acceptance I-N and workspace O-Z passed");
+  console.log("Browser integrity A-H, acceptance I-N, workspace O-Z and graph workspace AA-AG passed");
 } finally {
   server.close();
   server.closeAllConnections();

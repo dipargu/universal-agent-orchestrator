@@ -365,8 +365,8 @@ export function loadLocalState(storage) {
   if (
     typeof parsed.zoom === "number" &&
     Number.isFinite(parsed.zoom) &&
-    parsed.zoom >= 0.6 &&
-    parsed.zoom <= 1.8
+    parsed.zoom >= 0.1 &&
+    parsed.zoom <= 2.5
   ) {
     result.zoom = Math.round(parsed.zoom * 100) / 100;
   }
@@ -400,11 +400,13 @@ export function loadLocalState(storage) {
         typeof pos.x === "number" &&
         typeof pos.y === "number" &&
         Number.isFinite(pos.x) &&
-        Number.isFinite(pos.y)
+        Number.isFinite(pos.y) &&
+        pos.x >= -50000 &&
+        pos.x <= 50000 &&
+        pos.y >= -50000 &&
+        pos.y <= 50000
       ) {
-        const clampedX = Math.max(16, Math.min(VIEWBOX.width - agent.w - 16, pos.x));
-        const clampedY = Math.max(16, Math.min(VIEWBOX.height - agent.h - 16, pos.y));
-        cleanPositions[agent.id] = { x: Math.round(clampedX), y: Math.round(clampedY) };
+        cleanPositions[agent.id] = { x: Math.round(pos.x), y: Math.round(pos.y) };
       }
     }
     if (Object.keys(cleanPositions).length === INITIAL_AGENTS.length) {

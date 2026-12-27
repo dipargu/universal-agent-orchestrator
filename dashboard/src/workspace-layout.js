@@ -8,6 +8,8 @@ const navigationPaths = {
   matrixTab: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-5",
   efficiency: "M3 20h18M6 16v-5m6 5V4m6 12V8",
   rail: "M3 4h18v16H3zM9 4v16",
+  activity: "M4 12h3l2.5-6 3.5 12 2.5-6H20",
+  summary: "M4 5h16M4 10h10M4 15h13M4 20h7",
 };
 
 function icon(doc, key) {
@@ -59,21 +61,31 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
     view.replaceChildren(icon(doc, key), createEl(doc, "span", "", label));
     nav.append(view);
   }
-  nav.addEventListener("keydown", event => {
-    const index = views.indexOf(event.target);
-    if (index < 0) return;
-    const next = { ArrowRight: index + 1, ArrowDown: index + 1, ArrowLeft: index - 1,
-      ArrowUp: index - 1, Home: 0, End: -1 }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    views.at(next % views.length).focus();
-  }, { signal });
+  nav.addEventListener(
+    "keydown",
+    (event) => {
+      const index = views.indexOf(event.target);
+      if (index < 0) return;
+      const next = {
+        ArrowRight: index + 1,
+        ArrowDown: index + 1,
+        ArrowLeft: index - 1,
+        ArrowUp: index - 1,
+        Home: 0,
+        End: -1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      views.at(next % views.length).focus();
+    },
+    { signal }
+  );
 
   const deckHead = deck.querySelector(".panel-head");
   deckHead.querySelector(".tabs").remove();
   const heading = createEl(doc, "h2");
   deckHead.prepend(heading);
-  const activeTab = () => views.find(b => b.dataset.wbTab && b.getAttribute("aria-pressed") === "true");
+  const activeTab = () => views.find((b) => b.dataset.wbTab && b.getAttribute("aria-pressed") === "true");
   const closeDeck = () => {
     const previous = activeTab();
     deck.hidden = true;
@@ -84,9 +96,7 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
   inspector.id = "selectionPanel";
   button(inspector.querySelector(".panel-head"), "closeInspector", "Close", () => dismiss(true))
     .setAttribute("aria-label", "Close inspector");
-  refs.graphViewEl.addEventListener("click", e => {
-    if (e.target === refs.svgEl || e.target === refs.graphViewEl) dismiss(false);
-  }, { signal });
+
   const canvasTitle = canvas.querySelector("h2");
   const controls = canvas.querySelector(".graph-tools");
   controls.querySelector(".tabs").remove();
@@ -95,7 +105,7 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
   legend.querySelector(".finding-legend")?.remove();
   legend.lastElementChild.remove();
   const note = canvas.querySelector(".graph-note");
-  note.textContent = "Drag to move · Shift to align · Click the zoom value to fit";
+  note.textContent = "Drag nodes freely · Drag background to pan · Scroll to zoom · Shift to align";
   legend.append(note);
   const headingBar = main.querySelector(".heading");
   main.prepend(headingBar.querySelector("h1"));
@@ -104,6 +114,8 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
   footer.prepend(refs.runLabel);
   bottom.id = "operations";
   const dock = createEl(doc, "div", "dock");
+  dock.setAttribute("role", "group");
+  dock.setAttribute("aria-label", "Bottom workspace panels");
   footer.prepend(dock);
   const activity = bottom.querySelector(".events");
   const summary = bottom.querySelector(".summary");
@@ -113,13 +125,23 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
     bottom.hidden = !currentDock;
     activity.hidden = currentDock !== activity;
     summary.hidden = currentDock !== summary;
-    for (const [toggle, target] of [[activityToggle, activity], [summaryToggle, summary]]) {
+    for (const [toggle, target] of [
+      [activityToggle, activity],
+      [summaryToggle, summary],
+    ]) {
       toggle.setAttribute("aria-expanded", String(currentDock === target));
       toggle.setAttribute("aria-controls", bottom.id);
     }
   }
-  const activityToggle = button(dock, "activityToggle", "Activity", () => showDock(activity));
-  const summaryToggle = button(dock, "summaryToggle", "Run summary", () => showDock(summary));
+  const activityToggle = button(dock, "activityToggle", "", () => showDock(activity));
+  activityToggle.classList.add("dock-tab");
+  activityToggle.append(icon(doc, "activity"), createEl(doc, "span", "", "Activity"));
+  activityToggle.title = "Toggle Activity log panel";
+
+  const summaryToggle = button(dock, "summaryToggle", "", () => showDock(summary));
+  summaryToggle.classList.add("dock-tab");
+  summaryToggle.append(icon(doc, "summary"), createEl(doc, "span", "", "Run summary"));
+  summaryToggle.title = "Toggle Run summary panel";
   showDock(null);
 
   let origin;
@@ -128,13 +150,15 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
     const graph = refs.matrixViewEl.classList.contains("hidden");
     heading.textContent = tab?.textContent || "";
     for (const b of views) {
-      const active = b.dataset.wbTab ? !deck.hidden && b === tab :
-        deck.hidden && b === (graph ? graphTab : matrixTab);
+      const active = b.dataset.wbTab
+        ? !deck.hidden && b === tab
+        : deck.hidden && b === (graph ? graphTab : matrixTab);
       b.setAttribute("aria-pressed", String(active));
     }
     canvasTitle.textContent = graph ? "Agent network" : "Permissions";
     refs.activeOnlyInput.closest(".graph-filters").hidden = !graph;
     refs.zoomResetBtn.parentElement.hidden = !graph;
+    if (refs.orientationControlsEl) refs.orientationControlsEl.hidden = !graph;
     legend.hidden = !graph;
   }
   function remember() {
@@ -149,21 +173,29 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
       (target?.getClientRects().length ? target : activeTab() || graphTab).focus();
     }
   }
-  doc.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || event.defaultPrevented || doc.querySelector("dialog[open]")) return;
-    if (currentDock && (bottom.contains(event.target) || dock.contains(event.target))) {
-      const toggle = currentDock === activity ? activityToggle : summaryToggle;
-      toggle.click();
-      toggle.focus();
-    } else if (!inspector.hidden) dismiss(true);
-    else if (!deck.hidden) closeDeck();
-    else if (currentDock) showDock(null);
-    else if (!refs.matrixViewEl.classList.contains("hidden")) graphTab.click();
-  }, { signal });
+  doc.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || doc.querySelector("dialog[open]")) return;
+      if (currentDock && (bottom.contains(event.target) || dock.contains(event.target))) {
+        const toggle = currentDock === activity ? activityToggle : summaryToggle;
+        toggle.click();
+        toggle.focus();
+      } else if (!inspector.hidden) dismiss(true);
+      else if (!deck.hidden) closeDeck();
+      else if (currentDock) showDock(null);
+      else if (!refs.matrixViewEl.classList.contains("hidden")) graphTab.click();
+    },
+    { signal }
+  );
   inspector.hidden = true;
   return {
-    sync, remember, hideInspector,
-    get inspecting() { return !inspector.hidden; },
+    sync,
+    remember,
+    hideInspector,
+    get inspecting() {
+      return !inspector.hidden;
+    },
     showInspector() {
       inspector.hidden = false;
       refs.editConnectionsBtn.setAttribute("aria-pressed", String(!!doc.getElementById("addConnAgentA")));
@@ -173,36 +205,64 @@ export function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
       deck.hidden = !tab;
       if (tab) deck.querySelector(".workbench-body").scrollTop = 0;
     },
-    dispose() { controller.abort(); },
+    dispose() {
+      controller.abort();
+    },
   };
 }
 
-export function appendResultCopy(doc, body, output) {
-  const copy = createEl(doc, "button", "", "Copy result");
+/**
+ * Shared safe clipboard utility. Only writes explicitly supplied output strings
+ * and gracefully reports unavailability or denial without throwing.
+ */
+export async function copyTextToClipboard(doc, output) {
+  if (typeof output !== "string") return false;
+  const clipboard = doc?.defaultView?.navigator?.clipboard;
+  if (!clipboard || typeof clipboard.writeText !== "function") {
+    return false;
+  }
+  try {
+    await clipboard.writeText(output);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function appendResultCopy(doc, body, output, options = {}) {
+  if (typeof output !== "string") return null;
+  const copy = createEl(doc, "button", "", options.label || "Copy result");
   copy.type = "button";
-  copy.id = "copyResult";
+  copy.id = options.id || "copyResult";
   const message = createEl(doc, "span", "small");
   message.setAttribute("role", "status");
   const row = createEl(doc, "div", "inspector-actions");
   row.append(copy, message);
   body.append(row);
+
+  const showManualFallback = () => {
+    message.textContent = "Clipboard unavailable. Select and copy the result manually.";
+    let field = row.querySelector("textarea");
+    if (!field) {
+      field = createEl(doc, "textarea");
+      field.readOnly = true;
+      field.setAttribute("aria-label", "Result for manual copying");
+      field.value = output;
+      row.append(field);
+    }
+    field.focus?.();
+    field.select?.();
+  };
+
   copy.addEventListener("click", async () => {
-    try {
-      await doc.defaultView.navigator.clipboard.writeText(output);
+    const ok = await copyTextToClipboard(doc, output);
+    if (!row.isConnected && row.parentNode == null) return;
+    if (ok) {
       message.textContent = "Result copied.";
-    } catch {
-      if (!row.isConnected) return;
-      message.textContent = "Clipboard unavailable. Select and copy the result manually.";
-      let field = row.querySelector("textarea");
-      if (!field) {
-        field = createEl(doc, "textarea");
-        field.readOnly = true;
-        field.setAttribute("aria-label", "Result for manual copying");
-        field.value = output;
-        row.append(field);
-      }
-      field.focus();
-      field.select();
+    } else {
+      showManualFallback();
     }
   });
+
+  return { row, button: copy, message, showManualFallback };
 }

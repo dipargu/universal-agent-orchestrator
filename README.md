@@ -22,7 +22,7 @@
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript Strict" />
     <img src="https://img.shields.io/badge/Runtime_Deps-0-black?style=for-the-badge" alt="Zero Runtime Dependencies" />
-    <img src="https://img.shields.io/badge/Tests-310_Passing-brightgreen?style=for-the-badge" alt="310 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-318_Passing-brightgreen?style=for-the-badge" alt="318 Tests Passing" />
       <img src="https://img.shields.io/badge/License-TBD-lightgrey?style=for-the-badge" alt="License TBD" />
 </p>
 
@@ -61,7 +61,7 @@
 - **Two runtimes, one core** — try the static Public Web Edition in your browser or run the Local Control Center via Node.js.
 - **No fabricated savings** — duration and declared usage are tracked separately, while unmeasured costs, quotas, and token savings remain explicitly `unknown`.
 
-> **Current status:** Milestone `0.9.0` (Public Web Edition) — 310 automated tests passing (`258` core + `52` dashboard) plus Chromium integrity and usability acceptance checks A–Z (320–1920 CSS px) under `/universal-agent-orchestrator/`. Independent human usability validation, open-source license selection, and GitHub Pages deployment remain pending ahead of the **Hack Club Clanker** MVP target (December 31, 2026).
+> **Current status:** Milestone `0.9.1` (Public Web Edition) — 318 automated tests passing (`258` core + `60` dashboard) plus Chromium integrity, workspace, highlighting, reload, and native browser zoom (`100%–200%`) checks A–AG (`320–1920` CSS px) under `/universal-agent-orchestrator/`. Independent human usability validation, open-source license selection, and GitHub Pages deployment remain pending ahead of the **Hack Club Clanker** MVP target (December 31, 2026).
 
 ---
 
@@ -209,8 +209,8 @@ node dashboard/tests/browser-integrity.mjs chromium # Or path to Chrome executab
 <details>
 <summary><strong>Quick walkthrough: Interactive Guide & Redundancy Check</strong></summary>
 
-- **Graph** opens the full canvas. Select an agent or route to inspect it. Drag nodes with **Shift** to align them and click the zoom percentage to fit. **Close** or **Escape** returns from the inspector. Use **Activity** or **Run summary** to toggle the bottom panel.
-- Use **View result** to inspect simulated output. **Copy result** copies it on request or selects it for manual copying if clipboard access fails. Tasks and outputs stay in the current session.
+- **Graph** (or clicking the **UAO** brand mark) opens the extensible world-coordinate canvas without resetting drafts or positions. Drag nodes freely (including negative coordinates), drag the background to pan, scroll to zoom around the cursor, hold **Shift** to align, use **L → R** / **T → B** to switch hierarchy orientation (preserving independent manual layouts), **Auto-arrange** to arrange the active orientation, **100%** to reset zoom, and **Fit** to frame all nodes. **Close** or **Escape** returns from the inspector. Use the footer **Activity**, **Run summary**, and audit-counter buttons to open logs directly.
+- Use **View result** to inspect simulated output, or **Copy result** from completed task cards, result notifications, the task inspector, or the agent inspector's latest result view (falls back to selectable text if clipboard access is denied). Tasks and outputs stay in the current session.
 - In **Guide**, click any step (even completed ones). **Show me where** opens the relevant panel and highlights the control without triggering it. From an empty workspace, add two agents to edit a connection between them.
 - To trigger **Share context, then duplicate**: fill **Title** and **Content** in **Shared context**, click **Add context**, then **Use in task**. In **Tasks**, confirm **Shared context (optional)**, write a description, and run a read-only task via **Run task**. Once it succeeds, click **Duplicate** on that row and check **Efficiency → Redundancy recommendations**. Context alone does not determine reusability — the active recommendation must explicitly point to that task's reusable result.
 
@@ -332,7 +332,7 @@ Target: **Open-source MVP with functional Public Web Edition for Hack Club Clank
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Full roadmap, MVP vs. Post-MVP scope, and exit criteria.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Current architecture, contracts, and planned design.
 - [`docs/DASHBOARD.md`](docs/DASHBOARD.md) — Dashboard and Public Web Edition documentation.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Architecture Decision Records (`ADR-001` to `ADR-045`).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Architecture Decision Records (`ADR-001` to `ADR-046`).
 - [`docs/BACKLOG.md`](docs/BACKLOG.md) — Future ideas without MVP commitment.
 - [`AGENTS.md`](AGENTS.md) — Scope, security, and permanent methodology rules.
 

@@ -992,3 +992,35 @@ En el Inspector, las navegaciones explícitas (*View result*, *View task*, *View
 El desplazamiento global, el grafo fijo y los anchos mínimos de controles con texto largo dificultaban acceder al inspector y permitían invadir otras tarjetas. `workspace-layout.js` organiza los controles existentes con Grid y Flexbox. En anchuras estrechas las vistas se sustituyen en el flujo. El diálogo nativo se reserva para las operaciones del espacio de trabajo.
 
 El SVG se ajusta al contenedor. El arrastre invierte la transformación de pantalla. El zoom y las coordenadas mantienen el formato v1. La visibilidad de los paneles es transitoria. Solo una acción explícita permite enviar la salida al portapapeles. La interfaz conserva la evaluación de permisos y la ejecución en el núcleo. Una recomendación sigue siendo consultiva.
+
+<a id="adr-046"></a>
+
+## ADR-046 — Espacio de grafo extensible con cámara independiente, disposición jerárquica y calidad de interacción (0.9.1)
+
+**27 de diciembre de 2026 · Implementada y verificada (`318/318` pruebas automatizadas + integridad Chromium A–AG y zoom nativo 100 %–200 %)**
+
+### Contexto
+
+La revisión manual de `0.9.0` en Chrome mostró cuatro fricciones principales en el lienzo de la Edición Web Pública: (1) el arrastre quedaba encerrado en el rectángulo fijo `1000×550` sin coordenadas negativas ni desplazamiento del fondo; (2) el SVG calculaba su ancho relativo al contenedor (`calc(min(100cqw, 100cqh * 1000 / 550) * var(--zoom))`), lo que encogía los nodos automáticamente al abrir paneles o al aumentar el zoom nativo del navegador; (3) los controles del pie (*Activity*, *Run summary*, contador de auditoría) y la marca UAO carecían de visibilidad interactiva suficiente y el acceso a *Copy result* solo vivía dentro del inspector de tarea; y (4) al completar los 5 pasos del recorrido, la guía mostraba simultáneamente `5 of 5 done` y `Next (6/6): Check reuse in Efficiency`.
+
+### Decisión
+
+1. **Cámara en coordenadas de mundo independiente (`dashboard/src/graph-layout.js` y `dashboard/src/graph-view.js`):**
+   - El SVG `#network` ocupa siempre `100% × 100%` del contenedor `.graph` y proyecta `viewBox = "${cam.x} ${cam.y} ${viewportW / cam.zoom} ${viewportH / cam.zoom}"` manteniendo `1 unidad de mundo = cam.zoom px CSS`. Así, al aumentar el zoom nativo del navegador (100 %–200 %) o al abrir/cerrar paneles, los nodos nunca se encogen de forma inversa ni pierden su posición o escala elegida.
+   - Se habilita desplazamiento libre por todo el espacio finito validado (`[-50000, 50000]`, incluidas coordenadas negativas), paneo de fondo, pellizco táctil, zoom anclado al puntero con rueda sin interceptar `Ctrl/Meta+rueda` ni atajos nativos del navegador, auto-paneo de borde al arrastrar, atajos de teclado accesibles (flechas, `+`, `-`, `0`, `F`) y controles diferenciados **Fit** (encuadra todos los nodos con margen para recuperar agentes fuera de pantalla) y **100%** (restablece el zoom al 100 % manteniendo el centro actual).
+2. **Disposición jerárquica separada de permisos y delegación (`dashboard/src/graph-layout.js`):**
+   - Orientación por defecto **izquierda a derecha (`lr`)** con alternativa **arriba a abajo (`tb`)**, ordenando el equipo de ejemplo en Nivel 0 (*Orchestrator*), Nivel 1 (*Designer*, *Frontend*, *Bug reviewer*) y Nivel 2 (*Backend*), con soporte para ciclos, múltiples padres, agentes desconectados, dimensiones variables y grafos grandes.
+   - La jerarquía visual **nunca** se infiere de las rutas de comunicación (`directedRoutes`) ni crea permisos o delegación falsa en el núcleo: usa metadatos autoritativos de delegación solo si existen y, en su ausencia, pistas de presentación explícitas (`EXAMPLE_VISUAL_HIERARCHY`) o respaldo determinista sin reclamar procedencia de delegación.
+   - Se conservan disposiciones manuales independientes por orientación (`lr` y `tb`) y la acción explícita **Auto-arrange** solo reorganiza la orientación activa sin alterar políticas ni auditoría.
+3. **Compatibilidad hacia atrás en `uao-workspace` v1 (`dashboard/src/workspace-file.js`):**
+   - Se mantiene `format: "uao-workspace"`, `version: 1` sin ruptura de esquema. Se amplían los límites validados de coordenadas enteras (`[-50000, 50000]`) y zoom (`[0.1, 2.5]`) sin recortar posiciones heredadas, y se admite el objeto opcional aditivo `view` (`orientation`, `camera`, `layouts`) con lista cerrada de campos y validación estricta. Los archivos v1 de `0.8.4–0.9.0` sin `view` se importan intactos.
+4. **Legibilidad de conexiones, navegación, copia de resultados, guía y protección de auditoría:**
+   - `dashboard/src/geometry.js` distribuye puertos por cara del nodo, evita obstáculos en espacio de mundo sin límites `VIEWBOX`, separa carriles paralelos y evita solapamientos de etiquetas; los marcadores SVG pasan a flechas rellenas diferenciadas por estado. Además, `GraphView` aplica resaltado semántico incremental al pasar el puntero, enfocar por teclado o seleccionar un agente (entrante azul, saliente verde, bidireccional morado) derivado estrictamente de los permisos dirigidos reales, elevando las aristas activas en el orden de pintado SVG, atenuando el resto y mostrando la clave contextual en la leyenda solo durante el resaltado, sin reconstruir el grafo ni mutar estado/auditoría.
+   - La marca **UAO** en cabecera vuelve a la vista **Graph** sin reiniciar estado ni borradores; **Activity** y **Run summary** adoptan botones claros con iconos y separación visual; el contador de decisiones de auditoría en el pie navega directamente al registro en **Efficiency** reutilizando `_snap()` sin generar nuevas entradas de auditoría.
+   - **Copy result** se reutiliza de forma segura en tarjetas de tarea completada, notificaciones de resultado, inspector de tarea e inspector de agente (último resultado), con respaldo manual en caso de portapapeles denegado.
+   - La guía completada muestra un estado compacto inequívoco (`5 of 5 done · Complete`, sin `Next (6/6)`), mantiene revisables todos los pasos, ofrece acceso directo a **Efficiency** y nunca ejecuta automáticamente copias en cola.
+   - Todas las operaciones puramente visuales reutilizan la instantánea en caché (`_snap()`) sin invocar `getSnapshot()` ni añadir decisiones al registro de permisos.
+
+### Consecuencias
+
+- Se difieren explícitamente para `0.9.2` los paneles redimensionables con divisores arrastrables tipo IDE, acoplamiento avanzado y preajustes de distribución; la cámara independiente basada en `ResizeObserver` queda preparada para contenedores de tamaño dinámico.

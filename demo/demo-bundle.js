@@ -7039,8 +7039,8 @@ function loadLocalState(storage) {
   if (
     typeof parsed.zoom === "number" &&
     Number.isFinite(parsed.zoom) &&
-    parsed.zoom >= 0.6 &&
-    parsed.zoom <= 1.8
+    parsed.zoom >= 0.1 &&
+    parsed.zoom <= 2.5
   ) {
     result.zoom = Math.round(parsed.zoom * 100) / 100;
   }
@@ -7074,11 +7074,13 @@ function loadLocalState(storage) {
         typeof pos.x === "number" &&
         typeof pos.y === "number" &&
         Number.isFinite(pos.x) &&
-        Number.isFinite(pos.y)
+        Number.isFinite(pos.y) &&
+        pos.x >= -50000 &&
+        pos.x <= 50000 &&
+        pos.y >= -50000 &&
+        pos.y <= 50000
       ) {
-        const clampedX = Math.max(16, Math.min(VIEWBOX.width - agent.w - 16, pos.x));
-        const clampedY = Math.max(16, Math.min(VIEWBOX.height - agent.h - 16, pos.y));
-        cleanPositions[agent.id] = { x: Math.round(clampedX), y: Math.round(clampedY) };
+        cleanPositions[agent.id] = { x: Math.round(pos.x), y: Math.round(pos.y) };
       }
     }
     if (Object.keys(cleanPositions).length === INITIAL_AGENTS.length) {
@@ -7114,6 +7116,602 @@ function clearLocalState(storage) {
   } catch {
     // Ignore storage errors gracefully.
   }
+}
+
+  // --- graph-layout.js ---
+
+/**
+ * Pure camera mathematics and hierarchical graph layout algorithms.
+ *
+ * Strictly separates visual layout metadata from runtime delegation authority
+ * and communication permissions. Never mutates policies, grants capabilities,
+ * or fabricates runtime delegation.
+ */
+
+const WORLD_MIN = -50000;
+const WORLD_MAX = 50000;
+const CAMERA_PAN_MIN = -60000;
+const CAMERA_PAN_MAX = 60000;
+const MIN_ZOOM = 0.1;
+const MAX_ZOOM = 2.5;
+const DEFAULT_ORIENTATION = "lr";
+const VALID_ORIENTATIONS = Object.freeze(["lr", "tb"]);
+
+const DEFAULT_NODE_W = 208;
+const DEFAULT_NODE_H = 88;
+
+/**
+ * Presentation-only visual hierarchy hints for the built-in example team.
+ * Level 0: Orchestrator
+ * Level 1: Designer, Frontend, Bug reviewer
+ * Level 2: Backend
+ *
+ * This metadata is strictly for visual layout arrangement and does not imply
+ * or modify runtime delegation provenance or communication permissions.
+ */
+const EXAMPLE_VISUAL_HIERARCHY = Object.freeze({
+  orchestrator: Object.freeze({ visualParent: null, order: 0 }),
+  design: Object.freeze({ visualParent: "orchestrator", order: 0 }),
+  frontend: Object.freeze({ visualParent: "orchestrator", order: 1 }),
+  review: Object.freeze({ visualParent: "orchestrator", order: 2 }),
+  backend: Object.freeze({ visualParent: "frontend", order: 0 }),
+});
+
+function clampFinite(value, min, max, fallback = 0) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+function clampWorldCoord(value, fallback = 0) {
+  return Math.round(clampFinite(value, WORLD_MIN, WORLD_MAX, fallback));
+}
+
+function clampZoom(zoom, fallback = 1) {
+  const safe = clampFinite(zoom, MIN_ZOOM, MAX_ZOOM, fallback);
+  return Math.round(safe * 100) / 100;
+}
+
+function normalizeCamera(camera, fallback = { x: 0, y: 0, zoom: 1 }) {
+  const base = fallback || { x: 0, y: 0, zoom: 1 };
+  const x = clampFinite(camera?.x, CAMERA_PAN_MIN, CAMERA_PAN_MAX, base.x);
+  const y = clampFinite(camera?.y, CAMERA_PAN_MIN, CAMERA_PAN_MAX, base.y);
+  const zoom = clampZoom(camera?.zoom, base.zoom);
+  return {
+    x: Math.round(x * 100) / 100,
+    y: Math.round(y * 100) / 100,
+    zoom,
+  };
+}
+
+/**
+ * Converts a world coordinate into viewport-local CSS pixels.
+ */
+function worldToScreen(worldX, worldY, camera) {
+  const cam = normalizeCamera(camera);
+  return {
+    x: (worldX - cam.x) * cam.zoom,
+    y: (worldY - cam.y) * cam.zoom,
+  };
+}
+
+/**
+ * Converts viewport-local CSS pixels into world coordinates.
+ */
+function screenToWorld(screenX, screenY, camera) {
+  const cam = normalizeCamera(camera);
+  return {
+    x: cam.x + screenX / cam.zoom,
+    y: cam.y + screenY / cam.zoom,
+  };
+}
+
+/**
+ * Returns the SVG viewBox corresponding to `camera` and viewport CSS pixel size.
+ * Keeps 1 world unit = `camera.zoom` CSS pixels so native browser zoom scales
+ * graph content proportionally rather than shrinking it.
+ */
+function computeCameraViewBox(camera, viewportWidth, viewportHeight) {
+  const cam = normalizeCamera(camera);
+  const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1000;
+  const vh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 550;
+  return {
+    x: cam.x,
+    y: cam.y,
+    width: vw / cam.zoom,
+    height: vh / cam.zoom,
+  };
+}
+
+/**
+ * Computes a new camera zoomed to `nextZoom` while keeping the world point
+ * under `(anchorScreenX, anchorScreenY)` stationary on screen.
+ */
+function zoomCameraAtPoint(camera, nextZoom, anchorScreenX, anchorScreenY) {
+  const current = normalizeCamera(camera);
+  const clamped = clampZoom(nextZoom, current.zoom);
+  const sx = Number.isFinite(anchorScreenX) ? anchorScreenX : 0;
+  const sy = Number.isFinite(anchorScreenY) ? anchorScreenY : 0;
+  const worldAnchor = screenToWorld(sx, sy, current);
+  return normalizeCamera({
+    x: worldAnchor.x - sx / clamped,
+    y: worldAnchor.y - sy / clamped,
+    zoom: clamped,
+  });
+}
+
+/**
+ * Pans camera by a pointer drag delta measured in viewport CSS pixels.
+ */
+function panCameraByScreenDelta(camera, dxScreen, dyScreen) {
+  const current = normalizeCamera(camera);
+  const dx = Number.isFinite(dxScreen) ? dxScreen : 0;
+  const dy = Number.isFinite(dyScreen) ? dyScreen : 0;
+  return normalizeCamera({
+    x: current.x - dx / current.zoom,
+    y: current.y - dy / current.zoom,
+    zoom: current.zoom,
+  });
+}
+
+/**
+ * Computes the union world bounding box for a set of nodes.
+ */
+function computeNodesBounds(agents, positions) {
+  if (!Array.isArray(agents) || agents.length === 0) {
+    return null;
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const agent of agents) {
+    const pos = positions?.[agent.id] || { x: agent.x || 0, y: agent.y || 0 };
+    if (!Number.isFinite(pos.x) || !Number.isFinite(pos.y)) continue;
+    const w = Number.isFinite(agent.w) && agent.w > 0 ? agent.w : DEFAULT_NODE_W;
+    const h = Number.isFinite(agent.h) && agent.h > 0 ? agent.h : DEFAULT_NODE_H;
+    if (pos.x < minX) minX = pos.x;
+    if (pos.y < minY) minY = pos.y;
+    if (pos.x + w > maxX) maxX = pos.x + w;
+    if (pos.y + h > maxY) maxY = pos.y + h;
+  }
+  if (!Number.isFinite(minX)) return null;
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+    centerX: (minX + maxX) / 2,
+    centerY: (minY + maxY) / 2,
+  };
+}
+
+/**
+ * Computes a camera framing all visible nodes with world-space padding.
+ * Caps automatic zoom at `maxFitZoom` (default 1.0) so small teams never blow up.
+ */
+function computeFitCamera(
+  agents,
+  positions,
+  viewportWidth,
+  viewportHeight,
+  options = {}
+) {
+  const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1000;
+  const vh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 550;
+  const requestedPad = Number.isFinite(options.padding) ? Math.max(0, options.padding) : 48;
+  const padding = Math.min(requestedPad, Math.max(16, Math.round(Math.min(vw, vh) * 0.12)));
+  const maxFitZoom = Number.isFinite(options.maxFitZoom) ? options.maxFitZoom : 1;
+
+  const bounds = computeNodesBounds(agents, positions);
+  if (!bounds) {
+    return normalizeCamera({ x: 0, y: 0, zoom: 1 });
+  }
+
+  const paddedW = Math.max(1, bounds.width + padding * 2);
+  const paddedH = Math.max(1, bounds.height + padding * 2);
+  const rawZoom = Math.min(vw / paddedW, vh / paddedH, maxFitZoom);
+  // Floor to 2 decimals when zooming out so rounding never clips outer node edges.
+  const zoom = clampZoom(Math.floor(rawZoom * 100) / 100, 1);
+
+  const visibleWorldW = vw / zoom;
+  const visibleWorldH = vh / zoom;
+  return normalizeCamera({
+    x: bounds.centerX - visibleWorldW / 2,
+    y: bounds.centerY - visibleWorldH / 2,
+    zoom,
+  });
+}
+
+/**
+ * Resets zoom to 100% anchored at the current viewport center.
+ */
+function computeResetZoomCamera(camera, viewportWidth, viewportHeight) {
+  const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1000;
+  const vh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 550;
+  return zoomCameraAtPoint(camera, 1, vw / 2, vh / 2);
+}
+
+/**
+ * Resolves presentation parents for hierarchical layout.
+ *
+ * Priority:
+ * 1. Real authoritative delegation metadata (`delegationParents` map or `agent.delegationParentId(s)`).
+ * 2. Explicit presentation-only layout hints (`visualHierarchy`, defaulting to `EXAMPLE_VISUAL_HIERARCHY`
+ *    when enabled and applicable).
+ * 3. Deterministic visual fallback: if an orchestrator exists, workers without explicit parents sit at
+ *    level 1 below the orchestrator; otherwise nodes remain independent roots.
+ *
+ * Never inspects communication permissions or directed routes.
+ */
+function resolveLayoutParents(agents, options = {}) {
+  const ids = new Set(agents.map((a) => a.id));
+  const orchestrator = agents.find((a) => a.coreRole === "orchestrator" || a.id === "orchestrator");
+  const delegationParents = options.delegationParents || null;
+  const useExampleHints = options.useExampleVisualHints !== false;
+  const visualHints = options.visualHierarchy ?? (useExampleHints ? EXAMPLE_VISUAL_HIERARCHY : null);
+  const allowOrchestratorFallback = options.fallbackToOrchestrator !== false;
+
+  const parentMap = new Map();
+  const orderMap = new Map();
+
+  agents.forEach((agent, index) => {
+    orderMap.set(agent.id, index);
+
+    // 1. Authoritative delegation metadata when explicitly provided.
+    let rawParents = null;
+    if (delegationParents && Object.hasOwn(delegationParents, agent.id)) {
+      rawParents = delegationParents[agent.id];
+    } else if (agent.delegationParentIds !== undefined) {
+      rawParents = agent.delegationParentIds;
+    } else if (agent.delegationParentId !== undefined) {
+      rawParents = agent.delegationParentId;
+    }
+
+    if (rawParents !== null && rawParents !== undefined) {
+      const list = (Array.isArray(rawParents) ? rawParents : [rawParents]).filter(
+        (pid) => typeof pid === "string" && pid !== agent.id && ids.has(pid)
+      );
+      parentMap.set(agent.id, Array.from(new Set(list)));
+      return;
+    }
+
+    // 2. Explicit presentation-only layout hints.
+    if (visualHints && Object.hasOwn(visualHints, agent.id)) {
+      const hint = visualHints[agent.id];
+      if (typeof hint?.order === "number" && Number.isFinite(hint.order)) {
+        orderMap.set(agent.id, hint.order);
+      }
+      const rawHintParents = hint?.visualParents ?? hint?.visualParent;
+      const list = (Array.isArray(rawHintParents) ? rawHintParents : rawHintParents ? [rawHintParents] : []).filter(
+        (pid) => typeof pid === "string" && pid !== agent.id && ids.has(pid)
+      );
+      if (list.length > 0) {
+        parentMap.set(agent.id, Array.from(new Set(list)));
+        return;
+      }
+      if (rawHintParents === null) {
+        parentMap.set(agent.id, []);
+        return;
+      }
+      // Missing hinted parent (e.g., removed node) falls through to fallback below.
+    }
+
+    // 3. Deterministic visual fallback (not claiming runtime delegation).
+    if (allowOrchestratorFallback && orchestrator && agent.id !== orchestrator.id) {
+      parentMap.set(agent.id, [orchestrator.id]);
+    } else {
+      parentMap.set(agent.id, []);
+    }
+  });
+
+  return { parentMap, orderMap, orchestratorId: orchestrator?.id || null };
+}
+
+/**
+ * Computes deterministic, non-overlapping hierarchical coordinates for all agents.
+ *
+ * Supports:
+ * - `"lr"` (left-to-right, default) and `"tb"` (top-to-bottom)
+ * - Arbitrary delegation depth
+ * - Cycles (broken deterministically without hanging)
+ * - Multiple potential parents (topological max-parent-level layering)
+ * - Disconnected components / missing hierarchy info
+ * - Variable node dimensions
+ * - Large graphs
+ */
+function computeHierarchicalLayout(agents, options = {}) {
+  if (!Array.isArray(agents) || agents.length === 0) {
+    return {};
+  }
+
+  const orientation = options.orientation === "tb" ? "tb" : "lr";
+  const originX = Number.isFinite(options.originX) ? options.originX : 40;
+  const originY = Number.isFinite(options.originY) ? options.originY : 40;
+  const levelGapX = Number.isFinite(options.levelGapX) ? options.levelGapX : 108;
+  const siblingGapY = Number.isFinite(options.siblingGapY) ? options.siblingGapY : 48;
+  const levelGapY = Number.isFinite(options.levelGapY) ? options.levelGapY : 92;
+  const siblingGapX = Number.isFinite(options.siblingGapX) ? options.siblingGapX : 64;
+  const componentGap = Number.isFinite(options.componentGap) ? options.componentGap : 84;
+
+  const agentById = new Map(agents.map((a) => [a.id, a]));
+  const { parentMap, orderMap, orchestratorId } = resolveLayoutParents(agents, options);
+
+  // Break cycles deterministically on the parent->child directed graph using DFS.
+  const childrenMap = new Map(agents.map((a) => [a.id, []]));
+  const effectiveParents = new Map(agents.map((a) => [a.id, []]));
+  for (const agent of agents) {
+    for (const pid of parentMap.get(agent.id) || []) {
+      childrenMap.get(pid)?.push(agent.id);
+    }
+  }
+
+  const visitOrder = [...agents]
+    .sort((a, b) => {
+      if (a.id === orchestratorId) return -1;
+      if (b.id === orchestratorId) return 1;
+      const aRoots = (parentMap.get(a.id)?.length || 0) === 0 ? 0 : 1;
+      const bRoots = (parentMap.get(b.id)?.length || 0) === 0 ? 0 : 1;
+      if (aRoots !== bRoots) return aRoots - bRoots;
+      return (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0);
+    })
+    .map((a) => a.id);
+
+  // Iterative cycle-breaking DFS to support large graphs safely without recursion limits.
+  const state = new Map(); // 0/undefined = unvisited, 1 = visiting, 2 = done
+  for (const startId of visitOrder) {
+    if (state.get(startId) === 2) continue;
+    const stack = [{ id: startId, childIdx: 0 }];
+    state.set(startId, 1);
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const kids = childrenMap.get(frame.id) || [];
+      if (frame.childIdx < kids.length) {
+        const nextId = kids[frame.childIdx++];
+        const st = state.get(nextId);
+        if (st === 1) {
+          // Back-edge creates a cycle; omit it from effectiveParents.
+          continue;
+        }
+        effectiveParents.get(nextId).push(frame.id);
+        if (!st) {
+          state.set(nextId, 1);
+          stack.push({ id: nextId, childIdx: 0 });
+        }
+      } else {
+        state.set(frame.id, 2);
+        stack.pop();
+      }
+    }
+  }
+
+  // Compute acyclic topological levels (longest path from roots) via Kahn's algorithm.
+  const inDegree = new Map();
+  const dagChildren = new Map(agents.map((a) => [a.id, []]));
+  for (const agent of agents) {
+    const parents = effectiveParents.get(agent.id) || [];
+    inDegree.set(agent.id, parents.length);
+    for (const pid of parents) {
+      dagChildren.get(pid).push(agent.id);
+    }
+  }
+
+  const levelOf = new Map();
+  const queue = [];
+  for (const id of visitOrder) {
+    if ((inDegree.get(id) || 0) === 0) {
+      levelOf.set(id, 0);
+      queue.push(id);
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const curr = queue[head++];
+    const currLevel = levelOf.get(curr) || 0;
+    for (const childId of dagChildren.get(curr) || []) {
+      const prevLevel = levelOf.get(childId) ?? 0;
+      if (currLevel + 1 > prevLevel) {
+        levelOf.set(childId, currLevel + 1);
+      }
+      const nextDeg = (inDegree.get(childId) || 1) - 1;
+      inDegree.set(childId, nextDeg);
+      if (nextDeg === 0) {
+        queue.push(childId);
+      }
+    }
+  }
+
+  // Safety fallback in case any node was left without a level.
+  for (const agent of agents) {
+    if (!levelOf.has(agent.id)) levelOf.set(agent.id, 0);
+  }
+
+  // Group into weakly connected components so disconnected agents stay cleanly separated.
+  const undirected = new Map(agents.map((a) => [a.id, new Set()]));
+  for (const agent of agents) {
+    for (const pid of effectiveParents.get(agent.id) || []) {
+      undirected.get(agent.id).add(pid);
+      undirected.get(pid).add(agent.id);
+    }
+  }
+
+  const compVisited = new Set();
+  const components = [];
+  for (const id of visitOrder) {
+    if (compVisited.has(id)) continue;
+    const comp = [];
+    const bfs = [id];
+    compVisited.add(id);
+    for (let i = 0; i < bfs.length; i++) {
+      const curr = bfs[i];
+      comp.push(curr);
+      for (const nb of undirected.get(curr)) {
+        if (!compVisited.has(nb)) {
+          compVisited.add(nb);
+          bfs.push(nb);
+        }
+      }
+    }
+    components.push(comp);
+  }
+
+  // Layout each connected component independently and stack components cleanly.
+  const positions = {};
+  let nextComponentOffset = orientation === "lr" ? originY : originX;
+
+  for (const comp of components) {
+    const maxLevel = Math.max(...comp.map((id) => levelOf.get(id) || 0));
+    const levels = Array.from({ length: maxLevel + 1 }, () => []);
+    for (const id of comp) {
+      levels[levelOf.get(id) || 0].push(id);
+    }
+
+    // Order each level using parent barycenter + deterministic order tie-breaker.
+    const slotIndexById = new Map();
+    for (let lvl = 0; lvl <= maxLevel; lvl++) {
+      levels[lvl].sort((a, b) => {
+        if (lvl > 0) {
+          const avgParent = (id) => {
+            const ps = effectiveParents.get(id) || [];
+            if (ps.length === 0) return Infinity;
+            const sum = ps.reduce((acc, pid) => acc + (slotIndexById.get(pid) ?? 0), 0);
+            return sum / ps.length;
+          };
+          const diff = avgParent(a) - avgParent(b);
+          if (Math.abs(diff) > 0.001) return diff;
+        }
+        return (orderMap.get(a) ?? 0) - (orderMap.get(b) ?? 0);
+      });
+      levels[lvl].forEach((id, idx) => slotIndexById.set(id, idx));
+    }
+
+    const getDim = (id) => {
+      const ag = agentById.get(id);
+      return {
+        w: Number.isFinite(ag?.w) && ag.w > 0 ? ag.w : DEFAULT_NODE_W,
+        h: Number.isFinite(ag?.h) && ag.h > 0 ? ag.h : DEFAULT_NODE_H,
+      };
+    };
+
+    if (orientation === "lr") {
+      // Compute primary X offset for each level column.
+      const colWidths = levels.map((ids) =>
+        Math.max(DEFAULT_NODE_W, ...ids.map((id) => getDim(id).w))
+      );
+      const colX = [];
+      let cursorX = originX;
+      for (let lvl = 0; lvl <= maxLevel; lvl++) {
+        colX.push(cursorX);
+        cursorX += colWidths[lvl] + levelGapX;
+      }
+
+      // Compute total height of each column so shorter columns center vertically.
+      const colHeights = levels.map((ids) => {
+        const sumH = ids.reduce((acc, id) => acc + getDim(id).h, 0);
+        return sumH + Math.max(0, ids.length - 1) * siblingGapY;
+      });
+      const maxColHeight = Math.max(...colHeights, DEFAULT_NODE_H);
+
+      for (let lvl = 0; lvl <= maxLevel; lvl++) {
+        const ids = levels[lvl];
+        let cursorY = nextComponentOffset + Math.round((maxColHeight - colHeights[lvl]) / 2);
+        // Align single child column directly with its parent's Y when it fits cleanly.
+        if (ids.length === 1 && lvl > 0) {
+          const ps = effectiveParents.get(ids[0]) || [];
+          const parentYs = ps
+            .map((pid) => positions[pid]?.y)
+            .filter((val) => typeof val === "number");
+          if (parentYs.length > 0) {
+            const avgY = Math.round(parentYs.reduce((a, b) => a + b, 0) / parentYs.length);
+            if (avgY >= nextComponentOffset && avgY + getDim(ids[0]).h <= nextComponentOffset + maxColHeight) {
+              cursorY = avgY;
+            }
+          }
+        }
+        for (const id of ids) {
+          const dim = getDim(id);
+          positions[id] = {
+            x: clampWorldCoord(colX[lvl]),
+            y: clampWorldCoord(cursorY),
+          };
+          cursorY += dim.h + siblingGapY;
+        }
+      }
+
+      nextComponentOffset += maxColHeight + componentGap;
+    } else {
+      // Top-to-bottom ("tb"): level advances along +Y, siblings spread along +X.
+      const rowHeights = levels.map((ids) =>
+        Math.max(DEFAULT_NODE_H, ...ids.map((id) => getDim(id).h))
+      );
+      const rowY = [];
+      let cursorY = originY;
+      for (let lvl = 0; lvl <= maxLevel; lvl++) {
+        rowY.push(cursorY);
+        cursorY += rowHeights[lvl] + levelGapY;
+      }
+
+      const rowWidths = levels.map((ids) => {
+        const sumW = ids.reduce((acc, id) => acc + getDim(id).w, 0);
+        return sumW + Math.max(0, ids.length - 1) * siblingGapX;
+      });
+      const maxRowWidth = Math.max(...rowWidths, DEFAULT_NODE_W);
+
+      for (let lvl = 0; lvl <= maxLevel; lvl++) {
+        const ids = levels[lvl];
+        let cursorX = nextComponentOffset + Math.round((maxRowWidth - rowWidths[lvl]) / 2);
+        if (ids.length === 1 && lvl > 0) {
+          const ps = effectiveParents.get(ids[0]) || [];
+          const parentCenters = ps
+            .map((pid) => {
+              const p = positions[pid];
+              if (!p) return null;
+              return p.x + getDim(pid).w / 2;
+            })
+            .filter((val) => typeof val === "number");
+          if (parentCenters.length > 0) {
+            const dim = getDim(ids[0]);
+            const targetX = Math.round(
+              parentCenters.reduce((a, b) => a + b, 0) / parentCenters.length - dim.w / 2
+            );
+            if (targetX >= nextComponentOffset && targetX + dim.w <= nextComponentOffset + maxRowWidth) {
+              cursorX = targetX;
+            }
+          }
+        }
+        for (const id of ids) {
+          const dim = getDim(id);
+          positions[id] = {
+            x: clampWorldCoord(cursorX),
+            y: clampWorldCoord(rowY[lvl]),
+          };
+          cursorX += dim.w + siblingGapX;
+        }
+      }
+
+      nextComponentOffset += maxRowWidth + componentGap;
+    }
+  }
+
+  return positions;
+}
+
+/**
+ * Checks whether `positions` matches the auto-arranged hierarchical layout for `agents`.
+ */
+function matchesLayoutPositions(positions, expectedPositions, agents) {
+  if (!positions || !expectedPositions) return false;
+  for (const agent of agents) {
+    const a = positions[agent.id];
+    const b = expectedPositions[agent.id];
+    if (!a || !b) return false;
+    if (Math.round(a.x) !== Math.round(b.x) || Math.round(a.y) !== Math.round(b.y)) {
+      return false;
+    }
+  }
+  return true;
 }
 
   // --- policy-store.js ---
@@ -7556,17 +8154,19 @@ class PolicyStore {
   // --- geometry.js ---
 
 /**
- * SVG graph geometry, canonical & dynamic obstacle-aware edge routing,
- * polyline sampling, tangent orientation, and bidirectional lane separation.
+ * SVG graph geometry, canonical & unbounded obstacle-aware edge routing,
+ * port distribution, label placement, polyline sampling, tangent orientation,
+ * and bidirectional lane separation.
  */
+
 
 const DEFAULT_POS_BY_ID = Object.fromEntries(
   INITIAL_AGENTS.map((a) => [a.id, { x: a.x, y: a.y, w: a.w, h: a.h }])
 );
 
 /**
- * Approved prototype routes for all 9 initial pairs plus the 10th pair (`db`: Designer <-> Backend)
- * routed through the open upper corridor y=196 so no line crosses through Frontend.
+ * Approved legacy routes for the classic DashboardController default layout
+ * (only active when all 5 INITIAL_AGENTS are at their exact legacy coordinates).
  */
 const CANONICAL_ROUTES = Object.freeze({
   od: Object.freeze({
@@ -7660,28 +8260,95 @@ function isDefaultLayout(nodePositions, agents = INITIAL_AGENTS) {
 }
 
 function positionFree(agent, { x, y }, positions, agents) {
-  return agents.every(a => {
+  const w = agent.w || 208;
+  const h = agent.h || 88;
+  return agents.every((a) => {
     const p = positions[a.id];
-    return a.id === agent.id || !p || x + agent.w <= p.x || p.x + a.w <= x ||
-      y + agent.h <= p.y || p.y + a.h <= y;
+    const aw = a.w || 208;
+    const ah = a.h || 88;
+    return (
+      a.id === agent.id ||
+      !p ||
+      x + w <= p.x ||
+      p.x + aw <= x ||
+      y + h <= p.y ||
+      p.y + ah <= y
+    );
   });
 }
 
-// Only place new nodes. Existing workspace coordinates always take priority.
-function availablePosition(agent, positions, agents) {
-  const others = agents.filter(a => a.id !== agent.id && positions[a.id]);
+/**
+ * Finds a free non-overlapping world coordinate for a newly added agent without
+ * clamping to the legacy 1000x550 viewport. Existing workspace coordinates always
+ * take priority.
+ */
+function availablePosition(agent, positions, agents, orientation = "lr") {
+  const others = agents.filter((a) => a.id !== agent.id && positions[a.id]);
   const free = (x, y) => positionFree(agent, { x, y }, positions, others);
-  const { x, y } = agent;
-  if (free(x, y)) return { x, y };
-  const xs = [16, ...others.map(a => positions[a.id].x + a.w + 12), ...others.map(a => positions[a.id].x + a.w)];
-  const ys = [16, ...others.map(a => positions[a.id].y + a.h + 12), ...others.map(a => positions[a.id].y + a.h)];
-  for (const top of ys) {
-    for (const left of xs) {
-      if (left + agent.w <= VIEWBOX.width - 16 && top + agent.h <= VIEWBOX.height - 16 &&
-          free(left, top)) return { x: left, y: top };
+  const w = agent.w || 208;
+  const h = agent.h || 88;
+
+  if (others.length === 0) {
+    return { x: clampWorldCoord(agent.x ?? 40), y: clampWorldCoord(agent.y ?? 40) };
+  }
+
+  // Prefer placing new workers cleanly in the level-1 band of the active orientation.
+  const orch = others.find((a) => a.coreRole === "orchestrator" || a.id === "orchestrator");
+  const candidates = [];
+
+  if (orch) {
+    const op = positions[orch.id];
+    const ow = orch.w || 220;
+    const oh = orch.h || 88;
+    const peers = others.filter((a) => a.id !== orch.id);
+    if (orientation === "tb") {
+      const bandY = op.y + oh + 92;
+      const bandPeers = peers.filter((a) => Math.abs(positions[a.id].y - bandY) < 60);
+      if (bandPeers.length > 0) {
+        const rightMost = Math.max(...bandPeers.map((a) => positions[a.id].x + (a.w || 208)));
+        candidates.push({ x: rightMost + 64, y: bandY });
+      }
+      candidates.push({ x: op.x, y: bandY });
+    } else {
+      const bandX = op.x + ow + 104;
+      const bandPeers = peers.filter((a) => Math.abs(positions[a.id].x - bandX) < 60);
+      if (bandPeers.length > 0) {
+        const bottomMost = Math.max(...bandPeers.map((a) => positions[a.id].y + (a.h || 88)));
+        candidates.push({ x: bandX, y: bottomMost + 40 });
+      }
+      candidates.push({ x: bandX, y: op.y });
     }
   }
-  return { x, y };
+
+  if (Number.isFinite(agent.x) && Number.isFinite(agent.y)) {
+    candidates.push({ x: agent.x, y: agent.y });
+  }
+
+  const maxY = Math.max(...others.map((a) => positions[a.id].y + (a.h || 88)));
+  const minX = Math.min(...others.map((a) => positions[a.id].x));
+  const maxX = Math.max(...others.map((a) => positions[a.id].x + (a.w || 208)));
+  const minY = Math.min(...others.map((a) => positions[a.id].y));
+
+  for (const cand of candidates) {
+    const cx = clampWorldCoord(cand.x);
+    const cy = clampWorldCoord(cand.y);
+    if (free(cx, cy)) return { x: cx, y: cy };
+  }
+
+  // Deterministic unbounded grid fallback around existing nodes.
+  for (let row = 0; row < 12; row++) {
+    for (let col = 0; col < 12; col++) {
+      const cx = clampWorldCoord(
+        orientation === "tb" ? minX + col * (w + 48) : maxX + 80 + col * (w + 48)
+      );
+      const cy = clampWorldCoord(
+        orientation === "tb" ? maxY + 64 + row * (h + 40) : minY + row * (h + 40)
+      );
+      if (free(cx, cy)) return { x: cx, y: cy };
+    }
+  }
+
+  return { x: clampWorldCoord(maxX + 80), y: clampWorldCoord(maxY + 64) };
 }
 
 function getNodeBox(agentId, nodePositions, agentsById = null) {
@@ -7715,7 +8382,6 @@ function segmentIntersectsRect(p1, p2, rect, pad = 10) {
 
   if (maxX < rx1 || minX > rx2 || maxY < ry1 || minY > ry2) return false;
 
-  // Axis-aligned segments (our orthogonal routes)
   if (Math.abs(p1.x - p2.x) < 0.01) {
     return p1.x >= rx1 && p1.x <= rx2 && maxY >= ry1 && minY <= ry2;
   }
@@ -7725,11 +8391,11 @@ function segmentIntersectsRect(p1, p2, rect, pad = 10) {
   return true;
 }
 
-function pathHitsAnyNode(points, excludeIds, allBoxes) {
+function pathHitsAnyNode(points, excludeIds, allBoxes, pad = 8) {
   for (const box of allBoxes) {
     if (excludeIds.has(box.id)) continue;
     for (let i = 0; i < points.length - 1; i++) {
-      if (segmentIntersectsRect(points[i], points[i + 1], box, 8)) {
+      if (segmentIntersectsRect(points[i], points[i + 1], box, pad)) {
         return true;
       }
     }
@@ -7737,113 +8403,339 @@ function pathHitsAnyNode(points, excludeIds, allBoxes) {
   return false;
 }
 
+function chooseAttachmentSides(a, b) {
+  const dx = b.cx - a.cx;
+  const dy = b.cy - a.cy;
+  const horizGap = dx >= 0 ? b.x - (a.x + a.w) : a.x - (b.x + b.w);
+  const vertGap = dy >= 0 ? b.y - (a.y + a.h) : a.y - (b.y + b.h);
+
+  // Prefer side facing a clear horizontal gap when nodes are side-by-side, or vertical gap when stacked.
+  if (horizGap > 18 && (vertGap <= 18 || Math.abs(dx) >= Math.abs(dy) * 0.7)) {
+    return dx >= 0
+      ? { sideA: "right", sideB: "left", axis: "h" }
+      : { sideA: "left", sideB: "right", axis: "h" };
+  }
+  if (vertGap > 18 && (horizGap <= 18 || Math.abs(dy) >= Math.abs(dx) * 0.7)) {
+    return dy >= 0
+      ? { sideA: "bottom", sideB: "top", axis: "v" }
+      : { sideA: "top", sideB: "bottom", axis: "v" };
+  }
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0
+      ? { sideA: "right", sideB: "left", axis: "h" }
+      : { sideA: "left", sideB: "right", axis: "h" };
+  }
+  return dy >= 0
+    ? { sideA: "bottom", sideB: "top", axis: "v" }
+    : { sideA: "top", sideB: "bottom", axis: "v" };
+}
+
+function portPoint(box, side, fraction, standoff = 2) {
+  const insetX = Math.min(20, box.w * 0.2);
+  const insetY = Math.min(18, box.h * 0.24);
+  if (side === "left") {
+    return { x: box.x - standoff, y: box.y + insetY + (box.h - insetY * 2) * fraction };
+  }
+  if (side === "right") {
+    return { x: box.x + box.w + standoff, y: box.y + insetY + (box.h - insetY * 2) * fraction };
+  }
+  if (side === "top") {
+    return { x: box.x + insetX + (box.w - insetX * 2) * fraction, y: box.y - standoff };
+  }
+  return { x: box.x + insetX + (box.w - insetX * 2) * fraction, y: box.y + box.h + standoff };
+}
+
+function dedupePoints(points) {
+  const clean = [];
+  for (const pt of points) {
+    const rounded = {
+      x: Math.round(pt.x * 10) / 10,
+      y: Math.round(pt.y * 10) / 10,
+    };
+    const prev = clean[clean.length - 1];
+    if (!prev || Math.hypot(rounded.x - prev.x, rounded.y - prev.y) > 0.5) {
+      clean.push(rounded);
+    }
+  }
+  // Remove redundant collinear middle points.
+  const simplified = [];
+  for (let i = 0; i < clean.length; i++) {
+    const prev = simplified[simplified.length - 1];
+    const curr = clean[i];
+    const next = clean[i + 1];
+    if (
+      prev &&
+      next &&
+      ((Math.abs(prev.x - curr.x) < 0.2 && Math.abs(curr.x - next.x) < 0.2) ||
+        (Math.abs(prev.y - curr.y) < 0.2 && Math.abs(curr.y - next.y) < 0.2))
+    ) {
+      continue;
+    }
+    simplified.push(curr);
+  }
+  return simplified;
+}
+
+function computeLabelPosition(points, placedLabels, allBoxes) {
+  if (!points || points.length < 2) return { x: 0, y: 0 };
+  // Pick longest clear segment for label readability.
+  let bestIdx = 0;
+  let bestLen = -1;
+  for (let i = 0; i < points.length - 1; i++) {
+    const len = Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
+    if (len > bestLen) {
+      bestLen = len;
+      bestIdx = i;
+    }
+  }
+  const p0 = points[bestIdx];
+  const p1 = points[bestIdx + 1];
+  const horiz = Math.abs(p1.y - p0.y) <= Math.abs(p1.x - p0.x);
+  const baseX = (p0.x + p1.x) / 2;
+  const baseY = (p0.y + p1.y) / 2;
+
+  const offsets = horiz
+    ? [
+        { dx: 0, dy: -10 },
+        { dx: 0, dy: 16 },
+        { dx: 0, dy: -22 },
+        { dx: 0, dy: 28 },
+      ]
+    : [
+        { dx: 38, dy: 4 },
+        { dx: -38, dy: 4 },
+        { dx: 48, dy: 4 },
+        { dx: -48, dy: 4 },
+      ];
+
+  const collides = (x, y) => {
+    const box = { x: x - 34, y: y - 10, w: 68, h: 16 };
+    for (const prev of placedLabels) {
+      if (
+        !(
+          box.x + box.w < prev.x ||
+          prev.x + prev.w < box.x ||
+          box.y + box.h < prev.y ||
+          prev.y + prev.h < box.y
+        )
+      ) {
+        return true;
+      }
+    }
+    for (const node of allBoxes) {
+      if (
+        !(
+          box.x + box.w < node.x - 6 ||
+          node.x + node.w + 6 < box.x ||
+          box.y + box.h < node.y - 6 ||
+          node.y + node.h + 6 < box.y
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let chosen = { x: baseX + offsets[0].dx, y: baseY + offsets[0].dy };
+  for (const off of offsets) {
+    const cx = Math.round((baseX + off.dx) * 10) / 10;
+    const cy = Math.round((baseY + off.dy) * 10) / 10;
+    if (!collides(cx, cy)) {
+      chosen = { x: cx, y: cy };
+      break;
+    }
+  }
+  placedLabels.push({ x: chosen.x - 34, y: chosen.y - 9, w: 68, h: 16 });
+  return chosen;
+}
+
 /**
- * Computes clean orthogonal waypoints from connection.agentA to connection.agentB.
- * Preserves the exact approved prototype paths when nodes are in default positions,
- * and dynamically avoids other node interiors if nodes are moved.
+ * Computes geometry for all visible connections simultaneously so ports fan out
+ * cleanly along shared node sides, parallel orthogonal corridors separate,
+ * obstacle bypasses stay in unbounded world space, and labels avoid overlaps.
+ */
+function computeAllConnectionGeometries(
+  connections,
+  nodePositions,
+  agents = INITIAL_AGENTS
+) {
+  const result = new Map();
+  if (!Array.isArray(connections) || connections.length === 0) {
+    return result;
+  }
+
+  const useCanonical = isDefaultLayout(nodePositions, agents);
+  if (useCanonical) {
+    let allCanonical = true;
+    for (const conn of connections) {
+      const canonical = CANONICAL_ROUTES[conn.id];
+      if (!canonical) {
+        allCanonical = false;
+        break;
+      }
+      const pts = canonical.points.map((p) => ({ x: p.x, y: p.y }));
+      result.set(conn.id, {
+        points: pts,
+        d: polylineToSvgPath(pts),
+        labelPos: canonical.labelPos
+          ? { ...canonical.labelPos }
+          : getPolylineMidpoint(pts),
+      });
+    }
+    if (allCanonical) return result;
+    result.clear();
+  }
+
+  const agentsById = Object.fromEntries(agents.map((ag) => [ag.id, ag]));
+  const allBoxes = agents.map((ag) => getNodeBox(ag.id, nodePositions, agentsById));
+  const boxById = Object.fromEntries(allBoxes.map((b) => [b.id, b]));
+
+  const minAllX = Math.min(...allBoxes.map((b) => b.x));
+  const maxAllX = Math.max(...allBoxes.map((b) => b.x + b.w));
+  const minAllY = Math.min(...allBoxes.map((b) => b.y));
+  const maxAllY = Math.max(...allBoxes.map((b) => b.y + b.h));
+
+  // Assign attachment sides and group ports per (node, side) to distribute evenly.
+  const metaById = new Map();
+  const portGroups = new Map();
+
+  for (const conn of connections) {
+    const a = boxById[conn.agentA] || getNodeBox(conn.agentA, nodePositions, agentsById);
+    const b = boxById[conn.agentB] || getNodeBox(conn.agentB, nodePositions, agentsById);
+    const sides = chooseAttachmentSides(a, b);
+    metaById.set(conn.id, { conn, a, b, ...sides });
+
+    const keyA = `${a.id}:${sides.sideA}`;
+    const keyB = `${b.id}:${sides.sideB}`;
+    if (!portGroups.has(keyA)) portGroups.set(keyA, []);
+    if (!portGroups.has(keyB)) portGroups.set(keyB, []);
+    portGroups.get(keyA).push({
+      connId: conn.id,
+      sortKey: sides.sideA === "left" || sides.sideA === "right" ? b.cy : b.cx,
+    });
+    portGroups.get(keyB).push({
+      connId: conn.id,
+      sortKey: sides.sideB === "left" || sides.sideB === "right" ? a.cy : a.cx,
+    });
+  }
+
+  const portFraction = new Map();
+  for (const [key, list] of portGroups.entries()) {
+    list.sort((u, v) => u.sortKey - v.sortKey || u.connId.localeCompare(v.connId));
+    const count = list.length;
+    list.forEach((item, idx) => {
+      const frac = count === 1 ? 0.5 : (idx + 0.5) / count;
+      portFraction.set(`${key}:${item.connId}`, { frac, idx, count });
+    });
+  }
+
+  const placedLabels = [];
+  let bypassLane = 0;
+
+  for (const conn of connections) {
+    const meta = metaById.get(conn.id);
+    const { a, b, sideA, sideB, axis } = meta;
+    const exclude = new Set([a.id, b.id]);
+
+    const infoA = portFraction.get(`${a.id}:${sideA}:${conn.id}`) || { frac: 0.5, idx: 0, count: 1 };
+    const infoB = portFraction.get(`${b.id}:${sideB}:${conn.id}`) || { frac: 0.5, idx: 0, count: 1 };
+
+    const start = portPoint(a, sideA, infoA.frac);
+    const end = portPoint(b, sideB, infoB.frac);
+
+    const candidates = [];
+    const laneOffset = ((infoA.idx - (infoA.count - 1) / 2) || 0) * 12;
+
+    if (axis === "h") {
+      const span = end.x - start.x;
+      const baseMidX = (start.x + end.x) / 2;
+      const clampedOffset = Math.max(-Math.abs(span) * 0.25, Math.min(Math.abs(span) * 0.25, laneOffset));
+      const midX = baseMidX + clampedOffset;
+      candidates.push([
+        start,
+        { x: midX, y: start.y },
+        { x: midX, y: end.y },
+        end,
+      ]);
+    } else {
+      const span = end.y - start.y;
+      const baseMidY = (start.y + end.y) / 2;
+      const clampedOffset = Math.max(-Math.abs(span) * 0.25, Math.min(Math.abs(span) * 0.25, laneOffset));
+      const midY = baseMidY + clampedOffset;
+      candidates.push([
+        start,
+        { x: start.x, y: midY },
+        { x: end.x, y: midY },
+        end,
+      ]);
+    }
+
+    // Unbounded obstacle-aware corridor bypasses (local first, then outer perimeter).
+    const stagger = (bypassLane % 4) * 14;
+    const localTopY = Math.min(a.y, b.y) - 34 - stagger;
+    const localBotY = Math.max(a.y + a.h, b.y + b.h) + 34 + stagger;
+    const localRightX = Math.max(a.x + a.w, b.x + b.w) + 38 + stagger;
+    const localLeftX = Math.min(a.x, b.x) - 38 - stagger;
+
+    const topA = portPoint(a, "top", infoA.frac);
+    const topB = portPoint(b, "top", infoB.frac);
+    const botA = portPoint(a, "bottom", infoA.frac);
+    const botB = portPoint(b, "bottom", infoB.frac);
+    const rightA = portPoint(a, "right", infoA.frac);
+    const rightB = portPoint(b, "right", infoB.frac);
+    const leftA = portPoint(a, "left", infoA.frac);
+    const leftB = portPoint(b, "left", infoB.frac);
+
+    candidates.push(
+      [topA, { x: topA.x, y: localTopY }, { x: topB.x, y: localTopY }, topB],
+      [botA, { x: botA.x, y: localBotY }, { x: botB.x, y: localBotY }, botB],
+      [rightA, { x: localRightX, y: rightA.y }, { x: localRightX, y: rightB.y }, rightB],
+      [leftA, { x: localLeftX, y: leftA.y }, { x: localLeftX, y: leftB.y }, leftB],
+      [topA, { x: topA.x, y: minAllY - 40 - stagger }, { x: topB.x, y: minAllY - 40 - stagger }, topB],
+      [botA, { x: botA.x, y: maxAllY + 40 + stagger }, { x: botB.x, y: maxAllY + 40 + stagger }, botB],
+      [rightA, { x: maxAllX + 44 + stagger, y: rightA.y }, { x: maxAllX + 44 + stagger, y: rightB.y }, rightB],
+      [leftA, { x: minAllX - 44 - stagger, y: leftA.y }, { x: minAllX - 44 - stagger, y: leftB.y }, leftB]
+    );
+
+    let chosen = candidates[0];
+    let usedBypass = false;
+    for (let i = 0; i < candidates.length; i++) {
+      if (!pathHitsAnyNode(candidates[i], exclude, allBoxes, 8)) {
+        chosen = candidates[i];
+        usedBypass = i > 0;
+        break;
+      }
+    }
+    if (usedBypass) bypassLane += 1;
+
+    const clean = dedupePoints(chosen);
+    const labelPos = conn.label
+      ? computeLabelPosition(clean, placedLabels, allBoxes)
+      : getPolylineMidpoint(clean);
+
+    result.set(conn.id, {
+      points: clean,
+      d: polylineToSvgPath(clean),
+      labelPos,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Computes clean orthogonal waypoints for a single connection.
+ * Preserves canonical legacy routes for DashboardController's default layout
+ * and dynamically routes around obstacles in unbounded world coordinates otherwise.
  */
 function computeConnectionGeometry(
   connection,
   nodePositions,
   agents = INITIAL_AGENTS
 ) {
-  const canonical = CANONICAL_ROUTES[connection.id];
-  if (canonical && isDefaultLayout(nodePositions, agents)) {
-    const pts = canonical.points.map((p) => ({ x: p.x, y: p.y }));
-    return {
-      points: pts,
-      d: polylineToSvgPath(pts),
-      labelPos: canonical.labelPos
-        ? { ...canonical.labelPos }
-        : getPolylineMidpoint(pts),
-    };
-  }
-
-  const agentsById = Object.fromEntries(agents.map((ag) => [ag.id, ag]));
-  const a = getNodeBox(connection.agentA, nodePositions, agentsById);
-  const b = getNodeBox(connection.agentB, nodePositions, agentsById);
-  const allBoxes = agents.map((ag) => getNodeBox(ag.id, nodePositions, agentsById));
-  const exclude = new Set([a.id, b.id]);
-
-  const dx = b.cx - a.cx;
-  const dy = b.cy - a.cy;
-
-  const candidates = [];
-
-  if (Math.abs(dy) >= Math.abs(dx) * 0.65) {
-    // Primarily vertical relationship
-    const aBottom = dy >= 0;
-    const start = { x: a.cx, y: aBottom ? a.y + a.h : a.y };
-    const end = { x: b.cx, y: aBottom ? b.y : b.y + b.h };
-    const midY = (start.y + end.y) / 2;
-    candidates.push([
-      start,
-      { x: start.x, y: midY },
-      { x: end.x, y: midY },
-      end,
-    ]);
-  } else {
-    // Primarily horizontal relationship
-    const aLeft = dx >= 0;
-    const start = { x: aLeft ? a.x + a.w : a.x, y: a.cy };
-    const end = { x: aLeft ? b.x : b.x + b.w, y: b.cy };
-    const midX = (start.x + end.x) / 2;
-    candidates.push([
-      start,
-      { x: midX, y: start.y },
-      { x: midX, y: end.y },
-      end,
-    ]);
-  }
-
-  // Corridor bypass candidates (above, below, right perimeter, left perimeter)
-  const topY = Math.max(18, Math.min(a.y, b.y) - 34);
-  candidates.push([
-    { x: a.cx, y: a.y },
-    { x: a.cx, y: topY },
-    { x: b.cx, y: topY },
-    { x: b.cx, y: b.y },
-  ]);
-
-  const botY = Math.min(VIEWBOX.height - 18, Math.max(a.y + a.h, b.y + b.h) + 34);
-  candidates.push([
-    { x: a.cx, y: a.y + a.h },
-    { x: a.cx, y: botY },
-    { x: b.cx, y: botY },
-    { x: b.cx, y: b.y + b.h },
-  ]);
-
-  const rightX = Math.min(VIEWBOX.width - 24, Math.max(a.x + a.w, b.x + b.w) + 36);
-  candidates.push([
-    { x: a.x + a.w, y: a.cy },
-    { x: rightX, y: a.cy },
-    { x: rightX, y: b.cy },
-    { x: b.x + b.w, y: b.cy },
-  ]);
-
-  let chosen = candidates[0];
-  for (const cand of candidates) {
-    if (!pathHitsAnyNode(cand, exclude, allBoxes)) {
-      chosen = cand;
-      break;
-    }
-  }
-
-  // Deduplicate adjacent identical points
-  const clean = [];
-  for (const pt of chosen) {
-    const prev = clean[clean.length - 1];
-    if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) > 0.5) {
-      clean.push({ x: Math.round(pt.x * 10) / 10, y: Math.round(pt.y * 10) / 10 });
-    }
-  }
-
-  const mid = getPolylineMidpoint(clean);
-  return {
-    points: clean,
-    d: polylineToSvgPath(clean),
-    labelPos: { x: mid.x, y: mid.y - 10 },
-  };
+  const map = computeAllConnectionGeometries([connection], nodePositions, agents);
+  return map.get(connection.id);
 }
 
 function polylineToSvgPath(points) {
@@ -7865,9 +8757,7 @@ function reversePolyline(points) {
 
 /**
  * Offsets a directed polyline to its right-hand side by `offsetPx`.
- * Because right-hand normal reverses when travel direction reverses,
- * opposite-direction messages on a bidirectional link naturally occupy
- * two cleanly separated visual lanes without overlapping.
+ * Opposite-direction messages on a bidirectional link occupy cleanly separated visual lanes.
  */
 function offsetPolyline(points, offsetPx) {
   if (!offsetPx || Math.abs(offsetPx) < 0.01 || points.length < 2) {
@@ -7879,7 +8769,6 @@ function offsetPolyline(points, offsetPx) {
     const dx = points[i + 1].x - points[i].x;
     const dy = points[i + 1].y - points[i].y;
     const len = Math.hypot(dx, dy) || 1;
-    // Right-hand normal of (dx, dy) in SVG coordinates (y-down)
     segNormals.push({ nx: -dy / len, ny: dx / len });
   }
 
@@ -7904,7 +8793,9 @@ function offsetPolyline(points, offsetPx) {
         const ux = bx / blen;
         const uy = by / blen;
         const dot = Math.max(0.45, ux * n1.nx + uy * n1.ny);
-        const scale = Math.min(Math.abs(offsetPx) * 1.6, Math.abs(offsetPx) / dot) * Math.sign(offsetPx);
+        const scale =
+          Math.min(Math.abs(offsetPx) * 1.6, Math.abs(offsetPx) / dot) *
+          Math.sign(offsetPx);
         result.push({ x: pt.x + ux * scale, y: pt.y + uy * scale });
       }
     }
@@ -7969,7 +8860,6 @@ function samplePolyline(points, distance) {
 
 /**
  * Extracts a sub-polyline trailing behind `endDist` of length `tailLength`.
- * Accurately follows 90-degree bends and never extends backward before the path start.
  */
 function slicePolylineTail(points, endDist, tailLength) {
   if (points.length < 2) return [];
@@ -8000,9 +8890,8 @@ function getPolylineMidpoint(points) {
 }
 
 /**
- * Computes a readable visual animation duration (2200–3900 ms at 1x) scaled gently
- * by connection length so short and long edges maintain coherent visual pacing.
- * Represents visual communication clarity only, never real provider latency.
+ * Computes a readable visual animation duration (2200-3900 ms at 1x) scaled gently
+ * by connection length. Represents visual communication clarity only.
  */
 function computeAnimationDurationMs(lengthPx) {
   const safeLen = Number.isFinite(lengthPx) && lengthPx > 0 ? lengthPx : 250;
@@ -10393,13 +11282,17 @@ class SimulatedDataSource {
   // --- graph-view.js ---
 
 /**
- * SVG Communication Map renderer.
+ * SVG Communication Map renderer with independent world-coordinate camera.
  *
  * Performs incremental partial DOM updates so active message animations are never
- * reset when selecting nodes, changing filters, or updating counters.
+ * reset when selecting nodes, changing filters, panning, zooming, or updating counters.
  */
 
 
+
+
+const EDGE_PAN_MARGIN_PX = 36;
+const EDGE_PAN_MAX_STEP_PX = 12;
 
 class GraphView {
   /**
@@ -10413,12 +11306,17 @@ class GraphView {
    *   onSelectConnection: (connectionId: string) => void,
    *   onNodeMove: (agentId: string, pos: {x:number,y:number}) => void,
    *   onNodeMoveEnd?: () => void,
+   *   onCameraChange?: (camera: {x:number,y:number,zoom:number}) => void,
+   *   onCameraChangeEnd?: (camera: {x:number,y:number,zoom:number}) => void,
+   *   onBackgroundClick?: () => void,
+   *   camera?: {x:number,y:number,zoom:number} | null,
    *   webCanvas?: boolean,
    * }} options
    */
   constructor(options) {
     this._svg = options.svgEl;
     this._doc = options.svgEl.ownerDocument || document;
+    this._canvasEl = options.svgEl.parentElement || null;
     this._edgesLayer = options.edgesLayerEl;
     this._nodesLayer = options.nodesLayerEl;
     this._agents = options.agents;
@@ -10428,29 +11326,257 @@ class GraphView {
     this._onSelectConnection = options.onSelectConnection;
     this._onNodeMove = options.onNodeMove;
     this._onNodeMoveEnd = options.onNodeMoveEnd;
+    this._onCameraChange = options.onCameraChange;
+    this._onCameraChangeEnd = options.onCameraChangeEnd;
+    this._onBackgroundClick = options.onBackgroundClick;
 
-    this._edgeElements = new Map(); // connectionId -> { line, hit, label }
-    this._edgeGeometries = new Map(); // connectionId -> { points, d, labelPos, bidirectional, agentA, agentB }
-    this._nodeElements = new Map(); // agentId -> { g, titleEl, nameText, roleText, statusText, agent }
-    this._webCanvas = options.webCanvas;
+    this._edgeElements = new Map();
+    this._edgeGeometries = new Map();
+    this._nodeElements = new Map();
+    this._hoveredAgentId = null;
+    this._focusedAgentId = null;
+    this._lastRenderState = null;
+    this._legendRelEl = this._doc.getElementById ? this._doc.getElementById("legendRelKey") : null;
+    this._webCanvas = Boolean(options.webCanvas);
     this._zoom = 1;
+    this._camera = normalizeCamera(options.camera || { x: 0, y: 0, zoom: 1 });
+    this._viewport = { width: VIEWBOX.width, height: VIEWBOX.height };
     this._dragState = null;
+    this._panState = null;
+    this._activePointers = new Map();
+    this._pinchState = null;
+    this._autoPanRaf = null;
+    this._guides = [];
+    this._abort = typeof AbortController === "function" ? new AbortController() : null;
 
     this._buildNodes();
-    if (this._webCanvas && typeof ResizeObserver === "function") {
-      this._labelObserver = new ResizeObserver(([entry]) => {
-        const width = entry.contentRect.width;
-        const density = width < 520 ? "compact" : width < 780 ? "medium" : "full";
-        if (!width || this._svg.dataset.density === density) return;
-        this._svg.dataset.density = density;
-        this.refitLabels();
-      });
-      this._labelObserver.observe(this._svg);
+
+    if (this._webCanvas) {
+      this._svg.setAttribute("preserveAspectRatio", "xMinYMin meet");
+      this._measureViewport();
+      this._applyCamera(false);
+      this._attachCanvasInteractions();
+
+      const observed = this._canvasEl || this._svg;
+      if (typeof ResizeObserver === "function" && observed) {
+        this._resizeObserver = new ResizeObserver(([entry]) => {
+          const w = entry?.contentRect?.width;
+          const h = entry?.contentRect?.height;
+          if (!w || !h) return;
+          if (Math.abs(w - this._viewport.width) < 0.5 && Math.abs(h - this._viewport.height) < 0.5) {
+            return;
+          }
+          // Preserve camera pan and zoom across panel toggles and browser resizes.
+          this._viewport = { width: w, height: h };
+          this._applyCamera(false);
+        });
+        this._resizeObserver.observe(observed);
+      }
     }
   }
 
   dispose() {
-    this._labelObserver?.disconnect();
+    this._resizeObserver?.disconnect();
+    this._abort?.abort();
+    this._stopAutoPan();
+    this._clearGuides();
+    this._setInteracting(false);
+  }
+
+  _setInteracting(active, mode = "") {
+    const body = this._doc?.body;
+    if (body?.classList) {
+      body.classList.toggle("graph-interacting", Boolean(active));
+    }
+    if (this._canvasEl?.classList) {
+      this._canvasEl.classList.toggle("is-dragging", Boolean(active && mode === "drag"));
+      this._canvasEl.classList.toggle("is-panning", Boolean(active && mode === "pan"));
+    }
+  }
+
+  _measureViewport() {
+    const target = this._canvasEl || this._svg;
+    if (target && typeof target.getBoundingClientRect === "function") {
+      const rect = target.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this._viewport = { width: rect.width, height: rect.height };
+        return this._viewport;
+      }
+    }
+    return this._viewport;
+  }
+
+  _getSvgRect() {
+    if (typeof this._svg.getBoundingClientRect === "function") {
+      const rect = this._svg.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this._viewport = { width: rect.width, height: rect.height };
+        return rect;
+      }
+    }
+    return null;
+  }
+
+  clientToWorld(clientX, clientY) {
+    if (this._webCanvas) {
+      const rect = this._getSvgRect();
+      if (rect) {
+        return screenToWorld(clientX - rect.left, clientY - rect.top, this._camera);
+      }
+      return screenToWorld(clientX, clientY, this._camera);
+    }
+    // Legacy DashboardController mode
+    if (typeof this._svg.getBoundingClientRect !== "function" || !this._svg.viewBox) {
+      return { x: clientX, y: clientY };
+    }
+    const matrix = this._svg.getScreenCTM?.();
+    if (matrix) return new DOMPoint(clientX, clientY).matrixTransform(matrix.inverse());
+    const rect = this._svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: clientX, y: clientY };
+    const vb = this._svg.viewBox.baseVal || {
+      x: 0,
+      y: 0,
+      width: VIEWBOX.width,
+      height: VIEWBOX.height,
+    };
+    return {
+      x: vb.x + ((clientX - rect.left) / rect.width) * vb.width,
+      y: vb.y + ((clientY - rect.top) / rect.height) * vb.height,
+    };
+  }
+
+  worldToClient(worldX, worldY) {
+    const pt = worldToScreen(worldX, worldY, this._camera);
+    const rect = this._getSvgRect();
+    if (!rect) return pt;
+    return { x: rect.left + pt.x, y: rect.top + pt.y };
+  }
+
+  _applyCamera(notify = true) {
+    if (!this._webCanvas) return;
+    const vb = computeCameraViewBox(this._camera, this._viewport.width, this._viewport.height);
+    this._svg.setAttribute(
+      "viewBox",
+      `${vb.x.toFixed(2)} ${vb.y.toFixed(2)} ${vb.width.toFixed(2)} ${vb.height.toFixed(2)}`
+    );
+    this._zoom = this._camera.zoom;
+
+    // Sync lightweight CSS dot grid to camera without adding SVG elements.
+    if (this._canvasEl?.style) {
+      const step = Math.max(10, Math.round(24 * this._camera.zoom * 100) / 100);
+      const ox = (((-this._camera.x * this._camera.zoom) % step) + step) % step;
+      const oy = (((-this._camera.y * this._camera.zoom) % step) + step) % step;
+      this._canvasEl.style.backgroundSize = `${step}px ${step}px`;
+      this._canvasEl.style.backgroundPosition = `${ox.toFixed(1)}px ${oy.toFixed(1)}px`;
+    }
+    if (this._svg.dataset) {
+      this._svg.dataset.zoomTier = this._camera.zoom < 0.55 ? "far" : "normal";
+    }
+    if (notify) {
+      this._onCameraChange?.(this.getCamera());
+    }
+  }
+
+  getCamera() {
+    return { ...this._camera };
+  }
+
+  setCamera(camera, { notify = true, persist = false } = {}) {
+    this._camera = normalizeCamera(camera, this._camera);
+    this._zoom = this._camera.zoom;
+    if (this._webCanvas) {
+      this._measureViewport();
+      this._applyCamera(notify);
+      if (persist) this._onCameraChangeEnd?.(this.getCamera());
+    }
+    return this.getCamera();
+  }
+
+  setZoom(zoom, anchorScreenPoint = null) {
+    if (this._webCanvas) {
+      this._measureViewport();
+      const sx = anchorScreenPoint?.x ?? this._viewport.width / 2;
+      const sy = anchorScreenPoint?.y ?? this._viewport.height / 2;
+      this._camera = zoomCameraAtPoint(this._camera, zoom, sx, sy);
+      this._applyCamera(true);
+      return this._camera.zoom;
+    }
+    // Legacy DashboardController behavior
+    const clamped = Math.max(0.6, Math.min(1.8, Math.round(zoom * 100) / 100));
+    this._zoom = clamped;
+    const vbW = VIEWBOX.width / clamped;
+    const vbH = VIEWBOX.height / clamped;
+    const vbX = (VIEWBOX.width - vbW) / 2;
+    const vbY = (VIEWBOX.height - vbH) / 2;
+    this._svg.setAttribute(
+      "viewBox",
+      `${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}`
+    );
+    return clamped;
+  }
+
+  zoomAtClientPoint(nextZoom, clientX, clientY) {
+    if (!this._webCanvas) return this.setZoom(nextZoom);
+    const rect = this._getSvgRect();
+    const sx = rect ? clientX - rect.left : clientX;
+    const sy = rect ? clientY - rect.top : clientY;
+    this._camera = zoomCameraAtPoint(this._camera, nextZoom, sx, sy);
+    this._applyCamera(true);
+    return this._camera.zoom;
+  }
+
+  panByScreenDelta(dxScreen, dyScreen) {
+    if (!this._webCanvas) return this.getCamera();
+    this._camera = panCameraByScreenDelta(this._camera, dxScreen, dyScreen);
+    this._applyCamera(true);
+    return this.getCamera();
+  }
+
+  panByWorldDelta(dxWorld, dyWorld) {
+    if (!this._webCanvas) return this.getCamera();
+    this._camera = normalizeCamera({
+      x: this._camera.x + dxWorld,
+      y: this._camera.y + dyWorld,
+      zoom: this._camera.zoom,
+    });
+    this._applyCamera(true);
+    return this.getCamera();
+  }
+
+  getZoom() {
+    return this._webCanvas ? this._camera.zoom : this._zoom;
+  }
+
+  fitToView(options = {}) {
+    if (this._webCanvas) {
+      this._measureViewport();
+      this._camera = computeFitCamera(
+        this._agents,
+        this._nodePositions,
+        this._viewport.width,
+        this._viewport.height,
+        options
+      );
+      this._applyCamera(true);
+      this._onCameraChangeEnd?.(this.getCamera());
+      return this._camera.zoom;
+    }
+    return this.setZoom(1);
+  }
+
+  resetZoom() {
+    if (this._webCanvas) {
+      this._measureViewport();
+      this._camera = computeResetZoomCamera(
+        this._camera,
+        this._viewport.width,
+        this._viewport.height
+      );
+      this._applyCamera(true);
+      this._onCameraChangeEnd?.(this.getCamera());
+      return this._camera.zoom;
+    }
+    return this.setZoom(1);
   }
 
   _fitSvgText(textEl, fullText, maxWidthPx, avgCharPx) {
@@ -10493,14 +11619,26 @@ class GraphView {
   }
 
   refitLabels() {
-    const compact = this._svg.dataset?.density === "compact";
     for (const entry of this._nodeElements.values()) {
       const { agent, nameText, roleText, statusText } = entry;
-      this._fitSvgText(nameText, agent.name, agent.w - (compact ? 24 : 54), 9.2);
+      this._fitSvgText(nameText, agent.name, agent.w - 54, 9.2);
       this._fitSvgText(roleText, agent.role, agent.w - 26, 6.6);
       const fullStatus = statusText.getAttribute("data-full-text") || statusText.textContent;
       this._fitSvgText(statusText, fullStatus, agent.w - 39, 6.6);
     }
+  }
+
+  _clearGuides() {
+    for (const line of this._guides.splice(0)) {
+      line.parentNode?.removeChild(line);
+    }
+  }
+
+  _stopAutoPan() {
+    if (this._autoPanRaf !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._autoPanRaf);
+    }
+    this._autoPanRaf = null;
   }
 
   _buildNodes() {
@@ -10583,6 +11721,7 @@ class GraphView {
         if (event.detail && this._movedNode === g) return;
         this._onSelectAgent(agent.id);
       });
+      this._attachNodeHighlight(g, agent);
       this._attachNodeDrag(g, agent);
 
       this._nodesLayer.appendChild(g);
@@ -10598,38 +11737,514 @@ class GraphView {
     this.refitLabels();
   }
 
+  _attachNodeHighlight(nodeEl, agent) {
+    if (typeof nodeEl.addEventListener !== "function") return;
+    // pointerenter/pointerleave do not bubble from child elements, preventing hover flicker.
+    nodeEl.addEventListener("pointerenter", () => {
+      if (this._hoveredAgentId === agent.id) return;
+      this._hoveredAgentId = agent.id;
+      this._applyHighlightState();
+    });
+    nodeEl.addEventListener("pointerleave", () => {
+      if (this._hoveredAgentId !== agent.id) return;
+      this._hoveredAgentId = null;
+      this._applyHighlightState();
+    });
+    nodeEl.addEventListener("focusin", () => {
+      if (this._focusedAgentId === agent.id) return;
+      this._focusedAgentId = agent.id;
+      this._applyHighlightState();
+    });
+    nodeEl.addEventListener("focusout", (ev) => {
+      if (ev?.relatedTarget && typeof nodeEl.contains === "function" && nodeEl.contains(ev.relatedTarget)) {
+        return;
+      }
+      if (this._focusedAgentId !== agent.id) return;
+      this._focusedAgentId = null;
+      this._applyHighlightState();
+    });
+    // Support direct focus/blur events in lightweight DOM harnesses where focusin/focusout may not fire.
+    nodeEl.addEventListener("focus", () => {
+      if (this._focusedAgentId === agent.id) return;
+      this._focusedAgentId = agent.id;
+      this._applyHighlightState();
+    });
+    nodeEl.addEventListener("blur", () => {
+      if (this._focusedAgentId !== agent.id) return;
+      this._focusedAgentId = null;
+      this._applyHighlightState();
+    });
+  }
+
+  _resolveHighlightAgentId(selection) {
+    if (this._hoveredAgentId && this._agentById[this._hoveredAgentId]) {
+      return this._hoveredAgentId;
+    }
+    if (this._focusedAgentId && this._agentById[this._focusedAgentId]) {
+      return this._focusedAgentId;
+    }
+    if (selection?.type === "agent" && this._agentById[selection.id]) {
+      return selection.id;
+    }
+    return null;
+  }
+
+  getActiveHighlightAgentId() {
+    return this._resolveHighlightAgentId(this._lastRenderState?.selection);
+  }
+
+  /**
+   * Applies interaction-based connection and node highlighting incrementally using
+   * only existing graph connection permissions and DOM class updates.
+   * Never recomputes layout, mutates workspace state, or triggers persistence/audit calls.
+   */
+  _applyHighlightState() {
+    const state = this._lastRenderState;
+    if (!state) return;
+    const {
+      connections,
+      selection,
+      activeConnectionIds,
+      recentConnectionIds,
+      filterMode,
+      pendingPairIds,
+    } = state;
+
+    const focusAgentId = this._resolveHighlightAgentId(selection);
+    const relatedAgentIds = new Set();
+    const highlightedEdgeRefs = [];
+
+    for (const conn of connections) {
+      const refs = this._edgeElements.get(conn.id);
+      if (!refs) continue;
+
+      const isActive = activeConnectionIds.has(conn.id);
+      const isRecent = recentConnectionIds.has(conn.id);
+      const isSelected =
+        selection &&
+        selection.type === "connection" &&
+        selection.id === conn.id;
+      const isPending = pendingPairIds && pendingPairIds.has(conn.id);
+      const isHidden =
+        (filterMode === "active" && !isActive) ||
+        (filterMode === "recent" && !isActive && !isRecent);
+
+      let relation = null;
+      let isDimmed = false;
+
+      if (focusAgentId && !isHidden) {
+        const isA = conn.agentA === focusAgentId;
+        const isB = conn.agentB === focusAgentId;
+        if (isA || isB) {
+          // Derive direction strictly from actual directed communication permissions.
+          const canSend = isA ? Boolean(conn.aToB) : Boolean(conn.bToA);
+          const canReceive = isA ? Boolean(conn.bToA) : Boolean(conn.aToB);
+          if (canSend && canReceive) {
+            relation = "bidirectional";
+          } else if (canSend) {
+            relation = "outgoing";
+          } else if (canReceive) {
+            relation = "incoming";
+          }
+          if (relation) {
+            relatedAgentIds.add(isA ? conn.agentB : conn.agentA);
+            highlightedEdgeRefs.push(refs);
+          }
+        } else if (!isActive && !isSelected) {
+          isDimmed = true;
+        }
+      }
+
+      const cls = ["edge"];
+      if (conn.peer) cls.push("peer");
+      if (conn.aToB) cls.push("dir-ab");
+      if (conn.bToA) cls.push("dir-ba");
+      if (conn.bidirectional) cls.push("bi");
+      if (relation) cls.push(`rel-${relation}`);
+      if (isSelected) cls.push("selected");
+      if (isActive) cls.push("active");
+      if (isPending) cls.push("pending-edit");
+      if (isDimmed) {
+        cls.push("inactive");
+        cls.push("dimmed");
+      }
+      if (isHidden) cls.push("hidden");
+      refs.line.setAttribute("class", cls.join(" "));
+
+      if (relation) {
+        refs.line.setAttribute("data-relation", relation);
+      } else {
+        refs.line.removeAttribute?.("data-relation");
+        if (!refs.line.removeAttribute) refs.line.setAttribute("data-relation", "");
+      }
+
+      refs.hit.classList.toggle("hidden", isHidden);
+      refs.hit.setAttribute("tabindex", isHidden ? "-1" : "0");
+      if (refs.label) {
+        refs.label.classList.toggle("hidden", isHidden);
+        refs.label.classList.toggle("dimmed", Boolean(isDimmed));
+        refs.label.classList.toggle("rel-highlight", Boolean(relation));
+      }
+    }
+
+    // Raise highlighted edges above dimmed edges in SVG paint order without rebuilding DOM.
+    if (highlightedEdgeRefs.length > 0) {
+      for (const refs of highlightedEdgeRefs) {
+        this._edgesLayer.appendChild(refs.line);
+        this._edgesLayer.appendChild(refs.hit);
+        if (refs.label) this._edgesLayer.appendChild(refs.label);
+      }
+    }
+
+    for (const agent of this._agents) {
+      const refs = this._nodeElements.get(agent.id);
+      if (!refs) continue;
+      const isFocusSubject = focusAgentId === agent.id;
+      const isRelated = Boolean(focusAgentId && relatedAgentIds.has(agent.id));
+      const isUnrelated = Boolean(focusAgentId && !isFocusSubject && !isRelated);
+      refs.g.classList.toggle("focus-subject", isFocusSubject);
+      refs.g.classList.toggle("related", isRelated);
+      refs.g.classList.toggle("dimmed", isUnrelated);
+    }
+
+    if (this._svg.dataset) {
+      if (focusAgentId) this._svg.dataset.highlightAgent = focusAgentId;
+      else delete this._svg.dataset.highlightAgent;
+    }
+    if (this._legendRelEl) {
+      this._legendRelEl.classList.toggle("hidden", !focusAgentId);
+    }
+  }
+
+  _attachCanvasInteractions() {
+    const target = this._canvasEl || this._svg;
+    if (!target || typeof target.addEventListener !== "function") return;
+    const opt = this._abort ? { signal: this._abort.signal } : undefined;
+
+    // Make canvas keyboard-focusable for accessible pan/zoom shortcuts.
+    if (this._canvasEl) {
+      this._canvasEl.setAttribute("tabindex", "0");
+      this._canvasEl.setAttribute("role", "region");
+      this._canvasEl.setAttribute(
+        "aria-label",
+        "Interactive agent workspace. Drag background to pan, scroll to zoom, use arrow keys to pan, + or - to zoom, 0 to reset zoom, F to fit view."
+      );
+    }
+
+    const isInteractiveChild = (el) => {
+      if (!el || typeof el.closest !== "function") return false;
+      return Boolean(el.closest(".node, .edge-hit"));
+    };
+
+    const endPan = (ev, cancelled = false) => {
+      if (ev?.pointerId !== undefined) {
+        this._activePointers.delete(ev.pointerId);
+      }
+      if (this._pinchState && this._activePointers.size < 2) {
+        this._pinchState = null;
+        this._setInteracting(false);
+        this._onCameraChangeEnd?.(this.getCamera());
+      }
+      if (!this._panState) return;
+      if (ev?.pointerId !== undefined && ev.pointerId !== this._panState.pointerId) return;
+      const { moved } = this._panState;
+      this._panState = null;
+      this._setInteracting(false);
+      if (moved) {
+        this._suppressBackgroundClick = true;
+        this._onCameraChangeEnd?.(this.getCamera());
+      } else if (!cancelled && this._activePointers.size === 0) {
+        this._onBackgroundClick?.();
+      }
+    };
+
+    target.addEventListener(
+      "pointerdown",
+      (ev) => {
+        if (ev.button !== undefined && ev.button !== 0 && ev.button !== 1) return;
+        if (this._dragState) return;
+        if (isInteractiveChild(ev.target)) return;
+        this._suppressBackgroundClick = false;
+
+        const pid = ev.pointerId ?? 0;
+        this._activePointers.set(pid, { clientX: ev.clientX, clientY: ev.clientY });
+
+        // Two-pointer touch pinch zoom anchored at midpoint.
+        if (this._activePointers.size === 2) {
+          this._panState = null;
+          const pts = Array.from(this._activePointers.values());
+          const dist = Math.hypot(pts[1].clientX - pts[0].clientX, pts[1].clientY - pts[0].clientY) || 1;
+          this._pinchState = {
+            startDist: dist,
+            startZoom: this._camera.zoom,
+          };
+          this._setInteracting(true, "pan");
+          return;
+        }
+
+        this._panState = {
+          pointerId: pid,
+          startClientX: ev.clientX,
+          startClientY: ev.clientY,
+          startCamX: this._camera.x,
+          startCamY: this._camera.y,
+          moved: false,
+        };
+        if (typeof target.setPointerCapture === "function") {
+          try {
+            target.setPointerCapture(pid);
+          } catch {
+            // Ignore pointer capture failures in headless/mock environments.
+          }
+        }
+      },
+      opt
+    );
+
+    target.addEventListener(
+      "pointermove",
+      (ev) => {
+        const pid = ev.pointerId ?? 0;
+        if (this._activePointers.has(pid)) {
+          this._activePointers.set(pid, { clientX: ev.clientX, clientY: ev.clientY });
+        }
+
+        if (this._pinchState && this._activePointers.size >= 2) {
+          const pts = Array.from(this._activePointers.values());
+          const dist = Math.hypot(pts[1].clientX - pts[0].clientX, pts[1].clientY - pts[0].clientY);
+          const midX = (pts[0].clientX + pts[1].clientX) / 2;
+          const midY = (pts[0].clientY + pts[1].clientY) / 2;
+          const nextZoom = clampZoom(
+            this._pinchState.startZoom * (dist / this._pinchState.startDist),
+            this._camera.zoom
+          );
+          this.zoomAtClientPoint(nextZoom, midX, midY);
+          return;
+        }
+
+        if (!this._panState || pid !== this._panState.pointerId) return;
+        const dx = ev.clientX - this._panState.startClientX;
+        const dy = ev.clientY - this._panState.startClientY;
+        if (!this._panState.moved && Math.hypot(dx, dy) < 4) return;
+        if (!this._panState.moved) {
+          this._panState.moved = true;
+          this._setInteracting(true, "pan");
+        }
+        this._camera = normalizeCamera({
+          x: this._panState.startCamX - dx / this._camera.zoom,
+          y: this._panState.startCamY - dy / this._camera.zoom,
+          zoom: this._camera.zoom,
+        });
+        this._applyCamera(true);
+      },
+      opt
+    );
+
+    target.addEventListener("pointerup", (ev) => endPan(ev, false), opt);
+    target.addEventListener("pointercancel", (ev) => endPan(ev, true), opt);
+    target.addEventListener("lostpointercapture", (ev) => endPan(ev, true), opt);
+    target.addEventListener(
+      "pointerleave",
+      () => {
+        if (this._hoveredAgentId) {
+          this._hoveredAgentId = null;
+          this._applyHighlightState();
+        }
+      },
+      opt
+    );
+
+    // Pointer-anchored wheel zoom. Never intercept Ctrl/Meta+wheel so native browser zoom works.
+    target.addEventListener(
+      "wheel",
+      (ev) => {
+        if (ev.ctrlKey || ev.metaKey) return;
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        const delta = Number.isFinite(ev.deltaY) ? ev.deltaY : 0;
+        if (delta === 0) return;
+        const factor = Math.exp(-delta * 0.0014);
+        const nextZoom = clampZoom(this._camera.zoom * factor, this._camera.zoom);
+        if (Math.abs(nextZoom - this._camera.zoom) < 0.005) return;
+        this.zoomAtClientPoint(nextZoom, ev.clientX, ev.clientY);
+        this._onCameraChangeEnd?.(this.getCamera());
+      },
+      this._abort ? { passive: false, signal: this._abort.signal } : { passive: false }
+    );
+
+    // Accessible keyboard camera controls (preserve browser Ctrl/Meta/Alt shortcuts).
+    target.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (ev.target !== target && ev.target !== this._svg) return;
+        const step = (ev.shiftKey ? 160 : 80) / this._camera.zoom;
+        let handled = true;
+        switch (ev.key) {
+          case "ArrowLeft":
+            this.panByWorldDelta(-step, 0);
+            this._onCameraChangeEnd?.(this.getCamera());
+            break;
+          case "ArrowRight":
+            this.panByWorldDelta(step, 0);
+            this._onCameraChangeEnd?.(this.getCamera());
+            break;
+          case "ArrowUp":
+            this.panByWorldDelta(0, -step);
+            this._onCameraChangeEnd?.(this.getCamera());
+            break;
+          case "ArrowDown":
+            this.panByWorldDelta(0, step);
+            this._onCameraChangeEnd?.(this.getCamera());
+            break;
+          case "+":
+          case "=":
+            this.setZoom(this._camera.zoom + 0.15);
+            this._onCameraChangeEnd?.(this.getCamera());
+            break;
+          case "-":
+          case "_":
+            this.setZoom(this._camera.zoom - 0.15);
+            this._onCameraChangeEnd?.(this.getCamera());
+            break;
+          case "0":
+            this.resetZoom();
+            break;
+          case "f":
+          case "F":
+            this.fitToView();
+            break;
+          default:
+            handled = false;
+        }
+        if (handled && typeof ev.preventDefault === "function") {
+          ev.preventDefault();
+        }
+      },
+      opt
+    );
+  }
+
+  _updateDraggedNodePosition(nodeEl, agent, clientX, clientY, shiftKey) {
+    if (!this._dragState || this._dragState.agentId !== agent.id) return;
+    const pt = this.clientToWorld(clientX, clientY);
+    const rawX = pt.x - this._dragState.grabOffsetX;
+    const rawY = pt.y - this._dragState.grabOffsetY;
+
+    this._clearGuides();
+    const vb = this._webCanvas
+      ? computeCameraViewBox(this._camera, this._viewport.width, this._viewport.height)
+      : { x: 0, y: 0, width: VIEWBOX.width, height: VIEWBOX.height };
+    const snapThreshold = this._webCanvas ? 9 / Math.max(0.5, this._camera.zoom) : 9;
+
+    const snap = (axis, value) => {
+      if (!shiftKey) return value;
+      let distance = snapThreshold;
+      let aligned = value;
+      for (const [id, pos] of Object.entries(this._nodePositions)) {
+        if (id === agent.id || !pos) continue;
+        const delta = Math.abs(pos[axis] - value);
+        if (delta < distance) {
+          if (!this._webCanvas && (pos[axis] < 16 || pos[axis] > (axis === "x" ? VIEWBOX.width - agent.w - 16 : VIEWBOX.height - agent.h - 16))) {
+            continue;
+          }
+          aligned = pos[axis];
+          distance = delta;
+        }
+      }
+      if (distance < snapThreshold) {
+        const line = createSvgEl(this._doc, "line", {
+          class: "alignment-guide",
+          x1: axis === "x" ? aligned : vb.x - 1000,
+          x2: axis === "x" ? aligned : vb.x + vb.width + 1000,
+          y1: axis === "y" ? aligned : vb.y - 1000,
+          y2: axis === "y" ? aligned : vb.y + vb.height + 1000,
+        });
+        this._guides.push(line);
+        this._nodesLayer.appendChild(line);
+      }
+      return aligned;
+    };
+
+    let nextX;
+    let nextY;
+    if (this._webCanvas) {
+      nextX = clampWorldCoord(snap("x", Math.round(rawX)));
+      nextY = clampWorldCoord(snap("y", Math.round(rawY)));
+    } else {
+      nextX = snap(
+        "x",
+        Math.round(Math.max(16, Math.min(VIEWBOX.width - agent.w - 16, rawX)))
+      );
+      nextY = snap(
+        "y",
+        Math.round(Math.max(16, Math.min(VIEWBOX.height - agent.h - 16, rawY)))
+      );
+    }
+
+    this._nodePositions[agent.id] = { x: nextX, y: nextY };
+    nodeEl.setAttribute("transform", `translate(${nextX} ${nextY})`);
+    this._onNodeMove(agent.id, { x: nextX, y: nextY });
+  }
+
+  _scheduleEdgeAutoPan(nodeEl, agent) {
+    if (!this._webCanvas || !this._dragState?.moved || typeof requestAnimationFrame !== "function") {
+      return;
+    }
+    const rect = this._getSvgRect();
+    if (!rect) return;
+
+    const computeEdgeVelocity = () => {
+      if (!this._dragState?.moved) return { vx: 0, vy: 0 };
+      const { lastClientX: cx, lastClientY: cy } = this._dragState;
+      let vx = 0;
+      let vy = 0;
+      if (cx < rect.left + EDGE_PAN_MARGIN_PX) {
+        vx = -Math.min(1, (rect.left + EDGE_PAN_MARGIN_PX - cx) / EDGE_PAN_MARGIN_PX) * EDGE_PAN_MAX_STEP_PX;
+      } else if (cx > rect.right - EDGE_PAN_MARGIN_PX) {
+        vx = Math.min(1, (cx - (rect.right - EDGE_PAN_MARGIN_PX)) / EDGE_PAN_MARGIN_PX) * EDGE_PAN_MAX_STEP_PX;
+      }
+      if (cy < rect.top + EDGE_PAN_MARGIN_PX) {
+        vy = -Math.min(1, (rect.top + EDGE_PAN_MARGIN_PX - cy) / EDGE_PAN_MARGIN_PX) * EDGE_PAN_MAX_STEP_PX;
+      } else if (cy > rect.bottom - EDGE_PAN_MARGIN_PX) {
+        vy = Math.min(1, (cy - (rect.bottom - EDGE_PAN_MARGIN_PX)) / EDGE_PAN_MARGIN_PX) * EDGE_PAN_MAX_STEP_PX;
+      }
+      return { vx, vy };
+    };
+
+    const { vx, vy } = computeEdgeVelocity();
+    if (vx === 0 && vy === 0) {
+      this._stopAutoPan();
+      return;
+    }
+    if (this._autoPanRaf !== null) return;
+
+    const tick = () => {
+      this._autoPanRaf = null;
+      if (!this._dragState || !this._dragState.moved) return;
+      const vel = computeEdgeVelocity();
+      if (vel.vx === 0 && vel.vy === 0) return;
+      this.panByWorldDelta(vel.vx / this._camera.zoom, vel.vy / this._camera.zoom);
+      this._updateDraggedNodePosition(
+        nodeEl,
+        agent,
+        this._dragState.lastClientX,
+        this._dragState.lastClientY,
+        this._dragState.shiftKey
+      );
+      this._autoPanRaf = requestAnimationFrame(tick);
+    };
+    this._autoPanRaf = requestAnimationFrame(tick);
+  }
+
   _attachNodeDrag(nodeEl, agent) {
     if (typeof nodeEl.addEventListener !== "function") return;
-
-    const toSvgPoint = (clientX, clientY) => {
-      if (
-        typeof this._svg.getBoundingClientRect !== "function" ||
-        !this._svg.viewBox
-      ) {
-        return { x: clientX, y: clientY };
-      }
-      // Invert the rendered transform, including letterboxing and canvas scroll.
-      const matrix = this._svg.getScreenCTM?.();
-      if (matrix) return new DOMPoint(clientX, clientY).matrixTransform(matrix.inverse());
-      const rect = this._svg.getBoundingClientRect();
-      if (!rect.width || !rect.height) return { x: clientX, y: clientY };
-      const vb = this._svg.viewBox.baseVal || {
-        x: 0,
-        y: 0,
-        width: VIEWBOX.width,
-        height: VIEWBOX.height,
-      };
-      return {
-        x: vb.x + ((clientX - rect.left) / rect.width) * vb.width,
-        y: vb.y + ((clientY - rect.top) / rect.height) * vb.height,
-      };
-    };
 
     nodeEl.addEventListener("pointerdown", (ev) => {
       if (ev.button !== undefined && ev.button !== 0) return;
       if (this._dragState) return;
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
       this._movedNode = null;
-      const startSvg = toSvgPoint(ev.clientX, ev.clientY);
+      const startWorld = this.clientToWorld(ev.clientX, ev.clientY);
       const current = this._nodePositions[agent.id] || {
         x: agent.x,
         y: agent.y,
@@ -10637,7 +12252,13 @@ class GraphView {
       this._dragState = {
         agentId: agent.id,
         pointerId: ev.pointerId,
-        startSvg,
+        startClientX: ev.clientX,
+        startClientY: ev.clientY,
+        lastClientX: ev.clientX,
+        lastClientY: ev.clientY,
+        shiftKey: Boolean(ev.shiftKey),
+        grabOffsetX: startWorld.x - current.x,
+        grabOffsetY: startWorld.y - current.y,
         originX: current.x,
         originY: current.y,
         moved: false,
@@ -10651,68 +12272,42 @@ class GraphView {
       }
     });
 
-    const guides = [];
-    const clearGuides = () => {
-      for (const line of guides.splice(0)) line.parentNode?.removeChild(line);
-    };
     nodeEl.addEventListener("pointermove", (ev) => {
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
       if (ev.pointerId !== this._dragState.pointerId) return;
-      const pt = toSvgPoint(ev.clientX, ev.clientY);
-      const dx = pt.x - this._dragState.startSvg.x;
-      const dy = pt.y - this._dragState.startSvg.y;
-      if (!this._dragState.moved && Math.hypot(dx, dy) < 6) return;
-      this._dragState.moved = true;
+      this._dragState.lastClientX = ev.clientX;
+      this._dragState.lastClientY = ev.clientY;
+      this._dragState.shiftKey = Boolean(ev.shiftKey);
 
-      clearGuides();
-      const snap = (axis, value, max) => {
-        if (!ev.shiftKey) return value;
-        let distance = 9;
-        let aligned = value;
-        for (const [id, pos] of Object.entries(this._nodePositions)) {
-          const delta = Math.abs(pos[axis] - value);
-          if (id !== agent.id && delta < distance && pos[axis] >= 16 && pos[axis] <= max) {
-            aligned = pos[axis];
-            distance = delta;
-          }
-        }
-        if (distance < 9) {
-          const line = createSvgEl(this._doc, "line", {
-            class: "alignment-guide",
-            x1: axis === "x" ? aligned : 0, x2: axis === "x" ? aligned : VIEWBOX.width,
-            y1: axis === "y" ? aligned : 0, y2: axis === "y" ? aligned : VIEWBOX.height,
-          });
-          guides.push(line);
-          this._nodesLayer.appendChild(line);
-        }
-        return aligned;
-      };
-      const nextX = snap("x", Math.round(
-        Math.max(
-          16,
-          Math.min(VIEWBOX.width - agent.w - 16, this._dragState.originX + dx)
-        )
-      ), VIEWBOX.width - agent.w - 16);
-      const nextY = snap("y", Math.round(
-        Math.max(
-          16,
-          Math.min(VIEWBOX.height - agent.h - 16, this._dragState.originY + dy)
-        )
-      ), VIEWBOX.height - agent.h - 16);
-      this._nodePositions[agent.id] = { x: nextX, y: nextY };
-      nodeEl.setAttribute("transform", `translate(${nextX} ${nextY})`);
-      this._onNodeMove(agent.id, { x: nextX, y: nextY });
+      const screenDist = Math.hypot(
+        ev.clientX - this._dragState.startClientX,
+        ev.clientY - this._dragState.startClientY
+      );
+      if (!this._dragState.moved && screenDist < 6) return;
+      if (!this._dragState.moved) {
+        this._dragState.moved = true;
+        this._setInteracting(true, "drag");
+      }
+
+      this._updateDraggedNodePosition(nodeEl, agent, ev.clientX, ev.clientY, Boolean(ev.shiftKey));
+      this._scheduleEdgeAutoPan(nodeEl, agent);
     });
 
     const endDrag = (ev) => {
-      if (ev.pointerId !== this._dragState?.pointerId) return;
       if (!this._dragState || this._dragState.agentId !== agent.id) return;
-      clearGuides();
+      if (ev.pointerId !== this._dragState.pointerId) return;
+      this._stopAutoPan();
+      this._clearGuides();
+      this._setInteracting(false);
       const { moved, originX, originY } = this._dragState;
       this._dragState = null;
       if (moved) {
-        if (this._webCanvas && (ev.type === "pointercancel" ||
-            !positionFree(agent, this._nodePositions[agent.id], this._nodePositions, this._agents))) {
+        const interrupted = ev.type === "pointercancel" || ev.type === "lostpointercapture";
+        if (
+          this._webCanvas &&
+          (interrupted ||
+            !positionFree(agent, this._nodePositions[agent.id], this._nodePositions, this._agents))
+        ) {
           this._nodePositions[agent.id] = { x: originX, y: originY };
           nodeEl.setAttribute("transform", `translate(${originX} ${originY})`);
           this._onNodeMove(agent.id, this._nodePositions[agent.id]);
@@ -10728,10 +12323,19 @@ class GraphView {
   }
 
   setAgents(agents, nodePositions) {
+    this._stopAutoPan();
+    this._clearGuides();
+    this._setInteracting(false);
     this._dragState = null;
     this._movedNode = null;
     this._agents = agents;
     this._agentById = Object.fromEntries(agents.map((a) => [a.id, a]));
+    if (this._hoveredAgentId && !this._agentById[this._hoveredAgentId]) {
+      this._hoveredAgentId = null;
+    }
+    if (this._focusedAgentId && !this._agentById[this._focusedAgentId]) {
+      this._focusedAgentId = null;
+    }
     if (nodePositions) {
       this._nodePositions = nodePositions;
     }
@@ -10747,35 +12351,6 @@ class GraphView {
         entry.g.setAttribute("transform", `translate(${pos.x} ${pos.y})`);
       }
     }
-  }
-
-  setZoom(zoom) {
-    const clamped = Math.max(0.6, Math.min(1.8, Math.round(zoom * 100) / 100));
-    this._zoom = clamped;
-    if (this._webCanvas && this._svg.style?.setProperty) {
-      this._svg.style.setProperty("--zoom", String(clamped));
-      const canvas = this._svg.parentElement;
-      canvas.scrollLeft = (canvas.scrollWidth - canvas.clientWidth) / 2;
-      canvas.scrollTop = (canvas.scrollHeight - canvas.clientHeight) / 2;
-      return clamped;
-    }
-    const vbW = VIEWBOX.width / clamped;
-    const vbH = VIEWBOX.height / clamped;
-    const vbX = (VIEWBOX.width - vbW) / 2;
-    const vbY = (VIEWBOX.height - vbH) / 2;
-    this._svg.setAttribute(
-      "viewBox",
-      `${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}`
-    );
-    return clamped;
-  }
-
-  getZoom() {
-    return this._zoom;
-  }
-
-  fitToView() {
-    return this.setZoom(1);
   }
 
   getRouteGeometry(connectionId) {
@@ -10797,7 +12372,6 @@ class GraphView {
   }) {
     const visibleIds = new Set(connections.map((c) => c.id));
 
-    // Remove DOM elements for deleted connections.
     for (const [id, refs] of Array.from(this._edgeElements.entries())) {
       if (!visibleIds.has(id)) {
         if (refs.line.parentNode) refs.line.parentNode.removeChild(refs.line);
@@ -10810,13 +12384,14 @@ class GraphView {
       }
     }
 
-    // Create or update visible connections.
+    const computedGeometries = computeAllConnectionGeometries(
+      connections,
+      this._nodePositions,
+      this._agents
+    );
+
     for (const conn of connections) {
-      const geom = computeConnectionGeometry(
-        conn,
-        this._nodePositions,
-        this._agents
-      );
+      const geom = computedGeometries.get(conn.id);
       this._edgeGeometries.set(conn.id, {
         ...geom,
         bidirectional: conn.bidirectional,
@@ -10874,48 +12449,8 @@ class GraphView {
         refs.label.setAttribute("x", String(geom.labelPos.x));
         refs.label.setAttribute("y", String(geom.labelPos.y));
       }
-
-      const isActive = activeConnectionIds.has(conn.id);
-      const isRecent = recentConnectionIds.has(conn.id);
-      const isSelected =
-        selection &&
-        selection.type === "connection" &&
-        selection.id === conn.id;
-      const isPending = pendingPairIds && pendingPairIds.has(conn.id);
-
-      const isHidden =
-        (filterMode === "active" && !isActive) ||
-        (filterMode === "recent" && !isActive && !isRecent);
-
-      const isDimmed =
-        !isActive &&
-        !isSelected &&
-        selection &&
-        selection.type === "agent" &&
-        selection.id !== conn.agentA &&
-        selection.id !== conn.agentB;
-
-      // Apply clean direction classes so CSS attaches markers to the exact permitted end(s).
-      const cls = ["edge"];
-      if (conn.peer) cls.push("peer");
-      if (conn.aToB) cls.push("dir-ab");
-      if (conn.bToA) cls.push("dir-ba");
-      if (conn.bidirectional) cls.push("bi");
-      if (isSelected) cls.push("selected");
-      if (isActive) cls.push("active");
-      if (isPending) cls.push("pending-edit");
-      if (isDimmed) cls.push("inactive");
-      if (isHidden) cls.push("hidden");
-      refs.line.setAttribute("class", cls.join(" "));
-
-      refs.hit.classList.toggle("hidden", isHidden);
-      refs.hit.setAttribute("tabindex", isHidden ? "-1" : "0");
-      if (refs.label) {
-        refs.label.classList.toggle("hidden", isHidden);
-      }
     }
 
-    // Update node selection & status incrementally.
     for (const agent of this._agents) {
       const refs = this._nodeElements.get(agent.id);
       if (!refs) continue;
@@ -10935,6 +12470,16 @@ class GraphView {
         this._fitSvgText(refs.statusText, st, agent.w - 39, 6.6);
       }
     }
+
+    this._lastRenderState = {
+      connections,
+      selection,
+      activeConnectionIds,
+      recentConnectionIds,
+      filterMode,
+      pendingPairIds,
+    };
+    this._applyHighlightState();
   }
 }
 
@@ -12346,6 +13891,7 @@ class DashboardController {
 
   _queryRefs() {
     return {
+      brandHomeBtn: this._byId("brandHomeBtn"),
       workspaceLabel: this._byId("workspaceLabel"),
       modeIndicator: this._byId("modeIndicator"),
       modeDot: this._byId("modeDot"),
@@ -12489,6 +14035,10 @@ class DashboardController {
   }
 
   _bindControls() {
+    this._refs.brandHomeBtn?.addEventListener("click", () => {
+      this.setTab("graph");
+    });
+
     this._refs.playBtn.addEventListener("click", () => {
       const snap = this.dataSource.getSnapshot();
       if (snap.status === "Running") {
@@ -12840,59 +14390,151 @@ function checkWorkspace(valid, message = "Invalid workspace fields.") {
   if (!valid) throw new Error(message);
 }
 
-function fields(value, keys) {
-  checkWorkspace(value && typeof value === "object" && !Array.isArray(value) &&
-    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)));
+function isPlainObject(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function fields(value, requiredKeys, optionalKeys = []) {
+  checkWorkspace(isPlainObject(value));
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  const actual = Object.keys(value);
+  checkWorkspace(
+    requiredKeys.every((key) => Object.hasOwn(value, key)) &&
+      actual.every((key) => allowed.has(key))
+  );
 }
 
 function workspaceText(value, limit) {
-  checkWorkspace(typeof value === "string" && value.length && value.length <= limit && value.trim() === value);
+  checkWorkspace(
+    typeof value === "string" &&
+      value.length &&
+      value.length <= limit &&
+      value.trim() === value
+  );
 }
 
 function checkSize(raw) {
-  checkWorkspace(typeof raw === "string" && raw.length <= WORKSPACE_LIMIT &&
-    new TextEncoder().encode(raw).length <= WORKSPACE_LIMIT, "Workspace exceeds 1 MiB.");
+  checkWorkspace(
+    typeof raw === "string" &&
+      raw.length <= WORKSPACE_LIMIT &&
+      new TextEncoder().encode(raw).length <= WORKSPACE_LIMIT,
+    "Workspace exceeds 1 MiB."
+  );
+}
+
+function checkWorldPoint(point, message = "Invalid graph position.") {
+  fields(point, ["x", "y"]);
+  checkWorkspace(
+    Number.isInteger(point.x) &&
+      point.x >= WORLD_MIN &&
+      point.x <= WORLD_MAX &&
+      Number.isInteger(point.y) &&
+      point.y >= WORLD_MIN &&
+      point.y <= WORLD_MAX,
+    message
+  );
 }
 
 function portableContexts(snap) {
   return snap.contexts.map(({ current, history }) => ({
-    id: current.id, kind: current.kind, invalidated: current.status === "invalidated",
+    id: current.id,
+    kind: current.kind,
+    invalidated: current.status === "invalidated",
     versions: history.map(({ title, content }) => ({ title, text: content.text })),
   }));
 }
 
 function checkContextBudget(contexts) {
   // Leave room for the full team and all directed routes, even after a large import.
-  checkWorkspace(contexts.reduce((sum, entry) => sum + entry.versions.length, 0) <= 1000 &&
-    new TextEncoder().encode(JSON.stringify(contexts)).length <= 1000 * 1024,
-    "Context limit reached (1,000 versions or 1,000 KiB). Export before resetting.");
+  checkWorkspace(
+    contexts.reduce((sum, entry) => sum + entry.versions.length, 0) <= 1000 &&
+      new TextEncoder().encode(JSON.stringify(contexts)).length <= 1000 * 1024,
+    "Context limit reached (1,000 versions or 1,000 KiB). Export before resetting."
+  );
 }
 
 function checkContextAddition(snap, version, contextId) {
   const contexts = portableContexts(snap);
   if (contextId) {
-    const entry = contexts.find(c => c.id === contextId);
+    const entry = contexts.find((c) => c.id === contextId);
     checkWorkspace(entry, "Context no longer available.");
     entry.versions.push(version);
   } else {
     // Reserve the maximum ID length before the engine generates it.
-    contexts.push({ id: "x".repeat(60), kind: version.kind, invalidated: false,
-      versions: [{ title: version.title, text: version.text }] });
+    contexts.push({
+      id: "x".repeat(60),
+      kind: version.kind,
+      invalidated: false,
+      versions: [{ title: version.title, text: version.text }],
+    });
   }
   checkContextBudget(contexts);
 }
 
-function encodeWorkspace(snap, positions, guideHidden, zoom) {
+function encodeWorkspace(snap, positions, guideHidden, zoom, viewPrefs = null) {
   const contexts = portableContexts(snap);
   checkContextBudget(contexts);
-  const raw = JSON.stringify({
-    format: "uao-workspace", version: 1, preset: snap.preset, guideHidden, zoom,
+  const payload = {
+    format: "uao-workspace",
+    version: 1,
+    preset: snap.preset,
+    guideHidden,
+    zoom: Math.round(zoom * 100) / 100,
     agents: snap.agents.map(({ id, name, role, icon, contextWriteAllowed }) => ({
-      id, name, role, icon, contextWriteAllowed, x: positions[id].x, y: positions[id].y,
+      id,
+      name,
+      role,
+      icon,
+      contextWriteAllowed,
+      x: Math.round(positions[id].x),
+      y: Math.round(positions[id].y),
     })),
     routes: snap.directedRoutes,
     contexts,
-  });
+  };
+
+  if (viewPrefs && typeof viewPrefs === "object") {
+    const view = {};
+    if (VALID_ORIENTATIONS.includes(viewPrefs.orientation)) {
+      view.orientation = viewPrefs.orientation;
+    }
+    if (
+      viewPrefs.camera &&
+      Number.isFinite(viewPrefs.camera.x) &&
+      Number.isFinite(viewPrefs.camera.y)
+    ) {
+      view.camera = {
+        x: Math.round(viewPrefs.camera.x * 100) / 100,
+        y: Math.round(viewPrefs.camera.y * 100) / 100,
+      };
+    }
+    if (viewPrefs.layouts && typeof viewPrefs.layouts === "object") {
+      const cleanLayouts = {};
+      const validIds = new Set(snap.agents.map((a) => a.id));
+      for (const orient of VALID_ORIENTATIONS) {
+        const map = viewPrefs.layouts[orient];
+        if (!map || typeof map !== "object") continue;
+        const out = {};
+        let count = 0;
+        for (const id of validIds) {
+          const p = map[id];
+          if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+            out[id] = { x: Math.round(p.x), y: Math.round(p.y) };
+            count += 1;
+          }
+        }
+        if (count > 0) cleanLayouts[orient] = out;
+      }
+      if (Object.keys(cleanLayouts).length > 0) {
+        view.layouts = cleanLayouts;
+      }
+    }
+    if (Object.keys(view).length > 0) {
+      payload.view = view;
+    }
+  }
+
+  const raw = JSON.stringify(payload);
   checkSize(raw);
   return raw;
 }
@@ -12900,19 +14542,42 @@ function encodeWorkspace(snap, positions, guideHidden, zoom) {
 function decodeWorkspace(raw, options = {}) {
   checkSize(raw);
   let data;
-  try { data = JSON.parse(raw); }
-  catch { throw new Error("Cannot read workspace JSON."); }
-  checkWorkspace(data?.format === "uao-workspace" && data.version === 1, "Unsupported workspace format or version.");
-  fields(data, ["format", "version", "preset", "guideHidden", "zoom", "agents", "routes", "contexts"]);
-  const { preset, guideHidden, zoom, agents, routes, contexts } = data;
-  checkWorkspace(["example", "empty"].includes(preset) && typeof guideHidden === "boolean" &&
-    Number.isFinite(zoom) && zoom >= 0.6 && zoom <= 1.8 && Math.round(zoom * 100) / 100 === zoom);
-  checkWorkspace(Array.isArray(agents) && agents.length <= 8 && agents[0]?.id === "orchestrator" &&
-    Array.isArray(routes) && routes.length <= 56 && Array.isArray(contexts) && contexts.length <= 1000);
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error("Cannot read workspace JSON.");
+  }
+  checkWorkspace(
+    data?.format === "uao-workspace" && data.version === 1,
+    "Unsupported workspace format or version."
+  );
+  fields(
+    data,
+    ["format", "version", "preset", "guideHidden", "zoom", "agents", "routes", "contexts"],
+    ["view"]
+  );
+  const { preset, guideHidden, zoom, agents, routes, contexts, view } = data;
+  checkWorkspace(
+    ["example", "empty"].includes(preset) &&
+      typeof guideHidden === "boolean" &&
+      Number.isFinite(zoom) &&
+      zoom >= MIN_ZOOM &&
+      zoom <= MAX_ZOOM &&
+      Math.round(zoom * 100) / 100 === zoom
+  );
+  checkWorkspace(
+    Array.isArray(agents) &&
+      agents.length <= 8 &&
+      agents[0]?.id === "orchestrator" &&
+      Array.isArray(routes) &&
+      routes.length <= 56 &&
+      Array.isArray(contexts) &&
+      contexts.length <= 1000
+  );
 
   const engine = new BrowserWorkspaceEngine({ ...options, preset });
   const seed = engine.getSnapshot().agents;
-  const ids = new Set(agents.map(a => a?.id));
+  const ids = new Set(agents.map((a) => a?.id));
   checkWorkspace(ids.size === agents.length, "Duplicate agent identity.");
   for (const agent of seed) {
     if (!ids.has(agent.id)) checkWorkspace(engine.removeAgent(agent.id).ok);
@@ -12925,7 +14590,7 @@ function decodeWorkspace(raw, options = {}) {
     workspaceText(name, 40);
     workspaceText(role, 80);
     checkWorkspace(typeof contextWriteAllowed === "boolean");
-    let descriptor = seed.find(a => a.id === id);
+    let descriptor = seed.find((a) => a.id === id);
     if (!descriptor) {
       checkWorkspace(["code", "design", "database", "check"].includes(icon));
       const suffix = " · read-only context";
@@ -12935,26 +14600,98 @@ function decodeWorkspace(raw, options = {}) {
       checkWorkspace(result.ok, "Invalid worker identity or role.");
       descriptor = result.agent;
     }
-    checkWorkspace(descriptor.name === name && descriptor.role === role && descriptor.icon === icon &&
-      descriptor.contextWriteAllowed === contextWriteAllowed, "Agent conflicts with its identity or permissions.");
-    checkWorkspace(Number.isInteger(x) && x >= 16 && x <= VIEWBOX.width - descriptor.w - 16 &&
-      Number.isInteger(y) && y >= 16 && y <= VIEWBOX.height - descriptor.h - 16, "Invalid graph position.");
+    checkWorkspace(
+      descriptor.name === name &&
+        descriptor.role === role &&
+        descriptor.icon === icon &&
+        descriptor.contextWriteAllowed === contextWriteAllowed,
+      "Agent conflicts with its identity or permissions."
+    );
+    checkWorldPoint({ x, y });
     positions[id] = { x, y };
   }
-  checkWorkspace(engine.getSnapshot().agents.every((a, index) => a.id === agents[index].id),
-    "Unexpected order for the preset team.");
+  checkWorkspace(
+    engine.getSnapshot().agents.every((a, index) => a.id === agents[index].id),
+    "Unexpected order for the preset team."
+  );
+
+  // Decode optional presentation-only view preferences (backward compatible with legacy v1).
+  let orientation = DEFAULT_ORIENTATION;
+  let camera = null;
+  const layouts = {};
+
+  if (view !== undefined) {
+    fields(view, [], ["orientation", "camera", "layouts"]);
+    if (view.orientation !== undefined) {
+      checkWorkspace(
+        VALID_ORIENTATIONS.includes(view.orientation),
+        "Invalid layout orientation."
+      );
+      orientation = view.orientation;
+    }
+    if (view.camera !== undefined && view.camera !== null) {
+      fields(view.camera, ["x", "y"]);
+      checkWorkspace(
+        typeof view.camera.x === "number" &&
+          Number.isFinite(view.camera.x) &&
+          view.camera.x >= CAMERA_PAN_MIN &&
+          view.camera.x <= CAMERA_PAN_MAX &&
+          typeof view.camera.y === "number" &&
+          Number.isFinite(view.camera.y) &&
+          view.camera.y >= CAMERA_PAN_MIN &&
+          view.camera.y <= CAMERA_PAN_MAX,
+        "Invalid camera coordinates."
+      );
+      camera = {
+        x: Math.round(view.camera.x * 100) / 100,
+        y: Math.round(view.camera.y * 100) / 100,
+        zoom,
+      };
+    }
+    if (view.layouts !== undefined) {
+      fields(view.layouts, [], VALID_ORIENTATIONS);
+      for (const orient of VALID_ORIENTATIONS) {
+        const savedMap = view.layouts[orient];
+        if (savedMap === undefined) continue;
+        checkWorkspace(isPlainObject(savedMap), "Invalid saved orientation layout.");
+        const cleanMap = {};
+        for (const key of Object.keys(savedMap)) {
+          checkWorkspace(ids.has(key), "Saved layout references unknown agent.");
+          checkWorldPoint(savedMap[key], "Invalid saved layout position.");
+          cleanMap[key] = { x: savedMap[key].x, y: savedMap[key].y };
+        }
+        if (Object.keys(cleanMap).length > 0) {
+          layouts[orient] = cleanMap;
+        }
+      }
+    }
+  }
+
+  // Always preserve top-level agent positions in the active orientation without clamping.
+  layouts[orientation] = { ...(layouts[orientation] || {}), ...positions };
+
   const allowed = new Set(routes);
-  checkWorkspace(allowed.size === routes.length && routes.every(route => {
-    if (typeof route !== "string") return false;
-    const parts = route.split("->");
-    return parts.length === 2 && parts[0] !== parts[1] && parts.every(id => ids.has(id));
-  }) && agents.slice(1).every(({ id }) =>
-    allowed.has("orchestrator->" + id) && allowed.has(id + "->orchestrator")), "Invalid or missing connection.");
+  checkWorkspace(
+    allowed.size === routes.length &&
+      routes.every((route) => {
+        if (typeof route !== "string") return false;
+        const parts = route.split("->");
+        return parts.length === 2 && parts[0] !== parts[1] && parts.every((id) => ids.has(id));
+      }) &&
+      agents
+        .slice(1)
+        .every(
+          ({ id }) => allowed.has("orchestrator->" + id) && allowed.has(id + "->orchestrator")
+        ),
+    "Invalid or missing connection."
+  );
   engine.setDirectedRoutes(routes);
 
   for (const entry of contexts) {
     fields(entry, ["id", "kind", "invalidated", "versions"]);
-    checkWorkspace(Array.isArray(entry.versions) && entry.versions.length > 0 && entry.versions.length <= 50);
+    checkWorkspace(
+      Array.isArray(entry.versions) && entry.versions.length > 0 && entry.versions.length <= 50
+    );
     for (const version of entry.versions) {
       fields(version, ["title", "text"]);
       workspaceText(version.title, 200);
@@ -12969,13 +14706,22 @@ function decodeWorkspace(raw, options = {}) {
   // Replay content under the local operator. Files cannot assert historical authorship.
   for (const { id, kind, invalidated, versions } of contexts) {
     versions.forEach(({ title, text }, index) => {
-      const result = index === 0 ? engine.publishContext({ id, kind, title, text })
-        : engine.updateContext({ contextId: id, expectedVersion: index, title, text });
-      checkWorkspace(result.ok && result.record.version === index + 1, "Invalid context or version.");
+      const result =
+        index === 0
+          ? engine.publishContext({ id, kind, title, text })
+          : engine.updateContext({ contextId: id, expectedVersion: index, title, text });
+      checkWorkspace(
+        result.ok && result.record.version === index + 1,
+        "Invalid context or version."
+      );
     });
-    if (invalidated) checkWorkspace(engine.invalidateContext({ contextId: id, expectedVersion: versions.length }).ok);
+    if (invalidated) {
+      checkWorkspace(
+        engine.invalidateContext({ contextId: id, expectedVersion: versions.length }).ok
+      );
+    }
   }
-  return { engine, positions, guideHidden, zoom };
+  return { engine, positions, guideHidden, zoom, orientation, camera, layouts };
 }
 
   // --- workspace-storage.js ---
@@ -13175,6 +14921,8 @@ const navigationPaths = {
   matrixTab: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-5",
   efficiency: "M3 20h18M6 16v-5m6 5V4m6 12V8",
   rail: "M3 4h18v16H3zM9 4v16",
+  activity: "M4 12h3l2.5-6 3.5 12 2.5-6H20",
+  summary: "M4 5h16M4 10h10M4 15h13M4 20h7",
 };
 
 function icon(doc, key) {
@@ -13226,21 +14974,31 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
     view.replaceChildren(icon(doc, key), createEl(doc, "span", "", label));
     nav.append(view);
   }
-  nav.addEventListener("keydown", event => {
-    const index = views.indexOf(event.target);
-    if (index < 0) return;
-    const next = { ArrowRight: index + 1, ArrowDown: index + 1, ArrowLeft: index - 1,
-      ArrowUp: index - 1, Home: 0, End: -1 }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    views.at(next % views.length).focus();
-  }, { signal });
+  nav.addEventListener(
+    "keydown",
+    (event) => {
+      const index = views.indexOf(event.target);
+      if (index < 0) return;
+      const next = {
+        ArrowRight: index + 1,
+        ArrowDown: index + 1,
+        ArrowLeft: index - 1,
+        ArrowUp: index - 1,
+        Home: 0,
+        End: -1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      views.at(next % views.length).focus();
+    },
+    { signal }
+  );
 
   const deckHead = deck.querySelector(".panel-head");
   deckHead.querySelector(".tabs").remove();
   const heading = createEl(doc, "h2");
   deckHead.prepend(heading);
-  const activeTab = () => views.find(b => b.dataset.wbTab && b.getAttribute("aria-pressed") === "true");
+  const activeTab = () => views.find((b) => b.dataset.wbTab && b.getAttribute("aria-pressed") === "true");
   const closeDeck = () => {
     const previous = activeTab();
     deck.hidden = true;
@@ -13251,9 +15009,7 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
   inspector.id = "selectionPanel";
   button(inspector.querySelector(".panel-head"), "closeInspector", "Close", () => dismiss(true))
     .setAttribute("aria-label", "Close inspector");
-  refs.graphViewEl.addEventListener("click", e => {
-    if (e.target === refs.svgEl || e.target === refs.graphViewEl) dismiss(false);
-  }, { signal });
+
   const canvasTitle = canvas.querySelector("h2");
   const controls = canvas.querySelector(".graph-tools");
   controls.querySelector(".tabs").remove();
@@ -13262,7 +15018,7 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
   legend.querySelector(".finding-legend")?.remove();
   legend.lastElementChild.remove();
   const note = canvas.querySelector(".graph-note");
-  note.textContent = "Drag to move · Shift to align · Click the zoom value to fit";
+  note.textContent = "Drag nodes freely · Drag background to pan · Scroll to zoom · Shift to align";
   legend.append(note);
   const headingBar = main.querySelector(".heading");
   main.prepend(headingBar.querySelector("h1"));
@@ -13271,6 +15027,8 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
   footer.prepend(refs.runLabel);
   bottom.id = "operations";
   const dock = createEl(doc, "div", "dock");
+  dock.setAttribute("role", "group");
+  dock.setAttribute("aria-label", "Bottom workspace panels");
   footer.prepend(dock);
   const activity = bottom.querySelector(".events");
   const summary = bottom.querySelector(".summary");
@@ -13280,13 +15038,23 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
     bottom.hidden = !currentDock;
     activity.hidden = currentDock !== activity;
     summary.hidden = currentDock !== summary;
-    for (const [toggle, target] of [[activityToggle, activity], [summaryToggle, summary]]) {
+    for (const [toggle, target] of [
+      [activityToggle, activity],
+      [summaryToggle, summary],
+    ]) {
       toggle.setAttribute("aria-expanded", String(currentDock === target));
       toggle.setAttribute("aria-controls", bottom.id);
     }
   }
-  const activityToggle = button(dock, "activityToggle", "Activity", () => showDock(activity));
-  const summaryToggle = button(dock, "summaryToggle", "Run summary", () => showDock(summary));
+  const activityToggle = button(dock, "activityToggle", "", () => showDock(activity));
+  activityToggle.classList.add("dock-tab");
+  activityToggle.append(icon(doc, "activity"), createEl(doc, "span", "", "Activity"));
+  activityToggle.title = "Toggle Activity log panel";
+
+  const summaryToggle = button(dock, "summaryToggle", "", () => showDock(summary));
+  summaryToggle.classList.add("dock-tab");
+  summaryToggle.append(icon(doc, "summary"), createEl(doc, "span", "", "Run summary"));
+  summaryToggle.title = "Toggle Run summary panel";
   showDock(null);
 
   let origin;
@@ -13295,13 +15063,15 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
     const graph = refs.matrixViewEl.classList.contains("hidden");
     heading.textContent = tab?.textContent || "";
     for (const b of views) {
-      const active = b.dataset.wbTab ? !deck.hidden && b === tab :
-        deck.hidden && b === (graph ? graphTab : matrixTab);
+      const active = b.dataset.wbTab
+        ? !deck.hidden && b === tab
+        : deck.hidden && b === (graph ? graphTab : matrixTab);
       b.setAttribute("aria-pressed", String(active));
     }
     canvasTitle.textContent = graph ? "Agent network" : "Permissions";
     refs.activeOnlyInput.closest(".graph-filters").hidden = !graph;
     refs.zoomResetBtn.parentElement.hidden = !graph;
+    if (refs.orientationControlsEl) refs.orientationControlsEl.hidden = !graph;
     legend.hidden = !graph;
   }
   function remember() {
@@ -13316,21 +15086,29 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
       (target?.getClientRects().length ? target : activeTab() || graphTab).focus();
     }
   }
-  doc.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || event.defaultPrevented || doc.querySelector("dialog[open]")) return;
-    if (currentDock && (bottom.contains(event.target) || dock.contains(event.target))) {
-      const toggle = currentDock === activity ? activityToggle : summaryToggle;
-      toggle.click();
-      toggle.focus();
-    } else if (!inspector.hidden) dismiss(true);
-    else if (!deck.hidden) closeDeck();
-    else if (currentDock) showDock(null);
-    else if (!refs.matrixViewEl.classList.contains("hidden")) graphTab.click();
-  }, { signal });
+  doc.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || doc.querySelector("dialog[open]")) return;
+      if (currentDock && (bottom.contains(event.target) || dock.contains(event.target))) {
+        const toggle = currentDock === activity ? activityToggle : summaryToggle;
+        toggle.click();
+        toggle.focus();
+      } else if (!inspector.hidden) dismiss(true);
+      else if (!deck.hidden) closeDeck();
+      else if (currentDock) showDock(null);
+      else if (!refs.matrixViewEl.classList.contains("hidden")) graphTab.click();
+    },
+    { signal }
+  );
   inspector.hidden = true;
   return {
-    sync, remember, hideInspector,
-    get inspecting() { return !inspector.hidden; },
+    sync,
+    remember,
+    hideInspector,
+    get inspecting() {
+      return !inspector.hidden;
+    },
     showInspector() {
       inspector.hidden = false;
       refs.editConnectionsBtn.setAttribute("aria-pressed", String(!!doc.getElementById("addConnAgentA")));
@@ -13340,38 +15118,66 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
       deck.hidden = !tab;
       if (tab) deck.querySelector(".workbench-body").scrollTop = 0;
     },
-    dispose() { controller.abort(); },
+    dispose() {
+      controller.abort();
+    },
   };
 }
 
-function appendResultCopy(doc, body, output) {
-  const copy = createEl(doc, "button", "", "Copy result");
+/**
+ * Shared safe clipboard utility. Only writes explicitly supplied output strings
+ * and gracefully reports unavailability or denial without throwing.
+ */
+async function copyTextToClipboard(doc, output) {
+  if (typeof output !== "string") return false;
+  const clipboard = doc?.defaultView?.navigator?.clipboard;
+  if (!clipboard || typeof clipboard.writeText !== "function") {
+    return false;
+  }
+  try {
+    await clipboard.writeText(output);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function appendResultCopy(doc, body, output, options = {}) {
+  if (typeof output !== "string") return null;
+  const copy = createEl(doc, "button", "", options.label || "Copy result");
   copy.type = "button";
-  copy.id = "copyResult";
+  copy.id = options.id || "copyResult";
   const message = createEl(doc, "span", "small");
   message.setAttribute("role", "status");
   const row = createEl(doc, "div", "inspector-actions");
   row.append(copy, message);
   body.append(row);
+
+  const showManualFallback = () => {
+    message.textContent = "Clipboard unavailable. Select and copy the result manually.";
+    let field = row.querySelector("textarea");
+    if (!field) {
+      field = createEl(doc, "textarea");
+      field.readOnly = true;
+      field.setAttribute("aria-label", "Result for manual copying");
+      field.value = output;
+      row.append(field);
+    }
+    field.focus?.();
+    field.select?.();
+  };
+
   copy.addEventListener("click", async () => {
-    try {
-      await doc.defaultView.navigator.clipboard.writeText(output);
+    const ok = await copyTextToClipboard(doc, output);
+    if (!row.isConnected && row.parentNode == null) return;
+    if (ok) {
       message.textContent = "Result copied.";
-    } catch {
-      if (!row.isConnected) return;
-      message.textContent = "Clipboard unavailable. Select and copy the result manually.";
-      let field = row.querySelector("textarea");
-      if (!field) {
-        field = createEl(doc, "textarea");
-        field.readOnly = true;
-        field.setAttribute("aria-label", "Result for manual copying");
-        field.value = output;
-        row.append(field);
-      }
-      field.focus();
-      field.select();
+    } else {
+      showManualFallback();
     }
   });
+
+  return { row, button: copy, message, showManualFallback };
 }
 
   // --- web-workbench.js ---
@@ -13381,6 +15187,7 @@ function appendResultCopy(doc, body, output) {
  * UAO core (`BrowserWorkspaceEngine` -> TaskEngine, PermissionEngine, SharedContextStore,
  * TelemetryLog, EfficiencyEngine, and PermissionAuditLog with HMAC-SHA256 opaque refs).
  */
+
 
 
 
@@ -13410,12 +15217,8 @@ function addFact(doc, dl, label, value, valueClass = "") {
   dl.appendChild(row);
 }
 
-function buildDefaultPositions(agents) {
-  const map = {};
-  for (const ag of agents) {
-    map[ag.id] = { x: ag.x, y: ag.y };
-  }
-  return map;
+function buildDefaultPositions(agents, orientation = DEFAULT_ORIENTATION) {
+  return computeHierarchicalLayout(agents, { orientation });
 }
 
 const STATUS_LABEL = {
@@ -13538,29 +15341,107 @@ class BrowserWorkbenchApp {
     this.workspace = restored?.engine ?? new BrowserWorkspaceEngine(this._engineOptions);
     this._tour.hidden = restored?.guideHidden ?? false;
     this._zoom = restored?.zoom ?? 1;
+    this._orientation = restored?.orientation ?? DEFAULT_ORIENTATION;
+    this._restoredCamera = restored?.camera ?? null;
+    this._initialized = false;
 
     const initialSnap = this.workspace.getSnapshot();
     this._snapshot = initialSnap;
-    this._nodePositions = restored?.positions ?? buildDefaultPositions(initialSnap.agents);
+    this._layoutsByOrientation = this._initOrientationLayouts(
+      initialSnap.agents,
+      restored?.layouts,
+      restored?.positions,
+      this._orientation
+    );
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
     this._bindWorkspace(initialSnap);
     this._configureHeaderAndChrome();
     this._buildWorkbenchDeck();
     if (this._doc.defaultView) {
       this._layout = mountWorkspaceLayout(this._doc, this._refs, this._wbTabBtns, this._guideToggleBtn, restore => {
-        this._selection = { type: "none" };
-        const snap = this._snap();
-        this._renderGraph(snap);
-        this._renderWorkbench(snap);
-        this._layout.hideInspector(restore);
-        this._renderGuide(snap);
+        this._dismissInspector(restore);
       });
     }
     this._initViews(options, initialSnap);
     this._bindControls();
 
-    this._zoom = this.graphView.setZoom(this._zoom);
+    this._applyInitialCamera(initialSnap, Boolean(restored));
+    this._syncOrientationControls();
     this._syncZoomLabel();
     this._renderAll(initialSnap);
+    this._initialized = true;
+  }
+
+  _initOrientationLayouts(agents, restoredLayouts, restoredPositions, activeOrientation) {
+    const map = {};
+    if (restoredLayouts && typeof restoredLayouts === "object") {
+      for (const orient of VALID_ORIENTATIONS) {
+        if (restoredLayouts[orient]) {
+          map[orient] = Object.fromEntries(
+            Object.entries(restoredLayouts[orient]).map(([id, p]) => [id, { x: p.x, y: p.y }])
+          );
+        }
+      }
+    }
+    if (restoredPositions) {
+      map[activeOrientation] = {
+        ...(map[activeOrientation] || {}),
+        ...Object.fromEntries(
+          Object.entries(restoredPositions).map(([id, p]) => [id, { x: p.x, y: p.y }])
+        ),
+      };
+    }
+    if (!map[activeOrientation]) {
+      map[activeOrientation] = buildDefaultPositions(agents, activeOrientation);
+    } else {
+      for (const ag of agents) {
+        if (!map[activeOrientation][ag.id]) {
+          map[activeOrientation][ag.id] = availablePosition(
+            ag,
+            map[activeOrientation],
+            agents,
+            activeOrientation
+          );
+        }
+      }
+    }
+    return map;
+  }
+
+  _applyInitialCamera(snap, hasRestoredRecord) {
+    if (this._restoredCamera) {
+      this.graphView.setCamera(this._restoredCamera, { notify: false });
+      this._zoom = this.graphView.getZoom();
+      this._restoredCamera = null;
+      return;
+    }
+    const vp = this.graphView._measureViewport();
+    const fit = computeFitCamera(snap.agents, this._nodePositions, vp.width, vp.height, {
+      maxFitZoom: 1,
+    });
+    if (hasRestoredRecord && this._zoom !== 1) {
+      const visibleW = vp.width / this._zoom;
+      const visibleH = vp.height / this._zoom;
+      const centerX = fit.x + (vp.width / fit.zoom) / 2;
+      const centerY = fit.y + (vp.height / fit.zoom) / 2;
+      this.graphView.setCamera(
+        { x: centerX - visibleW / 2, y: centerY - visibleH / 2, zoom: this._zoom },
+        { notify: false }
+      );
+      this._zoom = this.graphView.getZoom();
+      return;
+    }
+    this.graphView.setCamera(fit, { notify: false });
+    this._zoom = this.graphView.getZoom();
+  }
+
+  _dismissInspector(restore = false) {
+    this._selection = { type: "none" };
+    const snap = this._snap();
+    this._renderGraph(snap);
+    this._renderWorkbench(snap);
+    this._layout?.hideInspector(restore);
+    this._renderGuide(snap);
   }
 
   // Reuse the latest engine-pushed snapshot so pure UI renders do not trigger
@@ -13591,6 +15472,7 @@ class BrowserWorkbenchApp {
     return {
       mainEl: this._root.querySelector("main"),
       workspaceEl: this._root.querySelector(".workspace"),
+      brandHomeBtn: this._byId("brandHomeBtn"),
       workspaceLabel: this._byId("workspaceLabel"),
       modeIndicator: this._byId("modeIndicator"),
       modeDot: this._byId("modeDot"),
@@ -13604,9 +15486,13 @@ class BrowserWorkbenchApp {
       playBtn: this._byId("play"),
       activeOnlyInput: this._byId("activeOnly"),
       recentOnlyInput: this._byId("recentOnly"),
+      orientationControlsEl: this._byId("orientationControls"),
+      layoutLRBtn: this._byId("layoutLR"),
+      layoutTBBtn: this._byId("layoutTB"),
       zoomOutBtn: this._byId("zoomOut"),
       zoomInBtn: this._byId("zoomIn"),
       zoomResetBtn: this._byId("zoomReset"),
+      fitViewBtn: this._byId("fitView"),
       resetLayoutBtn: this._byId("resetLayout"),
       graphTab: this._byId("graphTab"),
       matrixTab: this._byId("matrixTab"),
@@ -13645,9 +15531,12 @@ class BrowserWorkbenchApp {
       "Clear the team to the Orchestrator only and build your own agents and tasks";
 
     this._refs.editConnectionsBtn.title = "";
-    this._refs.resetLayoutBtn.textContent = "Arrange";
-    this._refs.resetLayoutBtn.title = "Restore default agent positions";
-    this._refs.resetLayoutBtn.setAttribute("aria-label", "Arrange agents at default positions");
+    this._refs.orientationControlsEl?.classList.remove("hidden");
+    this._refs.fitViewBtn?.classList.remove("hidden");
+    this._refs.resetLayoutBtn.classList.remove("hidden");
+    this._refs.resetLayoutBtn.textContent = "Auto-arrange";
+    this._refs.resetLayoutBtn.title = "Auto-arrange agents in the current layout orientation";
+    this._refs.resetLayoutBtn.setAttribute("aria-label", "Auto-arrange agents in current orientation");
     this._guideToggleBtn = createEl(this._doc, "button", "toggle-btn", "Guide");
     this._guideToggleBtn.type = "button";
     this._guideToggleBtn.id = "guideToggle";
@@ -13997,11 +15886,23 @@ class BrowserWorkbenchApp {
       nodesLayerEl: this._refs.nodesLayerEl,
       agents: initialSnap.agents,
       nodePositions: this._nodePositions,
+      camera: this._restoredCamera || { x: 0, y: 0, zoom: this._zoom },
       onSelectAgent: (id) => this.select("agent", id),
       onSelectConnection: (id) => this.select("connection", id),
+      onBackgroundClick: () => {
+        if (this._layout?.inspecting) this._dismissInspector(false);
+      },
+      onCameraChange: (cam) => {
+        this._zoom = cam.zoom;
+        this._syncZoomLabel();
+      },
+      onCameraChangeEnd: () => {
+        if (this._initialized) this._save();
+      },
       onNodeMoveEnd: () => this._save(),
       onNodeMove: (agentId, pos) => {
         this._nodePositions[agentId] = pos;
+        this._layoutsByOrientation[this._orientation] = this._nodePositions;
         this._renderGraph(this._snap());
         this.animator.refreshGeometry();
       },
@@ -14099,8 +16000,15 @@ class BrowserWorkbenchApp {
       }
     });
 
+    this._refs.brandHomeBtn?.addEventListener("click", () => {
+      this.returnToGraphWorkspace();
+    });
+
     this._refs.graphTab.addEventListener("click", () => this.setNetworkTab("graph"));
     this._refs.matrixTab.addEventListener("click", () => this.setNetworkTab("matrix"));
+
+    this._refs.layoutLRBtn?.addEventListener("click", () => this.setLayoutOrientation("lr"));
+    this._refs.layoutTBBtn?.addEventListener("click", () => this.setLayoutOrientation("tb"));
 
     this._refs.activeOnlyInput.addEventListener("change", () => {
       this._filterMode = this._refs.activeOnlyInput.checked ? "active" : "all";
@@ -14127,20 +16035,19 @@ class BrowserWorkbenchApp {
     });
 
     this._refs.zoomResetBtn.addEventListener("click", () => {
-      this._zoom = this.graphView.fitToView();
+      this._zoom = this.graphView.resetZoom();
+      this._syncZoomLabel();
+      this._save();
+    });
+
+    this._refs.fitViewBtn?.addEventListener("click", () => {
+      this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
       this._syncZoomLabel();
       this._save();
     });
 
     this._refs.resetLayoutBtn.addEventListener("click", () => {
-      if (this._doc.defaultView && !this._doc.defaultView.confirm("Replace your manual positions with the default layout?")) return;
-      const snap = this._snap();
-      this._nodePositions = buildDefaultPositions(snap.agents);
-      this.graphView.setNodePositions(this._nodePositions);
-      this._renderGraph(snap);
-      this.animator.refreshGeometry();
-      this._syncLayoutResetButton(snap);
-      this._save(snap);
+      this.autoArrangeLayout();
     });
   }
 
@@ -14223,7 +16130,7 @@ class BrowserWorkbenchApp {
       "Browser workspace / " + operation + (res.denied ? " / permission denied" : " / request rejected"));
   }
 
-  // Optional `action` ({ label, run }) renders a button next to the message.
+  // Optional `action` ({ label, run, id? } or array of actions) renders buttons next to the message.
   _setFeedback(text, tone = "info", action = null, diagnostic = "") {
     this._feedback = { text: text || "", tone };
     if (!this._feedbackEl) return;
@@ -14243,18 +16150,39 @@ class BrowserWorkbenchApp {
         createEl(this._doc, "code", "", diagnostic));
       this._feedbackEl.appendChild(details);
     }
-    if (action) {
-      const btn = createEl(this._doc, "button", "wb-feedback-action", action.label);
-      btn.id = "feedbackAction";
+    const actions = Array.isArray(action) ? action : action ? [action] : [];
+    actions.forEach((item, index) => {
+      if (!item) return;
+      const btn = createEl(this._doc, "button", "wb-feedback-action", item.label);
+      btn.id = item.id || (index === 0 ? "feedbackAction" : `feedbackAction${index}`);
       btn.type = "button";
-      btn.addEventListener("click", action.run);
+      btn.addEventListener("click", item.run);
       this._feedbackEl.appendChild(btn);
-    }
+    });
     const close = createEl(this._doc, "button", "btn-quiet wb-feedback-close", "Dismiss");
     close.type = "button";
     close.addEventListener("click", () => this._setFeedback(""));
     this._feedbackEl.appendChild(close);
     if (tone === "bad") this._feedbackEl.scrollIntoView?.({ block: "nearest", behavior: "instant" });
+  }
+
+  async _copyTaskOutput(taskId, output) {
+    const ok = await copyTextToClipboard(this._doc, output);
+    if (ok) {
+      this._setFeedback("Result copied to clipboard.", "good", {
+        label: "View result",
+        run: () => this._openTaskResult(taskId),
+      });
+      return true;
+    }
+    this._setFeedback(
+      "Clipboard unavailable. Result opened in the Inspector for manual copying.",
+      "warn",
+      { label: "View result", run: () => this._openTaskResult(taskId) }
+    );
+    this._openTaskResult(taskId, { keepTab: true });
+    this._taskResultCopyControl?.showManualFallback();
+    return false;
   }
 
   _enqueueTransit(transit) {
@@ -14285,12 +16213,20 @@ class BrowserWorkbenchApp {
 
   _syncAgentsToViews(snap) {
     const activeIds = snap.agents.map((a) => a.id);
-    // Preserve moved positions for surviving agents, seed default positions for new ones.
-    const nextPositions = Object.fromEntries(activeIds.map(id => [id, this._nodePositions[id]]));
-    for (const ag of snap.agents) {
-      nextPositions[ag.id] ??= availablePosition(ag, nextPositions, snap.agents);
+    // Preserve moved positions for surviving agents across orientations; seed free world slots for new ones.
+    for (const orient of VALID_ORIENTATIONS) {
+      const prev = this._layoutsByOrientation[orient];
+      if (!prev && orient !== this._orientation) continue;
+      const next = {};
+      for (const id of activeIds) {
+        if (prev?.[id]) next[id] = prev[id];
+      }
+      for (const ag of snap.agents) {
+        next[ag.id] ??= availablePosition(ag, next, snap.agents, orient);
+      }
+      this._layoutsByOrientation[orient] = next;
     }
-    this._nodePositions = nextPositions;
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
 
     this.policyStore.syncAgents(activeIds, snap.directedRoutes);
     this.graphView.setAgents(snap.agents, this._nodePositions);
@@ -14305,6 +16241,61 @@ class BrowserWorkbenchApp {
       this._selection = { type: "none" };
       this._layout?.hideInspector();
     }
+  }
+
+  returnToGraphWorkspace() {
+    this.setNetworkTab("graph");
+  }
+
+  openAuditLog() {
+    this._activeWorkbenchTab = "efficiency";
+    this._effOpen.audit = true;
+    this._layout?.showPanel("efficiency");
+    const snap = this._snap();
+    this._maybeMarkEfficiencyReviewed(snap);
+    this._renderWorkbench(snap);
+    this._renderGuide(snap);
+    const details = this._byId("wbAuditDetails");
+    if (details) details.open = true;
+    const summary = this._byId("wbAuditSummary");
+    summary?.scrollIntoView?.({ block: "nearest", behavior: "instant" });
+    summary?.focus?.({ preventScroll: true });
+  }
+
+  setLayoutOrientation(orientation) {
+    if (!VALID_ORIENTATIONS.includes(orientation) || orientation === this._orientation) return;
+    const snap = this._snap();
+    this._layoutsByOrientation[this._orientation] = this._nodePositions;
+    this._orientation = orientation;
+    if (!this._layoutsByOrientation[orientation]) {
+      this._layoutsByOrientation[orientation] = buildDefaultPositions(snap.agents, orientation);
+    } else {
+      const existing = this._layoutsByOrientation[orientation];
+      for (const ag of snap.agents) {
+        if (!existing[ag.id]) {
+          existing[ag.id] = availablePosition(ag, existing, snap.agents, orientation);
+        }
+      }
+    }
+    this._nodePositions = this._layoutsByOrientation[orientation];
+    this.graphView.setNodePositions(this._nodePositions);
+    this._renderGraph(snap);
+    this.animator.refreshGeometry();
+    this._syncOrientationControls();
+    this._save(snap);
+  }
+
+  autoArrangeLayout() {
+    const snap = this._snap();
+    const arranged = buildDefaultPositions(snap.agents, this._orientation);
+    this._layoutsByOrientation[this._orientation] = arranged;
+    this._nodePositions = arranged;
+    this.graphView.setNodePositions(this._nodePositions);
+    this._renderGraph(snap);
+    this.animator.refreshGeometry();
+    this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
+    this._syncZoomLabel();
+    this._save(snap);
   }
 
   _onWorkspaceSnapshot(snap) {
@@ -14421,8 +16412,14 @@ class BrowserWorkbenchApp {
   _confirmStart() {
     const snap = this._snap();
     if (this._busyForm || snap.executionState.busy) return false;
+    const expected = buildDefaultPositions(snap.agents, this._orientation);
+    const layoutMoved = snap.agents.some(({ id }) => {
+      const a = this._nodePositions[id];
+      const b = expected[id];
+      return a && b && (Math.round(a.x) !== Math.round(b.x) || Math.round(a.y) !== Math.round(b.y));
+    });
     const changed = snap.tasks.length || snap.contexts.length || snap.preset !== "example" ||
-      snap.policyRevision > 1 || !isDefaultLayout(this._nodePositions, snap.agents);
+      snap.policyRevision > 1 || layoutMoved;
     return !changed || !this._doc.defaultView ||
       this._doc.defaultView.confirm("Replace your current workspace with this starting point? Export first to keep a copy.");
   }
@@ -14459,8 +16456,13 @@ class BrowserWorkbenchApp {
     if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("empty");
-    this._nodePositions = buildDefaultPositions(snap.agents);
+    this._layoutsByOrientation = {
+      [this._orientation]: buildDefaultPositions(snap.agents, this._orientation),
+    };
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
     this._syncAgentsToViews(snap);
+    this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
+    this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
     this.setNetworkTab("graph");
@@ -14473,7 +16475,12 @@ class BrowserWorkbenchApp {
   }
 
   _encode(snap = this._snap()) {
-    return encodeWorkspace(snap, this._nodePositions, this._tour.hidden, this._zoom);
+    const cam = this.graphView ? this.graphView.getCamera() : { x: 0, y: 0, zoom: this._zoom };
+    return encodeWorkspace(snap, this._nodePositions, this._tour.hidden, this._zoom, {
+      orientation: this._orientation,
+      camera: { x: cam.x, y: cam.y },
+      layouts: this._layoutsByOrientation,
+    });
   }
 
   _save(snap, replace = false) {
@@ -14497,9 +16504,16 @@ class BrowserWorkbenchApp {
     this.workspace = engine;
     this._bindWorkspace(snap);
     this._tour = { kind: "welcome", hidden: candidate?.guideHidden ?? false, flags: {} };
-    this._nodePositions = candidate?.positions ?? buildDefaultPositions(snap.agents);
-    this._zoom = this.graphView.setZoom(candidate?.zoom ?? 1);
-    this._syncZoomLabel();
+    this._orientation = candidate?.orientation ?? DEFAULT_ORIENTATION;
+    this._layoutsByOrientation = this._initOrientationLayouts(
+      snap.agents,
+      candidate?.layouts,
+      candidate?.positions,
+      this._orientation
+    );
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
+    this._restoredCamera = candidate?.camera ?? null;
+    this._zoom = candidate?.zoom ?? 1;
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "tasks";
     this.setNetworkTab("graph");
@@ -14512,6 +16526,9 @@ class BrowserWorkbenchApp {
     this._filterMode = "all";
     this._refs.activeOnlyInput.checked = this._refs.recentOnlyInput.checked = false;
     this._syncAgentsToViews(snap);
+    this._applyInitialCamera(snap, Boolean(candidate));
+    this._syncOrientationControls();
+    this._syncZoomLabel();
     this._setFeedback(candidate ? "Workspace imported." : "Workspace reset.", "info");
     this._renderAll(snap);
     this._save(snap, true);
@@ -14629,10 +16646,23 @@ class BrowserWorkbenchApp {
       } else {
         text = `${label} ${finalStatus} on ${agentName}.`;
         tone = finalStatus === "succeeded" ? "good" : "bad";
-        action = {
+        const viewAction = {
           label: finalStatus === "failed" ? "View error" : "View result",
           run: () => this._openTaskResult(taskId),
         };
+        if (finalStatus === "succeeded" && typeof res.result.output === "string") {
+          const outputText = res.result.output;
+          action = [
+            viewAction,
+            {
+              id: "feedbackCopyResult",
+              label: "Copy result",
+              run: () => void this._copyTaskOutput(taskId, outputText),
+            },
+          ];
+        } else {
+          action = viewAction;
+        }
       }
     } else if (engineBusy) {
       text = duplicate
@@ -14704,10 +16734,21 @@ class BrowserWorkbenchApp {
           );
           return;
         }
-        this._setFeedback(`Task ${status}.`, status === "succeeded" ? "good" : "warn", {
-          label: "View result",
-          run: () => this._openTaskResult(taskId),
-        });
+        const startActions = [
+          {
+            label: "View result",
+            run: () => this._openTaskResult(taskId),
+          },
+        ];
+        if (status === "succeeded" && typeof res.result.output === "string") {
+          const outputText = res.result.output;
+          startActions.push({
+            id: "feedbackCopyResult",
+            label: "Copy result",
+            run: () => void this._copyTaskOutput(taskId, outputText),
+          });
+        }
+        this._setFeedback(`Task ${status}.`, status === "succeeded" ? "good" : "warn", startActions);
         if (!this._layout?.inspecting && !this._awaitingResultClick()) {
           this._selection = { type: "task", id: taskId };
         }
@@ -15086,6 +17127,7 @@ class BrowserWorkbenchApp {
     ];
 
     let currentIndex = milestones.findIndex((m) => !m.done);
+    const requiredComplete = m5Done;
     if (currentIndex === -1) currentIndex = 5;
 
     let actionTitle = milestones[currentIndex].label;
@@ -15153,17 +17195,19 @@ class BrowserWorkbenchApp {
       actionText = `Press Duplicate once on "${shortText(eligibleSource.task.description, 42)}". The copy stays queued; UAO will not run it automatically.`;
       target = ["tasks", "duplicate-" + eligibleSource.task.id];
     } else if (!m6Done) {
+      actionTitle = activeReuseTask
+        ? "Reuse recommendation ready in Efficiency"
+        : "Step completed";
       if (activeReuseTask) {
         actionText =
-          "Open Efficiency → Redundancy recommendations to see Reuse recommended. Nothing was skipped automatically; run or cancel the queued copy in Tasks.";
-        target = ["efficiency", "wbEfficiencyRecs"];
+          "Your duplicated task stays queued with a reuse recommendation. Open Efficiency → Redundancy recommendations to inspect it, or run/cancel the queued copy in Tasks. Nothing runs automatically.";
       } else {
         actionText =
-          "Your earlier reuse recommendation is no longer active (for example, context was invalidated or the copy was run/cancelled).";
+          "This step is complete. Your earlier reuse recommendation is no longer active (for example, context was invalidated or the copy was run/cancelled).";
         recoveryNote =
-          "Publish or attach active context, run a read-only task, and duplicate it again to see an active reuse recommendation in Efficiency.";
-        target = ["efficiency", "wbEfficiencyRecs"];
+          "Publish or attach active context, run a read-only task, and duplicate it again to see a new active reuse recommendation in Efficiency.";
       }
+      target = ["efficiency", "wbEfficiencyRecs"];
     } else {
       actionTitle = "Reuse recommendation reviewed";
       actionText =
@@ -15183,6 +17227,8 @@ class BrowserWorkbenchApp {
       sourceId: eligibleSource?.task.id,
       milestones,
       currentIndex,
+      requiredComplete,
+      efficiencyReviewed: m6Done,
       actionTitle,
       actionText,
       recoveryNote,
@@ -15352,12 +17398,20 @@ class BrowserWorkbenchApp {
 
     const steps = this._tourSteps(snap);
     const doneCount = steps.filter((s) => s.done).length;
+    const allDone = doneCount === steps.length;
     const currentIndex = steps.findIndex((s) => !s.done);
     const current = currentIndex >= 0 ? steps[currentIndex] : undefined;
 
     // Advance expanded step when the step the user was working on genuinely completes,
-    // without overriding manual inspection of already-completed steps or collapsed state.
-    if (
+    // and transition into a compact completion state when all 5 steps finish.
+    const wasAllDone =
+      Array.isArray(this._tour.prevDone) &&
+      this._tour.prevDone.length === steps.length &&
+      this._tour.prevDone.every(Boolean);
+
+    if (allDone && !wasAllDone) {
+      this._tour.expanded = -1;
+    } else if (
       Array.isArray(this._tour.prevDone) &&
       typeof this._tour.expanded === "number" &&
       this._tour.expanded >= 0
@@ -15374,18 +17428,39 @@ class BrowserWorkbenchApp {
     }
     this._tour.prevDone = steps.map((s) => s.done);
 
+    el.classList.toggle("guide-complete", allDone);
+
     const head = createEl(this._doc, "div", "guide-head");
     head.append(
       createEl(
         this._doc,
         "strong",
         "",
-        this._tour.kind === "example" ? "Example tour" : "Getting started"
+        allDone
+          ? "Guide complete"
+          : this._tour.kind === "example"
+            ? "Example tour"
+            : "Getting started"
       ),
-      createEl(this._doc, "span", "small mono muted", `${doneCount} of ${steps.length} done`)
+      createEl(
+        this._doc,
+        "span",
+        allDone ? "small mono text-good" : "small mono muted",
+        allDone ? `${doneCount} of ${steps.length} done · Complete` : `${doneCount} of ${steps.length} done`
+      )
     );
     const headActions = createEl(this._doc, "div", "guide-actions");
-    if (this._tour.kind === "example") {
+    if (allDone) {
+      headActions.appendChild(
+        mkBtn(
+          "Open Efficiency",
+          "",
+          "guideEfficiencyBtn",
+          () => this._showGuideTarget(["efficiency", "wbEfficiencyRecs"]),
+          "Open Efficiency to inspect advisory reuse recommendations"
+        )
+      );
+    } else if (this._tour.kind === "example") {
       const auto = mkBtn(
         "Auto-play demo",
         "",
@@ -15413,8 +17488,8 @@ class BrowserWorkbenchApp {
     head.appendChild(headActions);
 
     const list = createEl(this._doc, "ol", "guide-steps");
-    const selected = this._tour.expanded ?? (current ? steps.indexOf(current) : 4);
-    const step = steps[selected];
+    const selected = this._tour.expanded ?? (current ? steps.indexOf(current) : -1);
+    const step = selected >= 0 ? steps[selected] : undefined;
     steps.forEach((s, i) => {
       const li = createEl(this._doc, "li", s.done ? "done" : s === current ? "current" : "");
       if (s === current) li.setAttribute("aria-current", "step");
@@ -15428,8 +17503,14 @@ class BrowserWorkbenchApp {
       li.appendChild(button);
       list.appendChild(li);
     });
-    const hint = createEl(this._doc, "p", "guide-hint small",
-      (current ? "" : "Tour complete. ") + "Select any step for help, including completed steps.");
+    const hint = createEl(
+      this._doc,
+      "p",
+      "guide-hint small",
+      allDone
+        ? "All 5 steps are complete. Queued duplicate tasks stay paused until you run or cancel them. Click any step to review, open Efficiency, or hide this guide."
+        : "Select any step for help, including completed steps."
+    );
     const detail = createEl(this._doc, "div", "guide-detail");
     detail.id = "guideDetail";
     detail.hidden = !step;
@@ -15438,13 +17519,11 @@ class BrowserWorkbenchApp {
         const prog = step.progressive;
         const actionBox = createEl(this._doc, "div", "guide-current-action");
         actionBox.id = "guideStep5Action";
+        const headingText = prog.requiredComplete
+          ? `Completed · ${prog.actionTitle}`
+          : `Next (${prog.currentIndex + 1}/5): ${prog.actionTitle}`;
         actionBox.append(
-          createEl(
-            this._doc,
-            "strong",
-            "",
-            `Next (${prog.currentIndex + 1}/6): ${prog.actionTitle}`
-          ),
+          createEl(this._doc, "strong", "", headingText),
           createEl(this._doc, "p", "small", prog.actionText)
         );
         if (prog.recoveryNote) {
@@ -15457,19 +17536,24 @@ class BrowserWorkbenchApp {
         prog.milestones.forEach((m, idx) => {
           const itemCls = m.done
             ? "done"
-            : idx === prog.currentIndex
+            : !prog.requiredComplete && idx === prog.currentIndex
               ? "current"
               : "";
           const li = createEl(this._doc, "li", itemCls, m.label);
           li.setAttribute("data-milestone", m.id);
-          if (idx === prog.currentIndex && !m.done) {
+          if (!prog.requiredComplete && idx === prog.currentIndex && !m.done) {
             li.setAttribute("aria-current", "step");
           }
           milestonesEl.appendChild(li);
         });
         const controlsRow = createEl(this._doc, "div", "guide-detail-actions");
         controlsRow.appendChild(
-          mkBtn("Show me where", "", "guideLocate", () => this._showGuideTarget(step.target))
+          mkBtn(
+            prog.requiredComplete ? "Open Efficiency" : "Show me where",
+            "",
+            "guideLocate",
+            () => this._showGuideTarget(step.target)
+          )
         );
         const more = createEl(this._doc, "details", "guide-more");
         more.appendChild(createEl(this._doc, "summary", "", "Full instructions"));
@@ -15489,7 +17573,7 @@ class BrowserWorkbenchApp {
       }
     }
     el.append(head, list, detail);
-    if (!step || !current) el.appendChild(hint);
+    if (!step || allDone) el.appendChild(hint);
     if (focusId) this._byId(focusId)?.focus?.({ preventScroll: true });
   }
 
@@ -15497,8 +17581,13 @@ class BrowserWorkbenchApp {
     if (!this._confirmStart()) return;
     this._resetTransientState();
     const snap = this.workspace.reset("example");
-    this._nodePositions = buildDefaultPositions(snap.agents);
+    this._layoutsByOrientation = {
+      [this._orientation]: buildDefaultPositions(snap.agents, this._orientation),
+    };
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
     this._syncAgentsToViews(snap);
+    this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
+    this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
     this.setNetworkTab("graph");
@@ -15521,18 +17610,22 @@ class BrowserWorkbenchApp {
   }
 
   _syncZoomLabel() {
-    this._refs.zoomOutBtn.disabled = this._zoom <= 0.6;
-    this._refs.zoomInBtn.disabled = this._zoom >= 1.8;
-    this._refs.zoomResetBtn.setAttribute("aria-label", Math.round(this._zoom * 100) + "% · Fit graph");
+    this._refs.zoomOutBtn.disabled = this._zoom <= MIN_ZOOM;
+    this._refs.zoomInBtn.disabled = this._zoom >= MAX_ZOOM;
+    this._refs.zoomResetBtn.setAttribute(
+      "aria-label",
+      `${Math.round(this._zoom * 100)}% · Reset zoom to 100%`
+    );
     this._refs.zoomResetBtn.textContent = `${Math.round(this._zoom * 100)}%`;
   }
 
-  _syncLayoutResetButton(snap) {
-    const moved = snap.agents.some(({ id, x, y }) => {
-      const pos = this._nodePositions[id];
-      return pos && (pos.x !== x || pos.y !== y);
-    });
-    this._refs.resetLayoutBtn.classList.toggle("hidden", !moved);
+  _syncOrientationControls() {
+    this._refs.layoutLRBtn?.setAttribute("aria-pressed", String(this._orientation === "lr"));
+    this._refs.layoutTBBtn?.setAttribute("aria-pressed", String(this._orientation === "tb"));
+  }
+
+  _syncLayoutResetButton() {
+    this._refs.resetLayoutBtn.classList.remove("hidden");
   }
 
   _toViewSnapshot(snap) {
@@ -15809,6 +17902,14 @@ class BrowserWorkbenchApp {
           task.status === "succeeded" ? "" : "btn-danger",
           () => this._openTaskResult(task.id)
         );
+      }
+      if (task.status === "succeeded" && typeof item.result?.output === "string") {
+        const copyBtn = createEl(this._doc, "button", "", "Copy result");
+        copyBtn.type = "button";
+        copyBtn.id = "copy-" + task.id;
+        copyBtn.title = "Copy this task's simulated result";
+        copyBtn.addEventListener("click", () => void this._copyTaskOutput(task.id, item.result.output));
+        actions.appendChild(copyBtn);
       }
       if (task.status === "succeeded") {
         addAction("Duplicate", "", () => void this._handleDuplicateTask(item), {
@@ -16166,6 +18267,9 @@ class BrowserWorkbenchApp {
         ? `Permission audit log (${auditSnap.totalRecorded} recorded · ${auditSnap.entries.length}/${auditSnap.maxEntries} retained · ${auditSnap.droppedEntries} evicted)`
         : `Permission audit log (${auditSnap.totalRecorded} recorded · ${auditSnap.entries.length}/${auditSnap.maxEntries} retained)`;
     const audit = makeDetails("audit", auditLabel);
+    audit.id = "wbAuditDetails";
+    const auditSummaryEl = audit.querySelector("summary");
+    if (auditSummaryEl) auditSummaryEl.id = "wbAuditSummary";
     audit.appendChild(
       createEl(
         this._doc,
@@ -16297,6 +18401,33 @@ class BrowserWorkbenchApp {
       this._openConnections(agent.id)
     );
     body.insertBefore(bar, body.childNodes[1] || null);
+
+    // Expose latest succeeded task result for this agent with convenient Copy result access.
+    const latestSucceeded = snap.tasks.findLast(
+      (t) =>
+        t.task.assignedAgentId === agent.id &&
+        t.task.status === "succeeded" &&
+        typeof t.result?.output === "string"
+    );
+    if (latestSucceeded) {
+      const resultSection = createEl(this._doc, "div", "agent-latest-result");
+      resultSection.append(
+        createEl(this._doc, "div", "section-label", "Latest task result"),
+        createEl(this._doc, "p", "small muted", shortText(latestSucceeded.task.description, 80))
+      );
+      const viewBtn = createEl(this._doc, "button", "", "View result");
+      viewBtn.type = "button";
+      viewBtn.id = "agentViewResult";
+      viewBtn.addEventListener("click", () => this._openTaskResult(latestSucceeded.task.id));
+      const copyCtrl = appendResultCopy(this._doc, resultSection, latestSucceeded.result.output, {
+        id: "agentCopyResult",
+      });
+      if (copyCtrl?.row) {
+        copyCtrl.row.insertBefore(viewBtn, copyCtrl.row.firstChild);
+      }
+      const noteEl = body.querySelector(".permission-note");
+      body.insertBefore(resultSection, noteEl || null);
+    }
   }
 
   _renderTaskInspector(taskId, snap) {
@@ -16402,7 +18533,10 @@ class BrowserWorkbenchApp {
               : "Task failed. Check the agent and context before retrying."
             : "(no output)";
       body.appendChild(createEl(this._doc, "pre", "local-result-pre mono", text));
-      if (typeof result.output === "string") appendResultCopy(this._doc, body, result.output);
+      this._taskResultCopyControl =
+        typeof result.output === "string"
+          ? appendResultCopy(this._doc, body, result.output)
+          : null;
       body.appendChild(
         createEl(
           this._doc,
@@ -16575,7 +18709,19 @@ class BrowserWorkbenchApp {
       auditSnap.droppedEntries > 0
         ? `${auditSnap.totalRecorded} audit decisions (${auditSnap.entries.length} retained)`
         : `${auditSnap.totalRecorded} audit decisions`;
-    this._refs.footerPolicyEl.textContent = `Policy v${snap.policyRevision} · ${routeCount} directed routes · ${auditSummary}`;
+    const metaSpan = createEl(
+      this._doc,
+      "span",
+      "footer-policy-meta",
+      `Policy v${snap.policyRevision} · ${routeCount} directed routes · `
+    );
+    const auditBtn = createEl(this._doc, "button", "footer-audit-btn mono", auditSummary);
+    auditBtn.type = "button";
+    auditBtn.id = "footerAuditBtn";
+    auditBtn.title = "Open permission audit log in Efficiency";
+    auditBtn.setAttribute("aria-label", `${auditSummary}. Open permission audit log`);
+    auditBtn.addEventListener("click", () => this.openAuditLog());
+    this._refs.footerPolicyEl.replaceChildren(metaSpan, auditBtn);
   }
 
   dispose() {
