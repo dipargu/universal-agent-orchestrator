@@ -11963,6 +11963,12 @@ class GraphView {
       (ev) => {
         if (ev.button !== undefined && ev.button !== 0 && ev.button !== 1) return;
         if (this._dragState) return;
+        if (
+          this._doc?.body?.classList?.contains("dock-dragging") ||
+          this._doc?.body?.classList?.contains("dock-resizing")
+        ) {
+          return;
+        }
         if (isInteractiveChild(ev.target)) return;
         this._suppressBackgroundClick = false;
 
@@ -12242,6 +12248,12 @@ class GraphView {
     nodeEl.addEventListener("pointerdown", (ev) => {
       if (ev.button !== undefined && ev.button !== 0) return;
       if (this._dragState) return;
+      if (
+        this._doc?.body?.classList?.contains("dock-dragging") ||
+        this._doc?.body?.classList?.contains("dock-resizing")
+      ) {
+        return;
+      }
       if (typeof ev.stopPropagation === "function") ev.stopPropagation();
       this._movedNode = null;
       const startWorld = this.clientToWorld(ev.clientX, ev.clientY);
@@ -14830,7 +14842,7 @@ function workspaceMenu(doc, trigger, actions) {
   const status = createEl(doc, "p", "small");
   status.setAttribute("role", "status");
   const note = createEl(doc, "p", "small muted",
-    "Local to this browser. Clearing site data removes your save. Exports include agents, layout, applied permissions, preferences and all context versions. Content may be sensitive. Keep files private. Tasks and drafts last only this session.");
+    "Local to this browser. Clearing site data removes your save. Exports include agents, graph layout, applied permissions, preferences and all context versions. Content may be sensitive. Keep files private. Tasks and drafts last only this session. Resetting panel layout restores default panels without modifying workspace data.");
   const message = createEl(doc, "p", "small");
   message.setAttribute("role", "alert");
   const controls = createEl(doc, "div", "workspace-actions");
@@ -14885,7 +14897,7 @@ function workspaceMenu(doc, trigger, actions) {
 
   trigger.addEventListener("click", () => {
     message.textContent = "";
-    controls.replaceChildren(
+    const items = [
       button("Export workspace", () => {
         try {
           const link = createEl(doc, "a");
@@ -14896,12 +14908,23 @@ function workspaceMenu(doc, trigger, actions) {
         } catch (error) { message.textContent = "Export failed. " + error.message; }
       }),
       button("Import workspace", () => file.click()),
+    ];
+    if (typeof actions.resetLayout === "function") {
+      items.push(
+        button("Reset panel layout", () => {
+          actions.resetLayout();
+          dialog.close();
+        })
+      );
+    }
+    items.push(
       button("Reset workspace", () => {
         attempt++;
         preview("Confirm reset", "Restore the original example team and welcome guide.", null);
       }),
       button("Close", () => dialog.close())
     );
+    controls.replaceChildren(...items);
     dialog.showModal();
   });
   return (label, detail) => {
@@ -14911,67 +14934,1816 @@ function workspaceMenu(doc, trigger, actions) {
   };
 }
 
+  // --- dock-layout-model.js ---
+
+/**
+ * Pure dockable workspace layout state model, responsive constraint solver,
+ * and validated local preference persistence.
+ *
+ * Strictly stores structural UI layout preferences only (zone membership,
+ * tab groups, split ratios, zone sizes, rail collapse state, and remembered
+ * panel locations). Never stores task data, context data, selections,
+ * credentials, or transient drag state.
+ */
+
+const DOCK_LAYOUT_STORAGE_KEY = "uao.public.workspace.layout.v1";
+const DOCK_LAYOUT_FORMAT = "uao-layout";
+const DOCK_LAYOUT_VERSION = 1;
+const DOCK_LAYOUT_MAX_BYTES = 16 * 1024;
+
+const DOCK_ZONES = Object.freeze(["left", "right", "bottom"]);
+const DOCK_MAX_GROUPS_PER_ZONE = 3;
+const DOCK_MIN_GROUP_RATIO = 0.18;
+const DOCK_MIN_GRAPH_WIDTH = 320;
+const DOCK_MIN_GRAPH_HEIGHT = 200;
+const DOCK_SPLITTER_THICKNESS = 6;
+
+const DOCK_ZONE_DEFAULTS = Object.freeze({
+  left: 344,
+  right: 344,
+  bottom: 224,
+});
+
+const DOCK_ZONE_LIMITS = Object.freeze({
+  left: Object.freeze({ min: 232, max: 620 }),
+  right: Object.freeze({ min: 232, max: 620 }),
+  bottom: Object.freeze({ min: 140, max: 480 }),
+});
+
+const DOCK_PANELS = Object.freeze({
+  tasks: Object.freeze({
+    id: "tasks",
+    title: "Tasks",
+    shortTitle: "Tasks",
+    defaultZone: "left",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 0,
+    iconKey: "tasks",
+    workbenchTab: true,
+  }),
+  agents: Object.freeze({
+    id: "agents",
+    title: "Agents",
+    shortTitle: "Agents",
+    defaultZone: "left",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 1,
+    iconKey: "agents",
+    workbenchTab: true,
+  }),
+  context: Object.freeze({
+    id: "context",
+    title: "Shared context",
+    shortTitle: "Context",
+    defaultZone: "left",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 2,
+    iconKey: "context",
+    workbenchTab: true,
+  }),
+  permissions: Object.freeze({
+    id: "permissions",
+    title: "Permissions",
+    shortTitle: "Policy",
+    defaultZone: "left",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 3,
+    iconKey: "matrixTab",
+    workbenchTab: false,
+  }),
+  efficiency: Object.freeze({
+    id: "efficiency",
+    title: "Efficiency",
+    shortTitle: "Reuse",
+    defaultZone: "left",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 4,
+    iconKey: "efficiency",
+    workbenchTab: true,
+  }),
+  inspector: Object.freeze({
+    id: "inspector",
+    title: "Inspector",
+    shortTitle: "Inspector",
+    defaultZone: "right",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 0,
+    iconKey: "inspector",
+    workbenchTab: false,
+  }),
+  activity: Object.freeze({
+    id: "activity",
+    title: "Activity",
+    shortTitle: "Activity",
+    defaultZone: "bottom",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 0,
+    iconKey: "activity",
+    workbenchTab: false,
+  }),
+  summary: Object.freeze({
+    id: "summary",
+    title: "Run summary",
+    shortTitle: "Summary",
+    defaultZone: "bottom",
+    defaultGroupIndex: 0,
+    defaultTabIndex: 1,
+    iconKey: "summary",
+    workbenchTab: false,
+  }),
+});
+
+const DOCK_PANEL_IDS = Object.freeze(Object.keys(DOCK_PANELS));
+const DOCK_PANEL_SET = new Set(DOCK_PANEL_IDS);
+const DOCK_ZONE_SET = new Set(DOCK_ZONES);
+
+function isDockPlainObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isDockPanelId(value) {
+  return typeof value === "string" && DOCK_PANEL_SET.has(value);
+}
+
+function isDockZoneId(value) {
+  return typeof value === "string" && DOCK_ZONE_SET.has(value);
+}
+
+function clampDockZoneSize(zone, value) {
+  const limits = DOCK_ZONE_LIMITS[zone] || DOCK_ZONE_LIMITS.left;
+  const fallback = DOCK_ZONE_DEFAULTS[zone] ?? 320;
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.round(Math.max(limits.min, Math.min(limits.max, value)));
+}
+
+function createDefaultPanelPrefs() {
+  const prefs = {};
+  for (const id of DOCK_PANEL_IDS) {
+    const def = DOCK_PANELS[id];
+    prefs[id] = {
+      zone: def.defaultZone,
+      groupIndex: def.defaultGroupIndex,
+      tabIndex: def.defaultTabIndex,
+    };
+  }
+  return prefs;
+}
+
+function normalizeGroupRatios(groups) {
+  if (groups.length === 0) return [];
+  if (groups.length === 1) {
+    return [{ ...groups[0], ratio: 1 }];
+  }
+  const minRatio = Math.min(DOCK_MIN_GROUP_RATIO, 1 / groups.length);
+  const raw = groups.map((g) =>
+    typeof g.ratio === "number" && Number.isFinite(g.ratio) && g.ratio > 0 ? g.ratio : 1
+  );
+  const sum = raw.reduce((acc, v) => acc + v, 0) || groups.length;
+  const clamped = raw.map((v) => Math.max(minRatio, v / sum));
+  const clampedSum = clamped.reduce((acc, v) => acc + v, 0);
+  const normalized = clamped.map((v) => Math.round((v / clampedSum) * 10000) / 10000);
+  // Adjust last ratio so the sum equals 1 within rounding precision.
+  const partialSum = normalized.slice(0, -1).reduce((acc, v) => acc + v, 0);
+  normalized[normalized.length - 1] = Math.max(
+    minRatio,
+    Math.round((1 - partialSum) * 10000) / 10000
+  );
+  return groups.map((g, idx) => ({ ...g, ratio: normalized[idx] }));
+}
+
+function cloneLayoutMutable(state) {
+  const zones = {};
+  for (const z of DOCK_ZONES) {
+    const zState = state.zones[z];
+    zones[z] = {
+      size: zState.size,
+      groups: zState.groups.map((g) => ({
+        id: g.id,
+        tabs: [...g.tabs],
+        activeTab: g.activeTab,
+        ratio: g.ratio,
+      })),
+    };
+  }
+  const panelPrefs = {};
+  for (const id of DOCK_PANEL_IDS) {
+    const pref = state.panelPrefs[id];
+    panelPrefs[id] = {
+      zone: pref.zone,
+      groupIndex: pref.groupIndex,
+      tabIndex: pref.tabIndex,
+    };
+  }
+  return {
+    railCompact: Boolean(state.railCompact),
+    zones,
+    panelPrefs,
+  };
+}
+
+/**
+ * Enforces every structural invariant on a candidate layout state:
+ * - Unique panel membership across all zones and groups.
+ * - Unknown panels removed.
+ * - Empty groups removed; bounded max groups per zone.
+ * - Valid deterministic activeTab fallback.
+ * - Valid clamped zone sizes and normalized split ratios.
+ * - Synchronized remembered panelPrefs for all open panels.
+ */
+function normalizeDockLayout(candidate) {
+  const seen = new Set();
+  const rawZones = isDockPlainObject(candidate?.zones) ? candidate.zones : {};
+  const rawPrefs = isDockPlainObject(candidate?.panelPrefs) ? candidate.panelPrefs : {};
+  const defaults = createDefaultPanelPrefs();
+
+  const panelPrefs = {};
+  for (const id of DOCK_PANEL_IDS) {
+    const pref = rawPrefs[id];
+    const zone = isDockZoneId(pref?.zone) ? pref.zone : defaults[id].zone;
+    const groupIndex =
+      typeof pref?.groupIndex === "number" && Number.isInteger(pref.groupIndex) && pref.groupIndex >= 0
+        ? Math.min(pref.groupIndex, DOCK_MAX_GROUPS_PER_ZONE - 1)
+        : defaults[id].groupIndex;
+    const tabIndex =
+      typeof pref?.tabIndex === "number" && Number.isInteger(pref.tabIndex) && pref.tabIndex >= 0
+        ? Math.min(pref.tabIndex, DOCK_PANEL_IDS.length)
+        : defaults[id].tabIndex;
+    panelPrefs[id] = { zone, groupIndex, tabIndex };
+  }
+
+  const zones = {};
+  for (const z of DOCK_ZONES) {
+    const rawZone = isDockPlainObject(rawZones[z]) ? rawZones[z] : {};
+    const size = clampDockZoneSize(z, rawZone.size);
+    const rawGroups = Array.isArray(rawZone.groups) ? rawZone.groups : [];
+    const groups = [];
+
+    for (const rawGroup of rawGroups) {
+      if (!isDockPlainObject(rawGroup) || !Array.isArray(rawGroup.tabs)) continue;
+      const cleanTabs = [];
+      for (const tabId of rawGroup.tabs) {
+        if (!isDockPanelId(tabId) || seen.has(tabId)) continue;
+        seen.add(tabId);
+        cleanTabs.push(tabId);
+      }
+      if (cleanTabs.length === 0) continue;
+
+      if (groups.length < DOCK_MAX_GROUPS_PER_ZONE) {
+        const activeTab = cleanTabs.includes(rawGroup.activeTab)
+          ? rawGroup.activeTab
+          : cleanTabs[0];
+        const ratio =
+          typeof rawGroup.ratio === "number" && Number.isFinite(rawGroup.ratio) && rawGroup.ratio > 0
+            ? rawGroup.ratio
+            : 1;
+        groups.push({
+          id: `${z}-${groups.length}`,
+          tabs: cleanTabs,
+          activeTab,
+          ratio,
+        });
+      } else {
+        // Merge excess groups cleanly into the last allowed group.
+        const target = groups[groups.length - 1];
+        target.tabs.push(...cleanTabs);
+      }
+    }
+
+    const normalizedGroups = normalizeGroupRatios(groups).map((g, gi) => ({
+      id: `${z}-${gi}`,
+      tabs: g.tabs,
+      activeTab: g.tabs.includes(g.activeTab) ? g.activeTab : g.tabs[0],
+      ratio: g.ratio,
+    }));
+
+    normalizedGroups.forEach((g, gi) => {
+      g.tabs.forEach((tabId, ti) => {
+        panelPrefs[tabId] = { zone: z, groupIndex: gi, tabIndex: ti };
+      });
+    });
+
+    zones[z] = {
+      size,
+      groups: normalizedGroups,
+    };
+  }
+
+  return {
+    railCompact: Boolean(candidate?.railCompact),
+    zones,
+    panelPrefs,
+  };
+}
+
+/**
+ * Creates the compact, graph-centered default 0.9.2 layout preserving the
+ * 0.9.1 startup experience (Tasks open on the left; right and bottom closed).
+ */
+function createDefaultDockLayout() {
+  return normalizeDockLayout({
+    railCompact: false,
+    zones: {
+      left: {
+        size: DOCK_ZONE_DEFAULTS.left,
+        groups: [{ id: "left-0", tabs: ["tasks"], activeTab: "tasks", ratio: 1 }],
+      },
+      right: {
+        size: DOCK_ZONE_DEFAULTS.right,
+        groups: [],
+      },
+      bottom: {
+        size: DOCK_ZONE_DEFAULTS.bottom,
+        groups: [],
+      },
+    },
+    panelPrefs: createDefaultPanelPrefs(),
+  });
+}
+
+function findDockPanelLocation(state, panelId) {
+  if (!isDockPanelId(panelId) || !state?.zones) return null;
+  for (const zone of DOCK_ZONES) {
+    const groups = state.zones[zone]?.groups || [];
+    for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+      const group = groups[groupIndex];
+      const tabIndex = group.tabs.indexOf(panelId);
+      if (tabIndex !== -1) {
+        return { zone, groupIndex, tabIndex, group };
+      }
+    }
+  }
+  return null;
+}
+
+function isDockPanelOpen(state, panelId) {
+  return findDockPanelLocation(state, panelId) !== null;
+}
+
+function isDockPanelActive(state, panelId) {
+  const loc = findDockPanelLocation(state, panelId);
+  return Boolean(loc && loc.group.activeTab === panelId);
+}
+
+/**
+ * Reveals a panel without duplicating or forcibly relocating it.
+ * If closed, opens it in its remembered zone/group (respecting prior moves).
+ */
+function openDockPanel(state, panelId, options = {}) {
+  if (!isDockPanelId(panelId)) return state;
+  const next = cloneLayoutMutable(state);
+  const existing = findDockPanelLocation(next, panelId);
+  if (existing) {
+    next.zones[existing.zone].groups[existing.groupIndex].activeTab = panelId;
+    return normalizeDockLayout(next);
+  }
+
+  const pref = next.panelPrefs[panelId] || createDefaultPanelPrefs()[panelId];
+  const zone = isDockZoneId(options.zone) ? options.zone : pref.zone;
+  const zoneGroups = next.zones[zone].groups;
+
+  if (zoneGroups.length === 0) {
+    zoneGroups.push({
+      id: `${zone}-0`,
+      tabs: [panelId],
+      activeTab: panelId,
+      ratio: 1,
+    });
+  } else {
+    const gi = Math.max(0, Math.min(pref.groupIndex ?? 0, zoneGroups.length - 1));
+    const group = zoneGroups[gi];
+    const insertAt = Math.max(0, Math.min(pref.tabIndex ?? group.tabs.length, group.tabs.length));
+    group.tabs.splice(insertAt, 0, panelId);
+    group.activeTab = panelId;
+  }
+
+  return normalizeDockLayout(next);
+}
+
+/**
+ * Closes a single panel while preserving its remembered docking location.
+ */
+function closeDockPanel(state, panelId) {
+  if (!isDockPanelId(panelId)) return state;
+  const next = cloneLayoutMutable(state);
+  const loc = findDockPanelLocation(next, panelId);
+  if (!loc) return state;
+
+  const group = next.zones[loc.zone].groups[loc.groupIndex];
+  next.panelPrefs[panelId] = {
+    zone: loc.zone,
+    groupIndex: loc.groupIndex,
+    tabIndex: loc.tabIndex,
+  };
+  group.tabs.splice(loc.tabIndex, 1);
+
+  if (group.tabs.length === 0) {
+    next.zones[loc.zone].groups.splice(loc.groupIndex, 1);
+  } else if (group.activeTab === panelId) {
+    const fallbackIdx = Math.min(loc.tabIndex, group.tabs.length - 1);
+    group.activeTab = group.tabs[fallbackIdx];
+  }
+
+  return normalizeDockLayout(next);
+}
+
+function closeDockGroup(state, zone, groupIndex) {
+  if (!isDockZoneId(zone)) return state;
+  const next = cloneLayoutMutable(state);
+  const groups = next.zones[zone].groups;
+  if (groupIndex < 0 || groupIndex >= groups.length) return state;
+  const [removed] = groups.splice(groupIndex, 1);
+  removed.tabs.forEach((tabId, ti) => {
+    next.panelPrefs[tabId] = { zone, groupIndex, tabIndex: ti };
+  });
+  return normalizeDockLayout(next);
+}
+
+function closeDockZone(state, zone) {
+  if (!isDockZoneId(zone)) return state;
+  const next = cloneLayoutMutable(state);
+  const groups = next.zones[zone].groups;
+  if (groups.length === 0) return state;
+  groups.forEach((group, gi) => {
+    group.tabs.forEach((tabId, ti) => {
+      next.panelPrefs[tabId] = { zone, groupIndex: gi, tabIndex: ti };
+    });
+  });
+  next.zones[zone].groups = [];
+  return normalizeDockLayout(next);
+}
+
+function setDockActiveTab(state, zone, groupIndex, panelId) {
+  if (!isDockZoneId(zone) || !isDockPanelId(panelId)) return state;
+  const next = cloneLayoutMutable(state);
+  const group = next.zones[zone].groups[groupIndex];
+  if (!group || !group.tabs.includes(panelId)) return state;
+  group.activeTab = panelId;
+  return normalizeDockLayout(next);
+}
+
+/**
+ * Moves a panel to a target zone, tab group, tab index, or new split group.
+ *
+ * `target`:
+ * - `{ kind: "zone", zone }`
+ * - `{ kind: "tab", zone, groupIndex, insertIndex? }`
+ * - `{ kind: "split", zone, groupIndex?, position: "before" | "after" }`
+ */
+function moveDockPanel(state, panelId, target) {
+  if (!isDockPanelId(panelId) || !target || !isDockZoneId(target.zone)) {
+    return state;
+  }
+  const next = cloneLayoutMutable(state);
+  const src = findDockPanelLocation(next, panelId);
+
+  // Guard no-op split of a solo panel onto itself.
+  if (
+    src &&
+    target.kind === "split" &&
+    src.zone === target.zone &&
+    src.groupIndex === (target.groupIndex ?? 0) &&
+    next.zones[src.zone].groups[src.groupIndex].tabs.length === 1
+  ) {
+    return state;
+  }
+
+  let targetZone = target.zone;
+  let targetGroupIndex =
+    typeof target.groupIndex === "number" && Number.isInteger(target.groupIndex)
+      ? target.groupIndex
+      : 0;
+  let targetInsertIndex =
+    typeof target.insertIndex === "number" && Number.isInteger(target.insertIndex)
+      ? target.insertIndex
+      : null;
+
+  // Remove from current group first (adjusting target indices if same zone/group).
+  if (src) {
+    const srcGroup = next.zones[src.zone].groups[src.groupIndex];
+    const sameGroup =
+      target.kind === "tab" &&
+      src.zone === targetZone &&
+      src.groupIndex === targetGroupIndex;
+
+    srcGroup.tabs.splice(src.tabIndex, 1);
+    if (sameGroup && targetInsertIndex !== null && src.tabIndex < targetInsertIndex) {
+      targetInsertIndex -= 1;
+    }
+
+    if (srcGroup.tabs.length === 0) {
+      next.zones[src.zone].groups.splice(src.groupIndex, 1);
+      if (src.zone === targetZone && src.groupIndex < targetGroupIndex) {
+        targetGroupIndex -= 1;
+      }
+    } else if (srcGroup.activeTab === panelId) {
+      srcGroup.activeTab = srcGroup.tabs[Math.min(src.tabIndex, srcGroup.tabs.length - 1)];
+    }
+  }
+
+  const destGroups = next.zones[targetZone].groups;
+
+  if (target.kind === "split") {
+    if (destGroups.length === 0) {
+      destGroups.push({
+        id: `${targetZone}-0`,
+        tabs: [panelId],
+        activeTab: panelId,
+        ratio: 1,
+      });
+    } else if (destGroups.length >= DOCK_MAX_GROUPS_PER_ZONE) {
+      // Bounded fallback: append as tab into the nearest valid group.
+      const clampedIdx = Math.max(0, Math.min(targetGroupIndex, destGroups.length - 1));
+      destGroups[clampedIdx].tabs.push(panelId);
+      destGroups[clampedIdx].activeTab = panelId;
+    } else {
+      const clampedIdx = Math.max(0, Math.min(targetGroupIndex, destGroups.length - 1));
+      const baseGroup = destGroups[clampedIdx];
+      const splitRatio = Math.max(DOCK_MIN_GROUP_RATIO, (baseGroup.ratio || 1) / 2);
+      baseGroup.ratio = splitRatio;
+      const newGroup = {
+        id: `${targetZone}-new`,
+        tabs: [panelId],
+        activeTab: panelId,
+        ratio: splitRatio,
+      };
+      const insertAt = target.position === "before" ? clampedIdx : clampedIdx + 1;
+      destGroups.splice(insertAt, 0, newGroup);
+    }
+  } else if (target.kind === "tab" && destGroups.length > 0) {
+    const clampedIdx = Math.max(0, Math.min(targetGroupIndex, destGroups.length - 1));
+    const group = destGroups[clampedIdx];
+    const insertAt =
+      targetInsertIndex !== null
+        ? Math.max(0, Math.min(targetInsertIndex, group.tabs.length))
+        : group.tabs.length;
+    group.tabs.splice(insertAt, 0, panelId);
+    group.activeTab = panelId;
+  } else {
+    // target.kind === "zone" or target group empty.
+    if (destGroups.length === 0) {
+      destGroups.push({
+        id: `${targetZone}-0`,
+        tabs: [panelId],
+        activeTab: panelId,
+        ratio: 1,
+      });
+    } else {
+      destGroups[0].tabs.push(panelId);
+      destGroups[0].activeTab = panelId;
+    }
+  }
+
+  return normalizeDockLayout(next);
+}
+
+function resizeDockZone(state, zone, nextSize) {
+  if (!isDockZoneId(zone)) return state;
+  const clamped = clampDockZoneSize(zone, nextSize);
+  if (state.zones[zone].size === clamped) return state;
+  const next = cloneLayoutMutable(state);
+  next.zones[zone].size = clamped;
+  return normalizeDockLayout(next);
+}
+
+function resetDockZoneSize(state, zone) {
+  if (!isDockZoneId(zone)) return state;
+  return resizeDockZone(state, zone, DOCK_ZONE_DEFAULTS[zone]);
+}
+
+function resizeDockSplit(state, zone, boundaryIndex, nextFirstRatio) {
+  if (!isDockZoneId(zone)) return state;
+  const groups = state.zones[zone]?.groups || [];
+  if (boundaryIndex < 0 || boundaryIndex >= groups.length - 1) return state;
+  if (typeof nextFirstRatio !== "number" || !Number.isFinite(nextFirstRatio)) return state;
+
+  const next = cloneLayoutMutable(state);
+  const first = next.zones[zone].groups[boundaryIndex];
+  const second = next.zones[zone].groups[boundaryIndex + 1];
+  const pairTotal = (first.ratio || 0.5) + (second.ratio || 0.5);
+  const minR = Math.min(DOCK_MIN_GROUP_RATIO, pairTotal / 2);
+  const clampedFirst = Math.max(minR, Math.min(pairTotal - minR, nextFirstRatio));
+  first.ratio = clampedFirst;
+  second.ratio = pairTotal - clampedFirst;
+  return normalizeDockLayout(next);
+}
+
+function resetDockSplit(state, zone, boundaryIndex) {
+  if (!isDockZoneId(zone)) return state;
+  const groups = state.zones[zone]?.groups || [];
+  if (boundaryIndex < 0 || boundaryIndex >= groups.length - 1) return state;
+  const pairTotal = (groups[boundaryIndex].ratio || 0.5) + (groups[boundaryIndex + 1].ratio || 0.5);
+  return resizeDockSplit(state, zone, boundaryIndex, pairTotal / 2);
+}
+
+function setDockRailCompact(state, compact) {
+  const nextVal = Boolean(compact);
+  if (state.railCompact === nextVal) return state;
+  const next = cloneLayoutMutable(state);
+  next.railCompact = nextVal;
+  return normalizeDockLayout(next);
+}
+
+/**
+ * Pure responsive layout solver: derives effective displayed dimensions and
+ * zone visibility from the user's preferred layout and actual container size
+ * without ever mutating or destroying preferred desktop dimensions.
+ */
+function computeEffectiveZoneLayout(state, metrics) {
+  const vw =
+    typeof metrics?.viewportWidth === "number" && Number.isFinite(metrics.viewportWidth) && metrics.viewportWidth > 0
+      ? metrics.viewportWidth
+      : 1440;
+  const mainH =
+    typeof metrics?.mainHeight === "number" && Number.isFinite(metrics.mainHeight) && metrics.mainHeight > 0
+      ? metrics.mainHeight
+      : 720;
+  const railW =
+    typeof metrics?.railWidth === "number" && Number.isFinite(metrics.railWidth) && metrics.railWidth >= 0
+      ? metrics.railWidth
+      : vw <= 1239
+        ? 76
+        : state.railCompact
+          ? 60
+          : 156;
+  const lastSide = metrics?.lastActiveSideZone === "right" ? "right" : "left";
+
+  const hasLeft = state.zones.left.groups.length > 0;
+  const hasRight = state.zones.right.groups.length > 0;
+  const hasBottom = state.zones.bottom.groups.length > 0;
+
+  if (vw <= 800) {
+    const maxBottomH = Math.max(140, Math.min(DOCK_ZONE_LIMITS.bottom.max, Math.round(mainH * 0.42)));
+    return {
+      mode: "mobile",
+      showLeft: hasLeft,
+      showRight: hasRight,
+      showBottom: hasBottom,
+      leftWidth: vw,
+      rightWidth: vw,
+      bottomHeight: hasBottom ? Math.min(state.zones.bottom.size, maxBottomH) : 0,
+      minGraphWidth: 0,
+    };
+  }
+
+  const availW = Math.max(0, vw - railW);
+  const leftMin = DOCK_ZONE_LIMITS.left.min;
+  const rightMin = DOCK_ZONE_LIMITS.right.min;
+  const minGraphW = DOCK_MIN_GRAPH_WIDTH;
+
+  let mode = "desktop";
+  let showLeft = hasLeft;
+  let showRight = hasRight;
+  let leftWidth = 0;
+  let rightWidth = 0;
+
+  if (hasLeft && hasRight) {
+    const bothMinNeeded = leftMin + rightMin + DOCK_SPLITTER_THICKNESS * 2 + minGraphW;
+    if (availW < bothMinNeeded) {
+      mode = "compact-desktop";
+      showLeft = lastSide === "left";
+      showRight = lastSide === "right";
+    }
+  }
+
+  if (showLeft && showRight) {
+    const budget = Math.max(leftMin + rightMin, availW - minGraphW - DOCK_SPLITTER_THICKNESS * 2);
+    const prefL = clampDockZoneSize("left", state.zones.left.size);
+    const prefR = clampDockZoneSize("right", state.zones.right.size);
+    if (prefL + prefR <= budget) {
+      leftWidth = prefL;
+      rightWidth = prefR;
+    } else {
+      // Scale proportionally above minimums so both zones remain usable and graph stays >= minGraphW.
+      const excessBudget = Math.max(0, budget - leftMin - rightMin);
+      const prefExcessL = Math.max(0, prefL - leftMin);
+      const prefExcessR = Math.max(0, prefR - rightMin);
+      const totalPrefExcess = prefExcessL + prefExcessR;
+      if (totalPrefExcess > 0) {
+        leftWidth = Math.round(leftMin + (excessBudget * prefExcessL) / totalPrefExcess);
+        rightWidth = Math.max(rightMin, budget - leftWidth);
+      } else {
+        leftWidth = leftMin;
+        rightWidth = rightMin;
+      }
+    }
+  } else if (showLeft) {
+    const maxAllowed = Math.max(leftMin, Math.min(DOCK_ZONE_LIMITS.left.max, availW - minGraphW - DOCK_SPLITTER_THICKNESS));
+    leftWidth = Math.max(leftMin, Math.min(clampDockZoneSize("left", state.zones.left.size), maxAllowed));
+  } else if (showRight) {
+    const maxAllowed = Math.max(rightMin, Math.min(DOCK_ZONE_LIMITS.right.max, availW - minGraphW - DOCK_SPLITTER_THICKNESS));
+    rightWidth = Math.max(rightMin, Math.min(clampDockZoneSize("right", state.zones.right.size), maxAllowed));
+  }
+
+  let bottomHeight = 0;
+  if (hasBottom) {
+    const minGraphH = mainH >= 520 ? DOCK_MIN_GRAPH_HEIGHT : 140;
+    const maxAllowedH = Math.max(
+      DOCK_ZONE_LIMITS.bottom.min,
+      Math.min(DOCK_ZONE_LIMITS.bottom.max, mainH - minGraphH - DOCK_SPLITTER_THICKNESS)
+    );
+    bottomHeight = Math.max(
+      DOCK_ZONE_LIMITS.bottom.min,
+      Math.min(clampDockZoneSize("bottom", state.zones.bottom.size), maxAllowedH)
+    );
+  }
+
+  return {
+    mode,
+    showLeft,
+    showRight,
+    showBottom: hasBottom,
+    leftWidth,
+    rightWidth,
+    bottomHeight,
+    minGraphWidth: minGraphW,
+  };
+}
+
+function encodeDockLayout(state) {
+  const norm = normalizeDockLayout(state);
+  const payload = {
+    format: DOCK_LAYOUT_FORMAT,
+    version: DOCK_LAYOUT_VERSION,
+    railCompact: norm.railCompact,
+    zones: {
+      left: {
+        size: norm.zones.left.size,
+        groups: norm.zones.left.groups.map((g) => ({
+          tabs: g.tabs,
+          activeTab: g.activeTab,
+          ratio: g.ratio,
+        })),
+      },
+      right: {
+        size: norm.zones.right.size,
+        groups: norm.zones.right.groups.map((g) => ({
+          tabs: g.tabs,
+          activeTab: g.activeTab,
+          ratio: g.ratio,
+        })),
+      },
+      bottom: {
+        size: norm.zones.bottom.size,
+        groups: norm.zones.bottom.groups.map((g) => ({
+          tabs: g.tabs,
+          activeTab: g.activeTab,
+          ratio: g.ratio,
+        })),
+      },
+    },
+    panelPrefs: norm.panelPrefs,
+  };
+  return JSON.stringify(payload);
+}
+
+/**
+ * Validates and decodes persisted layout JSON.
+ * Any malformed, unknown-version, oversized, or contradictory input falls back
+ * cleanly to the default layout without throwing.
+ */
+function decodeDockLayout(raw) {
+  const fallback = createDefaultDockLayout();
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > DOCK_LAYOUT_MAX_BYTES) {
+    return { ok: false, reason: "Missing or oversized layout record.", layout: fallback };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: "Invalid layout JSON.", layout: fallback };
+  }
+  if (!isDockPlainObject(parsed)) {
+    return { ok: false, reason: "Layout record must be a plain object.", layout: fallback };
+  }
+  if (parsed.format !== DOCK_LAYOUT_FORMAT || parsed.version !== DOCK_LAYOUT_VERSION) {
+    return { ok: false, reason: "Unsupported layout format or version.", layout: fallback };
+  }
+  if (!isDockPlainObject(parsed.zones)) {
+    return { ok: false, reason: "Missing zones map.", layout: fallback };
+  }
+  const allowedTop = new Set(["format", "version", "railCompact", "zones", "panelPrefs"]);
+  for (const key of Object.keys(parsed)) {
+    if (!allowedTop.has(key)) {
+      return { ok: false, reason: `Unexpected layout field "${key}".`, layout: fallback };
+    }
+  }
+  for (const z of DOCK_ZONES) {
+    if (parsed.zones[z] !== undefined && !isDockPlainObject(parsed.zones[z])) {
+      return { ok: false, reason: `Invalid zone "${z}".`, layout: fallback };
+    }
+  }
+  return {
+    ok: true,
+    reason: null,
+    layout: normalizeDockLayout(parsed),
+  };
+}
+
+function loadDockLayout(storage) {
+  const fallback = createDefaultDockLayout();
+  if (!storage || typeof storage.getItem !== "function") {
+    return { ok: false, restored: false, layout: fallback };
+  }
+  let raw;
+  try {
+    raw = storage.getItem(DOCK_LAYOUT_STORAGE_KEY);
+  } catch {
+    return { ok: false, restored: false, layout: fallback };
+  }
+  if (raw === null || raw === undefined) {
+    return { ok: true, restored: false, layout: fallback };
+  }
+  const decoded = decodeDockLayout(raw);
+  return {
+    ok: decoded.ok,
+    restored: decoded.ok,
+    reason: decoded.reason,
+    layout: decoded.layout,
+  };
+}
+
+function saveDockLayout(storage, state) {
+  if (!storage || typeof storage.setItem !== "function") return false;
+  try {
+    const encoded = encodeDockLayout(state);
+    if (encoded.length > DOCK_LAYOUT_MAX_BYTES) return false;
+    storage.setItem(DOCK_LAYOUT_STORAGE_KEY, encoded);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearDockLayout(storage) {
+  if (!storage || typeof storage.removeItem !== "function") return false;
+  try {
+    storage.removeItem(DOCK_LAYOUT_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+  // --- dock-interactions.js ---
+
+/**
+ * Pointer and keyboard interaction controllers for dockable panel drag-and-drop
+ * and resizable zone/group splitters.
+ *
+ * Uses frame-scheduled updates, pointer capture, strict cancellation on Escape /
+ * blur / pointercancel / resize, and never triggers graph gestures or synchronous
+ * storage writes during pointer movement.
+ */
+
+
+const DOCK_DRAG_THRESHOLD_PX = 6;
+const DOCK_EDGE_STRIP_W = 76;
+const DOCK_EDGE_STRIP_H = 64;
+
+function pointInRect(x, y, rect) {
+  return (
+    rect &&
+    rect.width > 0 &&
+    rect.height > 0 &&
+    x >= rect.left &&
+    x <= rect.right &&
+    y >= rect.top &&
+    y <= rect.bottom
+  );
+}
+
+/**
+ * Computes the eligible docking target under `(clientX, clientY)` given live
+ * DOM containers and current layout state. Returns `null` when over an invalid
+ * drop region (such as the central graph body or outside the workspace).
+ */
+function resolveDockDropTarget({
+  clientX,
+  clientY,
+  panelId,
+  state,
+  workspaceRect,
+  canvasRect,
+  zoneEls,
+}) {
+  if (!workspaceRect || workspaceRect.width <= 0 || workspaceRect.height <= 0) {
+    return null;
+  }
+
+  const src = findDockPanelLocation(state, panelId);
+
+  // 1. Check existing visible dock groups first (tab bar insertion or body split/tab).
+  for (const zone of ["left", "right", "bottom"]) {
+    const zoneEl = zoneEls[zone];
+    if (!zoneEl || zoneEl.hidden) continue;
+    const groups = zoneEl.querySelectorAll(".dock-group");
+    for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+      const groupEl = groups[groupIndex];
+      const gRect = groupEl.getBoundingClientRect();
+      if (!pointInRect(clientX, clientY, gRect)) continue;
+
+      const groupState = state.zones[zone]?.groups[groupIndex];
+      if (!groupState) continue;
+
+      const isSameGroup = Boolean(src && src.zone === zone && src.groupIndex === groupIndex);
+      const isSoloSelf = isSameGroup && groupState.tabs.length === 1;
+
+      const headEl = groupEl.querySelector(".dock-group-head");
+      const headRect = headEl?.getBoundingClientRect();
+
+      // 1a. Tab bar: insert or reorder tabs cleanly.
+      if (pointInRect(clientX, clientY, headRect)) {
+        const tabItems = Array.from(groupEl.querySelectorAll(".dock-tab-item"));
+        let insertIndex = tabItems.length;
+        let lineX = headRect.left + 8;
+        if (tabItems.length > 0) {
+          lineX = tabItems[tabItems.length - 1].getBoundingClientRect().right;
+          for (let i = 0; i < tabItems.length; i++) {
+            const tr = tabItems[i].getBoundingClientRect();
+            const midX = tr.left + tr.width / 2;
+            if (clientX < midX) {
+              insertIndex = i;
+              lineX = tr.left;
+              break;
+            }
+          }
+        }
+        // Dropping a solo tab onto its own tab bar is a clean no-op.
+        if (isSoloSelf) return null;
+        return {
+          kind: "tab",
+          zone,
+          groupIndex,
+          insertIndex,
+          label: isSameGroup ? "Reorder tab" : `Add tab in ${zone}`,
+          previewRect: {
+            left: headRect.left,
+            top: headRect.top,
+            width: headRect.width,
+            height: headRect.height,
+          },
+          insertLineRect: {
+            left: Math.max(headRect.left + 2, Math.min(lineX - 1, headRect.right - 4)),
+            top: headRect.top + 4,
+            width: 3,
+            height: Math.max(16, headRect.height - 8),
+          },
+        };
+      }
+
+      // 1b. Group body: edge bands split; center groups as a tab.
+      const bodyEl = groupEl.querySelector(".dock-group-body");
+      const bRect = bodyEl?.getBoundingClientRect() || gRect;
+      const canSplitZone =
+        !isSoloSelf &&
+        (state.zones[zone].groups.length < DOCK_MAX_GROUPS_PER_ZONE ||
+          (src && src.zone === zone && state.zones[src.zone].groups[src.groupIndex].tabs.length === 1));
+
+      if (zone === "bottom") {
+        const relX = (clientX - bRect.left) / Math.max(1, bRect.width);
+        if (canSplitZone && relX < 0.28) {
+          return {
+            kind: "split",
+            zone: "bottom",
+            groupIndex,
+            position: "before",
+            label: "Split left",
+            previewRect: {
+              left: gRect.left,
+              top: gRect.top,
+              width: Math.round(gRect.width * 0.5),
+              height: gRect.height,
+            },
+          };
+        }
+        if (canSplitZone && relX > 0.72) {
+          return {
+            kind: "split",
+            zone: "bottom",
+            groupIndex,
+            position: "after",
+            label: "Split right",
+            previewRect: {
+              left: Math.round(gRect.left + gRect.width * 0.5),
+              top: gRect.top,
+              width: Math.round(gRect.width * 0.5),
+              height: gRect.height,
+            },
+          };
+        }
+      } else {
+        const relY = (clientY - bRect.top) / Math.max(1, bRect.height);
+        if (canSplitZone && relY < 0.28) {
+          return {
+            kind: "split",
+            zone,
+            groupIndex,
+            position: "before",
+            label: "Split above",
+            previewRect: {
+              left: gRect.left,
+              top: gRect.top,
+              width: gRect.width,
+              height: Math.round(gRect.height * 0.5),
+            },
+          };
+        }
+        if (canSplitZone && relY > 0.72) {
+          return {
+            kind: "split",
+            zone,
+            groupIndex,
+            position: "after",
+            label: "Split below",
+            previewRect: {
+              left: gRect.left,
+              top: Math.round(gRect.top + gRect.height * 0.5),
+              width: gRect.width,
+              height: Math.round(gRect.height * 0.5),
+            },
+          };
+        }
+      }
+
+      if (isSameGroup) return null;
+      return {
+        kind: "tab",
+        zone,
+        groupIndex,
+        insertIndex: groupState.tabs.length,
+        label: `Group as tab (${zone})`,
+        previewRect: {
+          left: gRect.left,
+          top: gRect.top,
+          width: gRect.width,
+          height: gRect.height,
+        },
+      };
+    }
+  }
+
+  // 2. Check edge docking strips along the central canvas for empty zones.
+  const refRect = canvasRect && canvasRect.width > 0 ? canvasRect : workspaceRect;
+  if (pointInRect(clientX, clientY, refRect)) {
+    const distLeft = clientX - refRect.left;
+    const distRight = refRect.right - clientX;
+    const distBottom = refRect.bottom - clientY;
+
+    const leftEmpty = state.zones.left.groups.length === 0;
+    const rightEmpty = state.zones.right.groups.length === 0;
+    const bottomEmpty = state.zones.bottom.groups.length === 0;
+
+    const candidates = [];
+    if (leftEmpty && distLeft <= DOCK_EDGE_STRIP_W) {
+      const previewW = Math.min(Math.round(refRect.width * 0.34), Math.max(200, state.zones.left.size));
+      candidates.push({
+        dist: distLeft,
+        target: {
+          kind: "zone",
+          zone: "left",
+          label: "Dock left",
+          previewRect: {
+            left: refRect.left,
+            top: refRect.top,
+            width: previewW,
+            height: refRect.height,
+          },
+        },
+      });
+    }
+    if (rightEmpty && distRight <= DOCK_EDGE_STRIP_W) {
+      const previewW = Math.min(Math.round(refRect.width * 0.34), Math.max(200, state.zones.right.size));
+      candidates.push({
+        dist: distRight,
+        target: {
+          kind: "zone",
+          zone: "right",
+          label: "Dock right",
+          previewRect: {
+            left: refRect.right - previewW,
+            top: refRect.top,
+            width: previewW,
+            height: refRect.height,
+          },
+        },
+      });
+    }
+    if (bottomEmpty && distBottom <= DOCK_EDGE_STRIP_H) {
+      const previewH = Math.min(Math.round(refRect.height * 0.38), Math.max(140, state.zones.bottom.size));
+      candidates.push({
+        dist: distBottom,
+        target: {
+          kind: "zone",
+          zone: "bottom",
+          label: "Dock bottom",
+          previewRect: {
+            left: workspaceRect.left,
+            top: refRect.bottom - previewH,
+            width: workspaceRect.width,
+            height: previewH,
+          },
+        },
+      });
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => a.dist - b.dist);
+      return candidates[0].target;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Manages drag-and-drop docking for panel tabs and headers.
+ */
+function createDockDragController({
+  doc,
+  win,
+  workspaceEl,
+  canvasEl,
+  zoneEls,
+  getState,
+  getMode,
+  onDrop,
+  signal,
+}) {
+  const ghost = createEl(doc, "div", "dock-drag-ghost");
+  ghost.hidden = true;
+  ghost.setAttribute("aria-hidden", "true");
+  const ghostTitle = createEl(doc, "span", "dock-drag-ghost-title");
+  const ghostHint = createEl(doc, "span", "dock-drag-ghost-hint small muted");
+  ghost.append(ghostTitle, ghostHint);
+
+  const preview = createEl(doc, "div", "dock-drop-preview");
+  preview.hidden = true;
+  preview.setAttribute("aria-hidden", "true");
+  const previewLabel = createEl(doc, "span", "dock-drop-preview-label");
+  preview.appendChild(previewLabel);
+
+  const insertLine = createEl(doc, "div", "dock-tab-insert-line");
+  insertLine.hidden = true;
+  insertLine.setAttribute("aria-hidden", "true");
+
+  // Subtle edge target hints shown while dragging when a zone is empty.
+  const edgeOverlay = createEl(doc, "div", "dock-edge-hints");
+  edgeOverlay.hidden = true;
+  edgeOverlay.setAttribute("aria-hidden", "true");
+  const edgeHintEls = {
+    left: createEl(doc, "div", "dock-edge-hint dock-edge-hint-left", "Left"),
+    right: createEl(doc, "div", "dock-edge-hint dock-edge-hint-right", "Right"),
+    bottom: createEl(doc, "div", "dock-edge-hint dock-edge-hint-bottom", "Bottom"),
+  };
+  edgeOverlay.append(edgeHintEls.left, edgeHintEls.right, edgeHintEls.bottom);
+
+  doc.body.append(edgeOverlay, preview, insertLine, ghost);
+
+  let session = null;
+  let rafId = null;
+  let suppressClickUntil = 0;
+  let suppressClickEl = null;
+
+  const cancelFrame = () => {
+    if (rafId !== null && typeof win?.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+  };
+
+  const hideOverlays = () => {
+    ghost.hidden = true;
+    preview.hidden = true;
+    insertLine.hidden = true;
+    edgeOverlay.hidden = true;
+    doc.body.classList.remove("dock-dragging");
+  };
+
+  const positionEdgeHints = () => {
+    const state = getState();
+    const refRect = canvasEl?.getBoundingClientRect();
+    const wsRect = workspaceEl?.getBoundingClientRect();
+    if (!refRect || !wsRect || refRect.width <= 0 || refRect.height <= 0) {
+      edgeOverlay.hidden = true;
+      return;
+    }
+    const leftEmpty = state.zones.left.groups.length === 0;
+    const rightEmpty = state.zones.right.groups.length === 0;
+    const bottomEmpty = state.zones.bottom.groups.length === 0;
+    if (!leftEmpty && !rightEmpty && !bottomEmpty) {
+      edgeOverlay.hidden = true;
+      return;
+    }
+    edgeOverlay.hidden = false;
+
+    edgeHintEls.left.hidden = !leftEmpty;
+    if (leftEmpty) {
+      edgeHintEls.left.style.left = `${Math.round(refRect.left + 6)}px`;
+      edgeHintEls.left.style.top = `${Math.round(refRect.top + 8)}px`;
+      edgeHintEls.left.style.height = `${Math.max(40, Math.round(refRect.height - 16))}px`;
+    }
+
+    edgeHintEls.right.hidden = !rightEmpty;
+    if (rightEmpty) {
+      edgeHintEls.right.style.left = `${Math.round(refRect.right - 46)}px`;
+      edgeHintEls.right.style.top = `${Math.round(refRect.top + 8)}px`;
+      edgeHintEls.right.style.height = `${Math.max(40, Math.round(refRect.height - 16))}px`;
+    }
+
+    edgeHintEls.bottom.hidden = !bottomEmpty;
+    if (bottomEmpty) {
+      edgeHintEls.bottom.style.left = `${Math.round(refRect.left + 48)}px`;
+      edgeHintEls.bottom.style.top = `${Math.round(refRect.bottom - 42)}px`;
+      edgeHintEls.bottom.style.width = `${Math.max(80, Math.round(refRect.width - 96))}px`;
+    }
+  };
+
+  const renderFrame = () => {
+    rafId = null;
+    if (!session || !session.active) return;
+
+    const { clientX, clientY, panelId } = session;
+    const vw = doc.documentElement?.clientWidth || win?.innerWidth || 1440;
+    const vh = doc.documentElement?.clientHeight || win?.innerHeight || 900;
+    const ghostW = ghost.offsetWidth || 168;
+    const ghostH = ghost.offsetHeight || 46;
+    const x = Math.round(Math.max(8, Math.min(clientX + 14, vw - ghostW - 8)));
+    const y = Math.round(Math.max(8, Math.min(clientY + 14, vh - ghostH - 8)));
+    ghost.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+
+    const target = resolveDockDropTarget({
+      clientX,
+      clientY,
+      panelId,
+      state: getState(),
+      workspaceRect: workspaceEl?.getBoundingClientRect(),
+      canvasRect: canvasEl?.getBoundingClientRect(),
+      zoneEls,
+    });
+    session.target = target;
+
+    if (target) {
+      ghostHint.textContent = target.label;
+      preview.hidden = false;
+      preview.dataset.dropKind = target.kind;
+      preview.style.left = `${Math.round(target.previewRect.left)}px`;
+      preview.style.top = `${Math.round(target.previewRect.top)}px`;
+      preview.style.width = `${Math.max(4, Math.round(target.previewRect.width))}px`;
+      preview.style.height = `${Math.max(4, Math.round(target.previewRect.height))}px`;
+      previewLabel.textContent = target.label;
+
+      if (target.insertLineRect) {
+        insertLine.hidden = false;
+        insertLine.style.left = `${Math.round(target.insertLineRect.left)}px`;
+        insertLine.style.top = `${Math.round(target.insertLineRect.top)}px`;
+        insertLine.style.width = `${Math.round(target.insertLineRect.width)}px`;
+        insertLine.style.height = `${Math.round(target.insertLineRect.height)}px`;
+      } else {
+        insertLine.hidden = true;
+      }
+
+      for (const z of ["left", "right", "bottom"]) {
+        edgeHintEls[z].classList.toggle("is-hot", target.kind === "zone" && target.zone === z);
+      }
+    } else {
+      ghostHint.textContent = "Drop on a dock zone or tab bar";
+      preview.hidden = true;
+      insertLine.hidden = true;
+      for (const z of ["left", "right", "bottom"]) {
+        edgeHintEls[z].classList.remove("is-hot");
+      }
+    }
+  };
+
+  const scheduleRender = () => {
+    if (rafId !== null) return;
+    if (typeof win?.requestAnimationFrame === "function") {
+      rafId = win.requestAnimationFrame(renderFrame);
+    } else {
+      renderFrame();
+    }
+  };
+
+  const cleanup = () => {
+    cancelFrame();
+    if (session?.captureEl && typeof session.captureEl.releasePointerCapture === "function") {
+      try {
+        session.captureEl.releasePointerCapture(session.pointerId);
+      } catch {
+        // Ignore if capture was already released.
+      }
+    }
+    session = null;
+    hideOverlays();
+  };
+
+  const cancel = () => {
+    if (!session) return;
+    if (session.active) {
+      suppressClickEl = session.captureEl;
+      suppressClickUntil = Date.now() + 250;
+    }
+    cleanup();
+  };
+
+  const onPointerDown = (ev) => {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    if (getMode() === "mobile") return;
+    if (session) cancel();
+
+    const targetEl = ev.target;
+    if (!targetEl || typeof targetEl.closest !== "function") return;
+    if (
+      targetEl.closest(
+        ".dock-tab-close, .dock-menu-btn, .context-help, #closePanel, #closeInspector, .dock-group-close, input, select, textarea"
+      )
+    ) {
+      return;
+    }
+
+    const tabBtn = targetEl.closest(".dock-tab-btn[data-panel-id]");
+    const head = !tabBtn ? targetEl.closest(".dock-group-head[data-active-panel]") : null;
+    const handle = tabBtn || head;
+    if (!handle) return;
+
+    const panelId = tabBtn ? tabBtn.dataset.panelId : head.dataset.activePanel;
+    if (!panelId || !DOCK_PANELS[panelId]) return;
+
+    session = {
+      panelId,
+      pointerId: ev.pointerId ?? 0,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      active: false,
+      target: null,
+      captureEl: handle,
+    };
+  };
+
+  const onPointerMove = (ev) => {
+    if (!session) return;
+    if (ev.pointerId !== undefined && ev.pointerId !== session.pointerId) return;
+
+    session.clientX = ev.clientX;
+    session.clientY = ev.clientY;
+
+    if (!session.active) {
+      const dist = Math.hypot(ev.clientX - session.startX, ev.clientY - session.startY);
+      if (dist < DOCK_DRAG_THRESHOLD_PX) return;
+
+      session.active = true;
+      doc.body.classList.add("dock-dragging");
+      ghostTitle.textContent = DOCK_PANELS[session.panelId].title;
+      ghostHint.textContent = "Drop on a dock zone or tab bar";
+      ghost.hidden = false;
+      positionEdgeHints();
+      if (typeof session.captureEl?.setPointerCapture === "function") {
+        try {
+          session.captureEl.setPointerCapture(session.pointerId);
+        } catch {
+          // Ignore pointer capture errors in synthetic event tests.
+        }
+      }
+      // Run immediately so synchronous test drags observe the drop preview without waiting a frame.
+      renderFrame();
+      return;
+    }
+
+    if (typeof ev.preventDefault === "function") ev.preventDefault();
+    scheduleRender();
+  };
+
+  const onPointerUp = (ev) => {
+    if (!session) return;
+    if (ev.pointerId !== undefined && ev.pointerId !== session.pointerId) return;
+
+    if (!session.active) {
+      cleanup();
+      return;
+    }
+
+    // Re-evaluate final drop target at release coordinates for accuracy.
+    session.clientX = ev.clientX;
+    session.clientY = ev.clientY;
+    const finalTarget = resolveDockDropTarget({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      panelId: session.panelId,
+      state: getState(),
+      workspaceRect: workspaceEl?.getBoundingClientRect(),
+      canvasRect: canvasEl?.getBoundingClientRect(),
+      zoneEls,
+    });
+    const panelId = session.panelId;
+    suppressClickEl = session.captureEl;
+    suppressClickUntil = Date.now() + 250;
+    cleanup();
+
+    if (finalTarget) {
+      onDrop(panelId, finalTarget);
+    }
+  };
+
+  const onKeyDown = (ev) => {
+    if (ev.key === "Escape" && session?.active) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancel();
+    }
+  };
+
+  const onClickCapture = (ev) => {
+    if (
+      suppressClickEl &&
+      Date.now() < suppressClickUntil &&
+      (ev.target === suppressClickEl || suppressClickEl.contains?.(ev.target))
+    ) {
+      suppressClickEl = null;
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  };
+
+  doc.addEventListener("pointerdown", onPointerDown, { signal });
+  doc.addEventListener("pointermove", onPointerMove, { signal });
+  doc.addEventListener("pointerup", onPointerUp, { signal });
+  doc.addEventListener("pointercancel", cancel, { signal });
+  doc.addEventListener("lostpointercapture", cancel, { signal });
+  doc.addEventListener("keydown", onKeyDown, { capture: true, signal });
+  doc.addEventListener("click", onClickCapture, { capture: true, signal });
+  win?.addEventListener("blur", cancel, { signal });
+  win?.addEventListener("resize", cancel, { signal });
+
+  return {
+    get active() {
+      return Boolean(session?.active);
+    },
+    cancel,
+    dispose() {
+      cancel();
+      edgeOverlay.remove();
+      preview.remove();
+      insertLine.remove();
+      ghost.remove();
+    },
+  };
+}
+
+/**
+ * Attaches pointer, double-click, and keyboard resizing to a `role="separator"` element.
+ */
+function bindDockSplitter(splitterEl, config) {
+  const {
+    doc,
+    win,
+    kind,
+    zone,
+    boundaryIndex = 0,
+    orientation,
+    getStartValue,
+    getBounds,
+    onPreview,
+    onCommit,
+    onReset,
+    signal,
+  } = config;
+
+  let activeResize = null;
+  let rafId = null;
+
+  const cancelFrame = () => {
+    if (rafId !== null && typeof win?.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+  };
+
+  const stop = (revert) => {
+    if (!activeResize) return;
+    cancelFrame();
+    const { startValue, lastValue, pointerId } = activeResize;
+    activeResize = null;
+    doc.body.classList.remove("dock-resizing");
+    splitterEl.classList.remove("is-active");
+    if (typeof splitterEl.releasePointerCapture === "function") {
+      try {
+        splitterEl.releasePointerCapture(pointerId);
+      } catch {
+        // Ignore already released capture.
+      }
+    }
+    if (revert) {
+      onPreview(startValue);
+    } else {
+      onCommit(lastValue);
+    }
+  };
+
+  const computeNext = (ev) => {
+    if (!activeResize) return 0;
+    const { startX, startY, startValue, bounds } = activeResize;
+    if (kind === "zone") {
+      let delta = 0;
+      if (zone === "left") delta = ev.clientX - startX;
+      else if (zone === "right") delta = startX - ev.clientX;
+      else if (zone === "bottom") delta = startY - ev.clientY;
+      const limits = DOCK_ZONE_LIMITS[zone];
+      const max = bounds?.max ?? limits.max;
+      const min = bounds?.min ?? limits.min;
+      return Math.round(Math.max(min, Math.min(max, startValue + delta)));
+    }
+    // Internal split ratio adjustment
+    const span = Math.max(1, bounds?.spanPx ?? 300);
+    const deltaPx = orientation === "vertical" ? ev.clientX - startX : ev.clientY - startY;
+    const deltaRatio = deltaPx / span;
+    const pairTotal = bounds?.pairTotal ?? 1;
+    const minR = Math.min(DOCK_MIN_GROUP_RATIO, pairTotal / 2);
+    return Math.max(minR, Math.min(pairTotal - minR, startValue + deltaRatio));
+  };
+
+  const onPointerDown = (ev) => {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const startValue = getStartValue();
+    const bounds = getBounds();
+    const pid = ev.pointerId ?? 0;
+
+    activeResize = {
+      pointerId: pid,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      startValue,
+      lastValue: startValue,
+      bounds,
+    };
+
+    doc.body.classList.add("dock-resizing");
+    splitterEl.classList.add("is-active");
+    if (typeof splitterEl.setPointerCapture === "function") {
+      try {
+        splitterEl.setPointerCapture(pid);
+      } catch {
+        // Ignore in headless/synthetic harnesses.
+      }
+    }
+  };
+
+  const onPointerMove = (ev) => {
+    if (!activeResize) return;
+    if (ev.pointerId !== undefined && ev.pointerId !== activeResize.pointerId) return;
+    ev.preventDefault();
+    activeResize.lastValue = computeNext(ev);
+
+    if (rafId === null) {
+      if (typeof win?.requestAnimationFrame === "function") {
+        rafId = win.requestAnimationFrame(() => {
+          rafId = null;
+          if (activeResize) onPreview(activeResize.lastValue);
+        });
+      } else {
+        onPreview(activeResize.lastValue);
+      }
+    }
+  };
+
+  const onPointerUp = (ev) => {
+    if (!activeResize) return;
+    if (ev.pointerId !== undefined && ev.pointerId !== activeResize.pointerId) return;
+    activeResize.lastValue = computeNext(ev);
+    stop(false);
+  };
+
+  const onCancel = () => stop(true);
+
+  const onKeyDown = (ev) => {
+    if (ev.key === "Escape" && activeResize) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      stop(true);
+      return;
+    }
+    if (ev.target !== splitterEl) return;
+
+    const cur = getStartValue();
+    const bounds = getBounds();
+
+    if (ev.key === "Enter" || ev.key === "0") {
+      ev.preventDefault();
+      onReset();
+      return;
+    }
+
+    if (kind === "zone") {
+      const step = ev.shiftKey ? 48 : 16;
+      const limits = DOCK_ZONE_LIMITS[zone];
+      const min = bounds?.min ?? limits.min;
+      const max = bounds?.max ?? limits.max;
+      let next = null;
+
+      if (zone === "left") {
+        if (ev.key === "ArrowRight") next = cur + step;
+        else if (ev.key === "ArrowLeft") next = cur - step;
+      } else if (zone === "right") {
+        if (ev.key === "ArrowLeft") next = cur + step;
+        else if (ev.key === "ArrowRight") next = cur - step;
+      } else if (zone === "bottom") {
+        if (ev.key === "ArrowUp") next = cur + step;
+        else if (ev.key === "ArrowDown") next = cur - step;
+      }
+
+      if (ev.key === "Home") next = min;
+      else if (ev.key === "End") next = max;
+
+      if (next !== null) {
+        ev.preventDefault();
+        onCommit(clampDockZoneSize(zone, Math.max(min, Math.min(max, next))));
+      }
+      return;
+    }
+
+    // Internal split keyboard resizing
+    const step = ev.shiftKey ? 0.12 : 0.05;
+    const pairTotal = bounds?.pairTotal ?? 1;
+    const minR = Math.min(DOCK_MIN_GROUP_RATIO, pairTotal / 2);
+    let next = null;
+    if (orientation === "vertical") {
+      if (ev.key === "ArrowRight") next = cur + step;
+      else if (ev.key === "ArrowLeft") next = cur - step;
+    } else {
+      if (ev.key === "ArrowDown") next = cur + step;
+      else if (ev.key === "ArrowUp") next = cur - step;
+    }
+    if (ev.key === "Home") next = minR;
+    else if (ev.key === "End") next = pairTotal - minR;
+
+    if (next !== null) {
+      ev.preventDefault();
+      onCommit(Math.max(minR, Math.min(pairTotal - minR, next)));
+    }
+  };
+
+  splitterEl.addEventListener("pointerdown", onPointerDown, { signal });
+  splitterEl.addEventListener("dblclick", (ev) => {
+    ev.preventDefault();
+    onReset();
+  }, { signal });
+  splitterEl.addEventListener("keydown", onKeyDown, { signal });
+  doc.addEventListener("pointermove", onPointerMove, { signal });
+  doc.addEventListener("pointerup", onPointerUp, { signal });
+  doc.addEventListener("pointercancel", onCancel, { signal });
+  doc.addEventListener("lostpointercapture", onCancel, { signal });
+  doc.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && activeResize) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      stop(true);
+    }
+  }, { capture: true, signal });
+  win?.addEventListener("blur", onCancel, { signal });
+}
+
   // --- workspace-layout.js ---
 
-const navigationPaths = {
+/**
+ * Dockable and resizable workspace layout host for the UAO Public Web Edition.
+ *
+ * Manages Left, Right, and Bottom docking zones around the fixed central Graph
+ * workspace, tabbed and split panel groups, drag-and-drop docking, resizable
+ * splitters, accessible non-drag panel menus, local layout preference persistence,
+ * and responsive desktop/compact/mobile projections without destroying panel DOM.
+ */
+
+
+
+const DOCK_NAV_PATHS = {
   graphTab: "M4 5h5v5H4zM15 14h5v5h-5zM9 8h9v6M6 10v7h9",
   tasks: "M9 6h11M9 12h11M9 18h11M3 5l1 1 2-2M3 11l1 1 2-2M3 17l1 1 2-2",
   agents: "M4 6h16v13H4zM12 3v3M9 11v2m6-2v2M9 16h6M2 11v3m20-3v3",
   context: "M5 3h10l4 4v14H5zM14 3v5h5M9 12h6M9 16h6",
   matrixTab: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-5",
   efficiency: "M3 20h18M6 16v-5m6 5V4m6 12V8",
+  inspector: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4.2-4.2",
   rail: "M3 4h18v16H3zM9 4v16",
   activity: "M4 12h3l2.5-6 3.5 12 2.5-6H20",
   summary: "M4 5h16M4 10h10M4 15h13M4 20h7",
+  menu: "M5 12h.01M12 12h.01M19 12h.01",
+  reset: "M4 12a8 8 0 1 0 2.3-5.6L4 8.5M4 4v4.5h4.5",
 };
 
-function icon(doc, key) {
-  const svg = createSvgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
-  svg.appendChild(createSvgEl(doc, "path", { d: navigationPaths[key] }));
+const WORKBENCH_HELP_TEXT = {
+  tasks:
+    "Output is simulated locally without a model. Running tasks execute now. Queued tasks wait for Run. Duplicate queues a copy with the same context version.",
+  agents:
+    "Can send allows outgoing messages. Can receive allows incoming messages. Apply commits the change. Orchestrator links stay open both ways.",
+  context:
+    "Use in task selects the latest version for a new task. Editing creates a version and leaves earlier attachments unchanged.",
+  efficiency:
+    "Check matching tasks before running a copy. Recommendations never execute, cancel or merge tasks.",
+};
+
+function dockIcon(doc, key, size = 18) {
+  const svg = createSvgEl(doc, "svg", {
+    viewBox: "0 0 24 24",
+    width: String(size),
+    height: String(size),
+    "aria-hidden": "true",
+  });
+  svg.appendChild(createSvgEl(doc, "path", { d: DOCK_NAV_PATHS[key] || DOCK_NAV_PATHS.tasks }));
   return svg;
 }
 
+function createDockSplitterEl(doc, { id, orientation, label, min, max, now }) {
+  const el = createEl(doc, "div", `dock-splitter dock-splitter-${orientation}`);
+  if (id) el.id = id;
+  el.setAttribute("role", "separator");
+  el.setAttribute("tabindex", "0");
+  el.setAttribute("aria-orientation", orientation);
+  el.setAttribute("aria-label", label);
+  el.setAttribute("aria-valuemin", String(Math.round(min)));
+  el.setAttribute("aria-valuemax", String(Math.round(max)));
+  el.setAttribute("aria-valuenow", String(Math.round(now)));
+  el.title = `${label} (drag, arrow keys, or double-click to reset)`;
+  return el;
+}
+
 // Reuse the shared dashboard controls without changing the local runtime's layout.
-function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
+function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss, options = {}) {
+  const win = options.win ?? doc.defaultView;
+  const storage = options.storage !== undefined ? options.storage : win?.localStorage ?? null;
   const { mainEl: main, workspaceEl: workspace, graphTab, matrixTab } = refs;
-  const inspector = workspace.querySelector(".inspector");
-  const deck = doc.getElementById("webWorkbenchPanel");
+  const origInspector = workspace.querySelector(".inspector");
+  const origDeck = doc.getElementById("webWorkbenchPanel");
   const canvas = workspace.querySelector(".network-panel");
   const footer = main.querySelector("footer");
   const bottom = main.querySelector(".bottom");
   const feedback = doc.getElementById("wbFeedback");
   const controller = new AbortController();
   const { signal } = controller;
+
   doc.body.classList.add("web");
-  const button = (parent, id, label, action) => {
+
+  const mkButton = (parent, id, label, action) => {
     const b = createEl(doc, "button", "", label);
     b.type = "button";
-    b.id = id;
+    if (id) b.id = id;
     b.addEventListener("click", action, { signal });
-    parent.append(b);
+    if (parent) parent.append(b);
     return b;
   };
+
+  // Topbar and feedback placement
   doc.querySelector(".topright").append(guideToggle, refs.resetBtn);
   main.insertBefore(feedback, workspace);
+
+  // Extract persistent panel content nodes once so moving/switching never destroys state.
+  const helpButton = origDeck.querySelector(".context-help");
+  const tasksPaneContent = doc.getElementById("wbPane-tasks");
+  const agentsPaneContent = doc.getElementById("wbPane-agents");
+  const contextPaneContent = doc.getElementById("wbPane-context");
+  const efficiencyPaneContent = doc.getElementById("wbPane-efficiency");
+  const matrixContent = refs.matrixViewEl;
+  const inspectorBody = refs.inspectorBodyEl;
+  const inspectTypeEl = refs.inspectTypeEl;
+  const origActivitySection = bottom.querySelector(".events");
+  const origSummarySection = bottom.querySelector(".summary");
+  const activityFilters = origActivitySection.querySelector(".activity-head-right");
+  const eventList = refs.eventListEl;
+  const summaryMode = refs.summaryModeEl;
+  const summaryBody = refs.summaryBodyEl;
+
+  // Preserve original deck tab buttons in the left rail before removing old chrome.
   const nav = createEl(doc, "nav", "rail");
   nav.setAttribute("aria-label", "Workspace views");
-  workspace.prepend(nav);
-  const collapse = button(nav, "railToggle", "", () => {
-    const compact = nav.classList.toggle("compact");
-    collapse.setAttribute("aria-expanded", String(!compact));
+  const collapse = mkButton(nav, "railToggle", "", () => {
+    setState(setDockRailCompact(layoutState, !layoutState.railCompact), { persist: true });
   });
   collapse.setAttribute("aria-label", "Toggle navigation labels");
   collapse.setAttribute("aria-expanded", "true");
   collapse.dataset.help = "Toggle navigation labels";
-  collapse.append(icon(doc, "rail"), createEl(doc, "span", "", "Views"));
+  collapse.append(dockIcon(doc, "rail"), createEl(doc, "span", "", "Views"));
+
   const views = [graphTab, tabs.tasks, tabs.agents, tabs.context, matrixTab, tabs.efficiency];
+  const navButtonByPanel = {
+    tasks: tabs.tasks,
+    agents: tabs.agents,
+    context: tabs.context,
+    permissions: matrixTab,
+    efficiency: tabs.efficiency,
+  };
+
   for (const view of views) {
     const key = view.dataset.wbTab || view.id;
     const label = view.textContent;
     view.setAttribute("aria-label", label);
     view.dataset.help = label;
     view.dataset.short = ({ context: "Context", matrixTab: "Policy", efficiency: "Reuse" })[key] || label;
-    view.replaceChildren(icon(doc, key), createEl(doc, "span", "", label));
+    view.replaceChildren(dockIcon(doc, key), createEl(doc, "span", "", label));
     nav.append(view);
   }
   nav.addEventListener(
@@ -14994,29 +16766,15 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
     { signal }
   );
 
-  const deckHead = deck.querySelector(".panel-head");
-  deckHead.querySelector(".tabs").remove();
-  const heading = createEl(doc, "h2");
-  deckHead.prepend(heading);
-  const activeTab = () => views.find((b) => b.dataset.wbTab && b.getAttribute("aria-pressed") === "true");
-  const closeDeck = () => {
-    const previous = activeTab();
-    deck.hidden = true;
-    sync();
-    (previous || graphTab).focus();
-  };
-  button(deckHead, "closePanel", "Close", closeDeck).setAttribute("aria-label", "Close work panel");
-  inspector.id = "selectionPanel";
-  button(inspector.querySelector(".panel-head"), "closeInspector", "Close", () => dismiss(true))
-    .setAttribute("aria-label", "Close inspector");
-
+  // Clean up canvas header/legend/heading exactly like 0.9.1.
   const canvasTitle = canvas.querySelector("h2");
+  canvasTitle.textContent = "Agent network";
   const controls = canvas.querySelector(".graph-tools");
-  controls.querySelector(".tabs").remove();
+  controls.querySelector(".tabs")?.remove();
   controls.append(refs.editConnectionsBtn);
   const legend = canvas.querySelector(".legend");
   legend.querySelector(".finding-legend")?.remove();
-  legend.lastElementChild.remove();
+  legend.lastElementChild?.remove();
   const note = canvas.querySelector(".graph-note");
   note.textContent = "Drag nodes freely · Drag background to pan · Scroll to zoom · Shift to align";
   legend.append(note);
@@ -15024,101 +16782,1236 @@ function mountWorkspaceLayout(doc, refs, tabs, guideToggle, dismiss) {
   main.prepend(headingBar.querySelector("h1"));
   main.querySelector("h1").className = "sr-only";
   headingBar.hidden = true;
-  footer.prepend(refs.runLabel);
+
+  // Build persistent pane wrappers for all 8 dockable panels (never recreated).
+  const parking = createEl(doc, "div", "dock-parking");
+  parking.hidden = true;
+  parking.setAttribute("aria-hidden", "true");
+  doc.body.appendChild(parking);
+
+  const paneEls = {};
+  const scrollByPanel = new Map();
+
+  const wrapWorkbenchPane = (id, contentEl) => {
+    const pane = createEl(doc, "div", "dock-panel-pane workbench-body");
+    pane.id = `dockPane-${id}`;
+    pane.setAttribute("role", "tabpanel");
+    pane.dataset.panelId = id;
+    contentEl.classList.remove("hidden");
+    pane.appendChild(contentEl);
+    parking.appendChild(pane);
+    paneEls[id] = pane;
+  };
+  wrapWorkbenchPane("tasks", tasksPaneContent);
+  wrapWorkbenchPane("agents", agentsPaneContent);
+  wrapWorkbenchPane("context", contextPaneContent);
+  wrapWorkbenchPane("efficiency", efficiencyPaneContent);
+
+  // Permissions matrix pane
+  const permPane = createEl(doc, "div", "dock-panel-pane dock-pane-permissions");
+  permPane.id = "dockPane-permissions";
+  permPane.setAttribute("role", "tabpanel");
+  permPane.dataset.panelId = "permissions";
+  matrixContent.classList.remove("hidden");
+  permPane.appendChild(matrixContent);
+  parking.appendChild(permPane);
+  paneEls.permissions = permPane;
+
+  // Inspector pane (preserves `.inspector` selector for Apply button & styling)
+  const inspPane = createEl(doc, "div", "dock-panel-pane inspector dock-pane-inspector");
+  inspPane.id = "dockPane-inspector";
+  inspPane.setAttribute("role", "tabpanel");
+  inspPane.dataset.panelId = "inspector";
+  const inspMeta = createEl(doc, "div", "dock-pane-subbar");
+  inspMeta.append(createEl(doc, "span", "small muted", "Inspecting"), inspectTypeEl);
+  inspPane.append(inspMeta, inspectorBody);
+  parking.appendChild(inspPane);
+  paneEls.inspector = inspPane;
+
+  // Activity pane
+  const actPane = createEl(doc, "div", "dock-panel-pane events dock-pane-activity");
+  actPane.id = "dockPane-activity";
+  actPane.setAttribute("role", "tabpanel");
+  actPane.dataset.panelId = "activity";
+  const actBar = createEl(doc, "div", "dock-pane-subbar dock-activity-subbar");
+  actBar.appendChild(activityFilters);
+  actPane.append(actBar, eventList);
+  parking.appendChild(actPane);
+  paneEls.activity = actPane;
+
+  // Run summary pane
+  const sumPane = createEl(doc, "div", "dock-panel-pane summary dock-pane-summary");
+  sumPane.id = "dockPane-summary";
+  sumPane.setAttribute("role", "tabpanel");
+  sumPane.dataset.panelId = "summary";
+  const sumBar = createEl(doc, "div", "dock-pane-subbar");
+  sumBar.append(createEl(doc, "span", "small muted", "Execution mode"), summaryMode);
+  sumPane.append(sumBar, summaryBody);
+  parking.appendChild(sumPane);
+  paneEls.summary = sumPane;
+
+  // Remove old static panel shells now that their live content is safely wrapped.
+  origDeck.remove();
+  origInspector.remove();
+  bottom.replaceChildren();
+
+  // Build docking zone containers and zone edge splitters.
+  const leftZoneEl = createEl(doc, "div", "dock-zone dock-zone-left");
+  leftZoneEl.id = "webWorkbenchPanel";
+  leftZoneEl.dataset.zone = "left";
+  leftZoneEl.setAttribute("aria-label", "Left docked panels");
+
+  const leftSplitterEl = createDockSplitterEl(doc, {
+    id: "dockSplitterLeft",
+    orientation: "vertical",
+    label: "Resize left dock zone",
+    min: DOCK_ZONE_LIMITS.left.min,
+    max: DOCK_ZONE_LIMITS.left.max,
+    now: 344,
+  });
+
+  const rightSplitterEl = createDockSplitterEl(doc, {
+    id: "dockSplitterRight",
+    orientation: "vertical",
+    label: "Resize right dock zone",
+    min: DOCK_ZONE_LIMITS.right.min,
+    max: DOCK_ZONE_LIMITS.right.max,
+    now: 344,
+  });
+
+  const rightZoneEl = createEl(doc, "aside", "dock-zone dock-zone-right");
+  rightZoneEl.id = "selectionPanel";
+  rightZoneEl.dataset.zone = "right";
+  rightZoneEl.setAttribute("aria-label", "Right docked panels");
+
+  const bottomSplitterEl = createDockSplitterEl(doc, {
+    id: "dockSplitterBottom",
+    orientation: "horizontal",
+    label: "Resize bottom dock zone",
+    min: DOCK_ZONE_LIMITS.bottom.min,
+    max: DOCK_ZONE_LIMITS.bottom.max,
+    now: 224,
+  });
+
   bottom.id = "operations";
+  bottom.className = "bottom dock-zone dock-zone-bottom";
+  bottom.dataset.zone = "bottom";
+  bottom.setAttribute("aria-label", "Bottom docked panels");
+
+  // Assemble workspace row: Rail | LeftZone | LeftSplitter | Central Graph | RightSplitter | RightZone
+  workspace.replaceChildren(nav, leftZoneEl, leftSplitterEl, canvas, rightSplitterEl, rightZoneEl);
+  main.insertBefore(bottomSplitterEl, bottom);
+
+  // Footer controls: Activity, Run summary, Reset layout (desktop), run label, policy/audit
+  footer.prepend(refs.runLabel);
   const dock = createEl(doc, "div", "dock");
   dock.setAttribute("role", "group");
-  dock.setAttribute("aria-label", "Bottom workspace panels");
+  dock.setAttribute("aria-label", "Workspace panel toggles");
   footer.prepend(dock);
-  const activity = bottom.querySelector(".events");
-  const summary = bottom.querySelector(".summary");
-  let currentDock;
-  function showDock(panel) {
-    currentDock = currentDock === panel ? null : panel;
-    bottom.hidden = !currentDock;
-    activity.hidden = currentDock !== activity;
-    summary.hidden = currentDock !== summary;
-    for (const [toggle, target] of [
-      [activityToggle, activity],
-      [summaryToggle, summary],
-    ]) {
-      toggle.setAttribute("aria-expanded", String(currentDock === target));
-      toggle.setAttribute("aria-controls", bottom.id);
+
+  const toggleBottomStylePanel = (panelId) => {
+    const loc = findDockPanelLocation(layoutState, panelId);
+    const active = Boolean(loc && loc.group.activeTab === panelId);
+    const zoneVisible = loc && isZoneCurrentlyShown(loc.zone, panelId);
+    if (active && zoneVisible) {
+      closePanelById(panelId, { focusFallback: panelId === "activity" ? activityToggle : summaryToggle });
+    } else {
+      openPanelById(panelId);
     }
-  }
-  const activityToggle = button(dock, "activityToggle", "", () => showDock(activity));
+  };
+
+  const activityToggle = mkButton(dock, "activityToggle", "", () => toggleBottomStylePanel("activity"));
   activityToggle.classList.add("dock-tab");
-  activityToggle.append(icon(doc, "activity"), createEl(doc, "span", "", "Activity"));
-  activityToggle.title = "Toggle Activity log panel";
+  activityToggle.append(dockIcon(doc, "activity", 14), createEl(doc, "span", "", "Activity"));
+  activityToggle.title = "Toggle Activity panel";
 
-  const summaryToggle = button(dock, "summaryToggle", "", () => showDock(summary));
+  const summaryToggle = mkButton(dock, "summaryToggle", "", () => toggleBottomStylePanel("summary"));
   summaryToggle.classList.add("dock-tab");
-  summaryToggle.append(icon(doc, "summary"), createEl(doc, "span", "", "Run summary"));
+  summaryToggle.append(dockIcon(doc, "summary", 14), createEl(doc, "span", "", "Run summary"));
   summaryToggle.title = "Toggle Run summary panel";
-  showDock(null);
 
-  let origin;
-  function sync() {
-    const tab = tabs[deck.dataset.tab];
-    const graph = refs.matrixViewEl.classList.contains("hidden");
-    heading.textContent = tab?.textContent || "";
-    for (const b of views) {
-      const active = b.dataset.wbTab
-        ? !deck.hidden && b === tab
-        : deck.hidden && b === (graph ? graphTab : matrixTab);
-      b.setAttribute("aria-pressed", String(active));
+  const resetLayoutBtn = mkButton(dock, "resetDockLayoutBtn", "", () => resetLayout());
+  resetLayoutBtn.classList.add("dock-tab", "dock-reset-btn");
+  resetLayoutBtn.append(dockIcon(doc, "reset", 14), createEl(doc, "span", "", "Reset layout"));
+  resetLayoutBtn.title = "Reset panel layout to default (keeps agents, tasks, permissions, context, and graph positions)";
+  resetLayoutBtn.setAttribute("aria-label", "Reset workspace panel layout to default");
+
+  const zoneEls = {
+    left: leftZoneEl,
+    right: rightZoneEl,
+    bottom: bottom,
+  };
+
+  // --- State & responsive tracking ---
+  const loaded = loadDockLayout(storage);
+  let layoutState = loaded.layout;
+  let lastActiveSideZone =
+    layoutState.zones.left.groups.length > 0
+      ? "left"
+      : layoutState.zones.right.groups.length > 0
+        ? "right"
+        : "left";
+  let mobileActivePanel =
+    layoutState.zones.left.groups[0]?.activeTab ||
+    layoutState.zones.right.groups[0]?.activeTab ||
+    null;
+  let mobileActiveBottomPanel = layoutState.zones.bottom.groups[0]?.activeTab || null;
+  let effectiveLayout = {
+    mode: "desktop",
+    showLeft: true,
+    showRight: false,
+    showBottom: false,
+    leftWidth: layoutState.zones.left.size,
+    rightWidth: layoutState.zones.right.size,
+    bottomHeight: layoutState.zones.bottom.size,
+    minGraphWidth: 320,
+  };
+  let inspectorOrigin = null;
+  let zoneSplitControllers = { left: null, right: null, bottom: null };
+  let lastMeasuredKey = "";
+  let sizeRafId = null;
+
+  // --- Non-drag accessible panel actions menu ---
+  const menuEl = createEl(doc, "div", "dock-menu");
+  menuEl.id = "dockPanelMenu";
+  menuEl.setAttribute("role", "menu");
+  menuEl.hidden = true;
+  doc.body.appendChild(menuEl);
+  let menuOwnerBtn = null;
+
+  const closeMenu = (restoreFocus = false) => {
+    if (menuEl.hidden) return;
+    menuEl.hidden = true;
+    menuEl.replaceChildren();
+    const owner = menuOwnerBtn;
+    menuOwnerBtn = null;
+    if (owner) {
+      owner.setAttribute("aria-expanded", "false");
+      if (restoreFocus && owner.isConnected) {
+        owner.focus();
+      }
     }
-    canvasTitle.textContent = graph ? "Agent network" : "Permissions";
-    refs.activeOnlyInput.closest(".graph-filters").hidden = !graph;
-    refs.zoomResetBtn.parentElement.hidden = !graph;
-    if (refs.orientationControlsEl) refs.orientationControlsEl.hidden = !graph;
-    legend.hidden = !graph;
+  };
+
+  const openPanelMenu = (triggerBtn, panelId, zone, groupIndex) => {
+    if (menuOwnerBtn === triggerBtn && !menuEl.hidden) {
+      closeMenu(true);
+      return;
+    }
+    closeMenu(false);
+    menuOwnerBtn = triggerBtn;
+    triggerBtn.setAttribute("aria-expanded", "true");
+    menuEl.replaceChildren();
+
+    const def = DOCK_PANELS[panelId];
+    const group = layoutState.zones[zone]?.groups[groupIndex];
+    const canSplitHere =
+      group &&
+      group.tabs.length > 1 &&
+      layoutState.zones[zone].groups.length < DOCK_MAX_GROUPS_PER_ZONE;
+
+    const addItem = (label, onSelect, opts = {}) => {
+      const btn = createEl(doc, "button", opts.danger ? "dock-menu-item is-danger" : "dock-menu-item", label);
+      btn.type = "button";
+      btn.setAttribute("role", "menuitem");
+      if (opts.id) btn.id = opts.id;
+      if (opts.disabled) btn.disabled = true;
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeMenu(false);
+        onSelect();
+      });
+      menuEl.appendChild(btn);
+      return btn;
+    };
+
+    const addSep = () => {
+      const sep = createEl(doc, "div", "dock-menu-sep");
+      sep.setAttribute("role", "separator");
+      menuEl.appendChild(sep);
+    };
+
+    const zoneLabels = { left: "Left", right: "Right", bottom: "Bottom" };
+    for (const targetZone of DOCK_ZONES) {
+      const alreadySoloHere =
+        zone === targetZone && layoutState.zones[zone].groups.length === 1 && group?.tabs.length === 1;
+      if (alreadySoloHere) continue;
+      if (zone === targetZone) continue;
+      addItem(`Move to ${zoneLabels[targetZone]}`, () => {
+        commitMove(panelId, { kind: "zone", zone: targetZone });
+      });
+    }
+
+    // Group into another existing open group as a tab
+    const otherGroups = [];
+    for (const z of DOCK_ZONES) {
+      layoutState.zones[z].groups.forEach((g, gi) => {
+        if (z === zone && gi === groupIndex) return;
+        const activeTitle = DOCK_PANELS[g.activeTab]?.title || g.activeTab;
+        otherGroups.push({ zone: z, groupIndex: gi, label: `Tab with ${activeTitle} (${zoneLabels[z]})` });
+      });
+    }
+    if (otherGroups.length > 0) {
+      addSep();
+      for (const og of otherGroups) {
+        addItem(og.label, () => {
+          commitMove(panelId, { kind: "tab", zone: og.zone, groupIndex: og.groupIndex });
+        });
+      }
+    }
+
+    // Split within current zone or into another zone with existing panels
+    if (canSplitHere) {
+      addSep();
+      addItem(zone === "bottom" ? "Split right (side by side)" : "Split below (stacked)", () => {
+        commitMove(panelId, { kind: "split", zone, groupIndex, position: "after" });
+      });
+    } else if (group && group.tabs.length === 1) {
+      // Allow splitting directly into another non-empty zone
+      for (const z of DOCK_ZONES) {
+        if (z === zone) continue;
+        const zGroups = layoutState.zones[z].groups;
+        if (zGroups.length > 0 && zGroups.length < DOCK_MAX_GROUPS_PER_ZONE) {
+          addItem(
+            z === "bottom" ? `Split side-by-side in ${zoneLabels[z]}` : `Split stacked in ${zoneLabels[z]}`,
+            () => {
+              commitMove(panelId, { kind: "split", zone: z, groupIndex: zGroups.length - 1, position: "after" });
+            }
+          );
+        }
+      }
+    }
+
+    addSep();
+    addItem(`Close ${def.title}`, () => {
+      if (panelId === "inspector") {
+        dismiss(true);
+      } else {
+        closePanelById(panelId, { focusFallback: navButtonByPanel[panelId] || graphTab });
+      }
+    });
+    addItem("Reset layout", () => resetLayout());
+
+    menuEl.hidden = false;
+    const rect = triggerBtn.getBoundingClientRect();
+    const vw = doc.documentElement.clientWidth || win?.innerWidth || 1200;
+    const vh = doc.documentElement.clientHeight || win?.innerHeight || 800;
+    const menuW = menuEl.offsetWidth || 200;
+    const menuH = menuEl.offsetHeight || 220;
+    const left = Math.max(8, Math.min(rect.right - menuW, vw - menuW - 8));
+    const top =
+      rect.bottom + menuH + 8 <= vh ? rect.bottom + 4 : Math.max(8, rect.top - menuH - 4);
+    menuEl.style.left = `${Math.round(left)}px`;
+    menuEl.style.top = `${Math.round(top)}px`;
+
+    const firstItem = menuEl.querySelector("[role='menuitem']:not(:disabled)");
+    firstItem?.focus();
+  };
+
+  menuEl.addEventListener(
+    "keydown",
+    (ev) => {
+      if (menuEl.hidden) return;
+      const items = Array.from(menuEl.querySelectorAll("[role='menuitem']:not(:disabled)"));
+      const idx = items.indexOf(doc.activeElement);
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeMenu(true);
+      } else if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        items[(idx + 1) % items.length]?.focus();
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        items[(idx - 1 + items.length) % items.length]?.focus();
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        items[0]?.focus();
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        items.at(-1)?.focus();
+      } else if (ev.key === "Tab") {
+        closeMenu(false);
+      }
+    },
+    { signal }
+  );
+
+  doc.addEventListener(
+    "pointerdown",
+    (ev) => {
+      if (!menuEl.hidden && !menuEl.contains(ev.target) && ev.target !== menuOwnerBtn) {
+        closeMenu(false);
+      }
+    },
+    { signal }
+  );
+
+  // --- Helpers ---
+  function isZoneCurrentlyShown(zone, panelId = null) {
+    if (effectiveLayout.mode === "mobile") {
+      if (zone === "bottom") {
+        if (!effectiveLayout.showBottom) return false;
+        if (!panelId) return true;
+        return mobileActiveBottomPanel === panelId;
+      }
+      if (!panelId) return mobileActivePanel !== null;
+      return mobileActivePanel === panelId;
+    }
+    if (zone === "left") return effectiveLayout.showLeft;
+    if (zone === "right") return effectiveLayout.showRight;
+    if (zone === "bottom") return effectiveLayout.showBottom;
+    return false;
   }
-  function remember() {
-    const el = doc.activeElement;
-    if (!inspector.contains(el)) origin = el === doc.body ? null : el;
-  }
-  function hideInspector(restore = false) {
-    inspector.hidden = true;
-    refs.editConnectionsBtn.setAttribute("aria-pressed", "false");
-    if (restore) {
-      const target = doc.getElementById(origin?.id) || origin;
-      (target?.getClientRects().length ? target : activeTab() || graphTab).focus();
+
+  function saveScrollPositions() {
+    for (const id of DOCK_PANEL_IDS) {
+      const pane = paneEls[id];
+      if (pane && !pane.hidden && pane.parentNode !== parking) {
+        scrollByPanel.set(id, pane.scrollTop);
+      }
     }
   }
+
+  function restoreScrollPositions() {
+    for (const id of DOCK_PANEL_IDS) {
+      const pane = paneEls[id];
+      if (pane && !pane.hidden && pane.parentNode !== parking && scrollByPanel.has(id)) {
+        pane.scrollTop = scrollByPanel.get(id);
+      }
+    }
+  }
+
+  function measureMetrics() {
+    const vw = doc.documentElement?.clientWidth || win?.innerWidth || 1440;
+    const vh = doc.documentElement?.clientHeight || win?.innerHeight || 900;
+    const mainRect = main.getBoundingClientRect?.();
+    const railRect = nav.getBoundingClientRect?.();
+    const mainHeight = mainRect && mainRect.height > 0 ? mainRect.height : Math.max(360, vh - 88);
+    const railWidth =
+      vw <= 800
+        ? 0
+        : railRect && railRect.width > 0
+          ? railRect.width
+          : vw <= 1239
+            ? 76
+            : layoutState.railCompact
+              ? 60
+              : 156;
+    return {
+      viewportWidth: vw,
+      mainHeight,
+      railWidth,
+      lastActiveSideZone,
+    };
+  }
+
+  function applyEffectiveDimensions(previewOverrides = null) {
+    const stateForCalc = previewOverrides
+      ? {
+          ...layoutState,
+          zones: {
+            left: {
+              ...layoutState.zones.left,
+              size: previewOverrides.left ?? layoutState.zones.left.size,
+            },
+            right: {
+              ...layoutState.zones.right,
+              size: previewOverrides.right ?? layoutState.zones.right.size,
+            },
+            bottom: {
+              ...layoutState.zones.bottom,
+              size: previewOverrides.bottom ?? layoutState.zones.bottom.size,
+            },
+          },
+        }
+      : layoutState;
+
+    const prevMode = effectiveLayout.mode;
+    const prevShowLeft = effectiveLayout.showLeft;
+    const prevShowRight = effectiveLayout.showRight;
+    effectiveLayout = computeEffectiveZoneLayout(stateForCalc, measureMetrics());
+
+    const isMobile = effectiveLayout.mode === "mobile";
+    doc.body.classList.toggle("dock-mode-mobile", isMobile);
+    doc.body.classList.toggle("dock-mode-compact", effectiveLayout.mode === "compact-desktop");
+
+    // In mobile mode, keep active single side panel coherent with open panels.
+    if (isMobile) {
+      if (mobileActivePanel && !isDockPanelOpen(layoutState, mobileActivePanel)) {
+        const fallbackLeft = layoutState.zones.left.groups[0]?.activeTab;
+        const fallbackRight = layoutState.zones.right.groups[0]?.activeTab;
+        mobileActivePanel = fallbackLeft || fallbackRight || null;
+      }
+      const mobileLoc = mobileActivePanel ? findDockPanelLocation(layoutState, mobileActivePanel) : null;
+      const showMobileSide = Boolean(mobileLoc && (mobileLoc.zone === "left" || mobileLoc.zone === "right"));
+      doc.body.classList.toggle("dock-mobile-panel-open", showMobileSide);
+
+      leftZoneEl.hidden = !(showMobileSide && mobileLoc.zone === "left");
+      rightZoneEl.hidden = !(showMobileSide && mobileLoc.zone === "right");
+      leftSplitterEl.hidden = true;
+      rightSplitterEl.hidden = true;
+      bottom.hidden = !effectiveLayout.showBottom;
+      bottomSplitterEl.hidden = true;
+      bottom.style.height = effectiveLayout.showBottom ? `${effectiveLayout.bottomHeight}px` : "";
+      leftZoneEl.style.width = "";
+      rightZoneEl.style.width = "";
+    } else {
+      doc.body.classList.remove("dock-mobile-panel-open");
+      leftZoneEl.hidden = !effectiveLayout.showLeft;
+      leftSplitterEl.hidden = !effectiveLayout.showLeft;
+      rightZoneEl.hidden = !effectiveLayout.showRight;
+      rightSplitterEl.hidden = !effectiveLayout.showRight;
+      bottom.hidden = !effectiveLayout.showBottom;
+      bottomSplitterEl.hidden = !effectiveLayout.showBottom;
+
+      if (effectiveLayout.showLeft) {
+        leftZoneEl.style.width = `${effectiveLayout.leftWidth}px`;
+        leftSplitterEl.setAttribute("aria-valuenow", String(effectiveLayout.leftWidth));
+      } else {
+        leftZoneEl.style.width = "";
+      }
+
+      if (effectiveLayout.showRight) {
+        rightZoneEl.style.width = `${effectiveLayout.rightWidth}px`;
+        rightSplitterEl.setAttribute("aria-valuenow", String(effectiveLayout.rightWidth));
+      } else {
+        rightZoneEl.style.width = "";
+      }
+
+      if (effectiveLayout.showBottom) {
+        bottom.style.height = `${effectiveLayout.bottomHeight}px`;
+        bottomSplitterEl.setAttribute("aria-valuenow", String(effectiveLayout.bottomHeight));
+      } else {
+        bottom.style.height = "";
+      }
+    }
+
+    if (
+      prevMode !== effectiveLayout.mode ||
+      prevShowLeft !== effectiveLayout.showLeft ||
+      prevShowRight !== effectiveLayout.showRight
+    ) {
+      syncMobileGroupVisibility();
+      syncChromeState();
+    }
+  }
+
+  function syncMobileGroupVisibility() {
+    const isMobile = effectiveLayout.mode === "mobile";
+    for (const zone of ["left", "right"]) {
+      const groups = zoneEls[zone].querySelectorAll(".dock-group");
+      const splitters = zoneEls[zone].querySelectorAll(".dock-group-splitter");
+      groups.forEach((gEl, gi) => {
+        if (!isMobile) {
+          gEl.hidden = false;
+        } else {
+          const gState = layoutState.zones[zone].groups[gi];
+          gEl.hidden = !(gState && gState.tabs.includes(mobileActivePanel));
+        }
+      });
+      splitters.forEach((sEl) => {
+        sEl.hidden = isMobile;
+      });
+    }
+    // In mobile mode, keep bottom zone single-group full-width without mutating desktop splits.
+    const bottomGroups = zoneEls.bottom.querySelectorAll(".dock-group");
+    const bottomSplitters = zoneEls.bottom.querySelectorAll(".dock-group-splitter");
+    if (isMobile) {
+      const bottomLoc = mobileActiveBottomPanel
+        ? findDockPanelLocation(layoutState, mobileActiveBottomPanel)
+        : null;
+      if (!bottomLoc || bottomLoc.zone !== "bottom") {
+        mobileActiveBottomPanel = layoutState.zones.bottom.groups[0]?.activeTab || null;
+      }
+    }
+    bottomGroups.forEach((gEl, gi) => {
+      if (!isMobile) {
+        gEl.hidden = false;
+      } else {
+        const gState = layoutState.zones.bottom.groups[gi];
+        gEl.hidden = !(gState && gState.tabs.includes(mobileActiveBottomPanel));
+      }
+    });
+    bottomSplitters.forEach((sEl) => {
+      sEl.hidden = isMobile;
+    });
+  }
+
+  function applyGroupRatios(zone, previewGroupIndex = null, previewFirstRatio = null) {
+    const groups = layoutState.zones[zone].groups;
+    const groupEls = zoneEls[zone].querySelectorAll(".dock-group");
+    const splitEls = zoneEls[zone].querySelectorAll(".dock-group-splitter");
+    const ratios = groups.map((g) => g.ratio || 1 / Math.max(1, groups.length));
+    if (
+      previewGroupIndex !== null &&
+      previewFirstRatio !== null &&
+      previewGroupIndex >= 0 &&
+      previewGroupIndex < ratios.length - 1
+    ) {
+      const pairTotal = ratios[previewGroupIndex] + ratios[previewGroupIndex + 1];
+      ratios[previewGroupIndex] = previewFirstRatio;
+      ratios[previewGroupIndex + 1] = Math.max(0.05, pairTotal - previewFirstRatio);
+    }
+    groupEls.forEach((gEl, gi) => {
+      const r = ratios[gi] ?? 1;
+      gEl.style.flexGrow = String(Math.round(r * 10000) / 10000);
+      gEl.style.flexBasis = "0px";
+    });
+    splitEls.forEach((sEl, bi) => {
+      const pct = Math.round((ratios[bi] ?? 0.5) * 100);
+      sEl.setAttribute("aria-valuenow", String(pct));
+    });
+  }
+
+  function renderZoneStructure() {
+    closeMenu(false);
+    saveScrollPositions();
+
+    // Move all panes temporarily to parking so rebuilding group wrappers preserves every live child.
+    for (const id of DOCK_PANEL_IDS) {
+      const pane = paneEls[id];
+      pane.hidden = true;
+      parking.appendChild(pane);
+    }
+    if (helpButton && helpButton.parentNode !== parking) {
+      parking.appendChild(helpButton);
+    }
+
+    // Decide which group receives `#closePanel` and `.workbench-head` (unique in document).
+    let primaryWorkbenchGroupKey = null;
+    for (const zone of ["left", "right", "bottom"]) {
+      const groups = layoutState.zones[zone].groups;
+      for (let gi = 0; gi < groups.length; gi++) {
+        const active = groups[gi].activeTab;
+        if (DOCK_PANELS[active]?.workbenchTab) {
+          primaryWorkbenchGroupKey = `${zone}:${gi}`;
+          break;
+        }
+      }
+      if (primaryWorkbenchGroupKey) break;
+    }
+    if (!primaryWorkbenchGroupKey && layoutState.zones.left.groups.length > 0) {
+      const firstLeftActive = layoutState.zones.left.groups[0].activeTab;
+      if (firstLeftActive !== "inspector") {
+        primaryWorkbenchGroupKey = "left:0";
+      }
+    }
+
+    for (const zone of DOCK_ZONES) {
+      zoneSplitControllers[zone]?.abort();
+      zoneSplitControllers[zone] = new AbortController();
+      const zoneSignal = zoneSplitControllers[zone].signal;
+
+      const zoneEl = zoneEls[zone];
+      zoneEl.replaceChildren();
+      const groups = layoutState.zones[zone].groups;
+
+      groups.forEach((group, groupIndex) => {
+        if (groupIndex > 0) {
+          const orientation = zone === "bottom" ? "vertical" : "horizontal";
+          const boundaryIndex = groupIndex - 1;
+          const splitEl = createDockSplitterEl(doc, {
+            orientation,
+            label:
+              zone === "bottom"
+                ? `Resize bottom panels split ${boundaryIndex + 1}`
+                : `Resize ${zone} panels split ${boundaryIndex + 1}`,
+            min: 18,
+            max: 82,
+            now: Math.round((groups[boundaryIndex].ratio || 0.5) * 100),
+          });
+          splitEl.classList.add("dock-group-splitter");
+          splitEl.dataset.zone = zone;
+          splitEl.dataset.boundaryIndex = String(boundaryIndex);
+          zoneEl.appendChild(splitEl);
+
+          bindDockSplitter(splitEl, {
+            doc,
+            win,
+            kind: "split",
+            zone,
+            boundaryIndex,
+            orientation,
+            getStartValue: () => layoutState.zones[zone].groups[boundaryIndex]?.ratio ?? 0.5,
+            getBounds: () => {
+              const rect = zoneEl.getBoundingClientRect();
+              const gA = layoutState.zones[zone].groups[boundaryIndex];
+              const gB = layoutState.zones[zone].groups[boundaryIndex + 1];
+              const pairTotal = (gA?.ratio ?? 0.5) + (gB?.ratio ?? 0.5);
+              return {
+                spanPx: orientation === "vertical" ? rect.width : rect.height,
+                pairTotal,
+              };
+            },
+            onPreview: (nextFirstRatio) => {
+              applyGroupRatios(zone, boundaryIndex, nextFirstRatio);
+            },
+            onCommit: (nextFirstRatio) => {
+              setState(resizeDockSplit(layoutState, zone, boundaryIndex, nextFirstRatio), {
+                persist: true,
+                skipStructure: true,
+              });
+              applyGroupRatios(zone);
+            },
+            onReset: () => {
+              setState(resetDockSplit(layoutState, zone, boundaryIndex), {
+                persist: true,
+                skipStructure: true,
+              });
+              applyGroupRatios(zone);
+            },
+            signal: zoneSignal,
+          });
+        }
+
+        const groupKey = `${zone}:${groupIndex}`;
+        const isPrimaryWb = groupKey === primaryWorkbenchGroupKey;
+        const activeId = group.activeTab;
+        const activeDef = DOCK_PANELS[activeId];
+
+        const groupEl = createEl(doc, "section", "dock-group panel");
+        groupEl.dataset.zone = zone;
+        groupEl.dataset.groupIndex = String(groupIndex);
+        groupEl.dataset.activePanel = activeId;
+        groupEl.setAttribute("aria-label", `${activeDef.title} panel group`);
+
+        const head = createEl(
+          doc,
+          "div",
+          isPrimaryWb ? "panel-head dock-group-head workbench-head" : "panel-head dock-group-head"
+        );
+        head.dataset.zone = zone;
+        head.dataset.groupIndex = String(groupIndex);
+        head.dataset.activePanel = activeId;
+
+        const tablist = createEl(doc, "div", "dock-tablist");
+        tablist.setAttribute("role", "tablist");
+        tablist.setAttribute("aria-label", `${zone} panel tabs`);
+
+        const tabButtons = [];
+        group.tabs.forEach((tabId) => {
+          const def = DOCK_PANELS[tabId];
+          const isActive = tabId === activeId;
+          const item = createEl(doc, "div", isActive ? "dock-tab-item is-active" : "dock-tab-item");
+          item.dataset.panelId = tabId;
+
+          const tabBtn = createEl(doc, "button", "dock-tab-btn");
+          tabBtn.type = "button";
+          tabBtn.id = `dockTab-${tabId}`;
+          tabBtn.setAttribute("role", "tab");
+          tabBtn.setAttribute("aria-selected", String(isActive));
+          tabBtn.setAttribute("aria-controls", `dockPane-${tabId}`);
+          tabBtn.tabIndex = isActive ? 0 : -1;
+          tabBtn.dataset.panelId = tabId;
+          tabBtn.title = `${def.title} — Drag tab to move or split`;
+          tabBtn.append(
+            createEl(doc, "span", "dock-grip", ""),
+            dockIcon(doc, def.iconKey, 14),
+            createEl(doc, "span", "dock-tab-label", def.title)
+          );
+          tabBtn.addEventListener("click", () => {
+            activatePanelTab(zone, groupIndex, tabId);
+          });
+          tabButtons.push(tabBtn);
+
+          const tabCloseBtn = createEl(doc, "button", "dock-tab-close", "×");
+          tabCloseBtn.type = "button";
+          tabCloseBtn.setAttribute("aria-label", `Close ${def.title}`);
+          tabCloseBtn.title = `Close ${def.title}`;
+          tabCloseBtn.dataset.closePanel = tabId;
+          tabCloseBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (tabId === "inspector") {
+              dismiss(true);
+            } else {
+              closePanelById(tabId, { focusFallback: navButtonByPanel[tabId] || graphTab });
+            }
+          });
+
+          item.append(tabBtn, tabCloseBtn);
+          tablist.appendChild(item);
+        });
+
+        tablist.addEventListener("keydown", (ev) => {
+          const idx = tabButtons.indexOf(ev.target);
+          if (idx < 0) return;
+          const map = {
+            ArrowRight: (idx + 1) % tabButtons.length,
+            ArrowLeft: (idx - 1 + tabButtons.length) % tabButtons.length,
+            Home: 0,
+            End: tabButtons.length - 1,
+          };
+          if (map[ev.key] === undefined) return;
+          ev.preventDefault();
+          const targetBtn = tabButtons[map[ev.key]];
+          targetBtn.focus();
+          targetBtn.click();
+        });
+
+        const actions = createEl(doc, "div", "dock-group-actions");
+
+        // Place contextual help `?` button in the primary active workbench group header.
+        if (isPrimaryWb && activeDef.workbenchTab && helpButton) {
+          const helpText = WORKBENCH_HELP_TEXT[activeId] || "";
+          helpButton.setAttribute("aria-label", `Help for ${activeDef.title}`);
+          helpButton.setAttribute("data-help", helpText);
+          helpButton.setAttribute("aria-description", helpText);
+          actions.appendChild(helpButton);
+        }
+
+        // Non-drag panel layout menu button (`⋯`)
+        const menuBtn = createEl(doc, "button", "dock-menu-btn", "⋯");
+        menuBtn.type = "button";
+        menuBtn.id = `dockMenu-${zone}-${groupIndex}`;
+        menuBtn.setAttribute("aria-haspopup", "menu");
+        menuBtn.setAttribute("aria-expanded", "false");
+        menuBtn.setAttribute("aria-label", `Layout actions for ${activeDef.title}`);
+        menuBtn.title = `Move, split, or reset ${activeDef.title}`;
+        menuBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openPanelMenu(menuBtn, activeId, zone, groupIndex);
+        });
+        actions.appendChild(menuBtn);
+
+        // Close button (preserves #closeInspector and #closePanel IDs cleanly)
+        const closeBtn = createEl(doc, "button", "dock-group-close", "Close");
+        closeBtn.type = "button";
+        if (activeId === "inspector") {
+          closeBtn.id = "closeInspector";
+          closeBtn.setAttribute("aria-label", "Close inspector");
+          closeBtn.addEventListener("click", () => dismiss(true));
+        } else {
+          if (isPrimaryWb) {
+            closeBtn.id = "closePanel";
+            closeBtn.setAttribute("aria-label", "Close work panel");
+          } else {
+            closeBtn.setAttribute("aria-label", `Close ${activeDef.title} panel group`);
+          }
+          closeBtn.addEventListener("click", () => {
+            const fallback =
+              zone === "bottom"
+                ? activeId === "summary"
+                  ? summaryToggle
+                  : activityToggle
+                : navButtonByPanel[activeId] || graphTab;
+            closeGroupByIndex(zone, groupIndex, fallback);
+          });
+        }
+        actions.appendChild(closeBtn);
+
+        head.append(tablist, actions);
+
+        const body = createEl(doc, "div", "dock-group-body");
+        group.tabs.forEach((tabId) => {
+          const pane = paneEls[tabId];
+          pane.hidden = tabId !== activeId;
+          pane.setAttribute("aria-labelledby", `dockTab-${tabId}`);
+          body.appendChild(pane);
+        });
+
+        groupEl.append(head, body);
+        zoneEl.appendChild(groupEl);
+      });
+
+      applyGroupRatios(zone);
+    }
+
+    // Update rail compact visual state
+    nav.classList.toggle("compact", Boolean(layoutState.railCompact));
+    collapse.setAttribute("aria-expanded", String(!layoutState.railCompact));
+
+    applyEffectiveDimensions();
+    syncMobileGroupVisibility();
+    syncChromeState();
+    restoreScrollPositions();
+  }
+
+  function syncChromeState() {
+    // Sync nav rail aria-pressed states to reflect open & active panels regardless of zone.
+    let anyNavPanelActive = false;
+    for (const [panelId, btn] of Object.entries(navButtonByPanel)) {
+      const loc = findDockPanelLocation(layoutState, panelId);
+      const isVisible = Boolean(
+        loc &&
+          loc.group.activeTab === panelId &&
+          isZoneCurrentlyShown(loc.zone, panelId)
+      );
+      if (isVisible) anyNavPanelActive = true;
+      btn.setAttribute("aria-pressed", String(isVisible));
+    }
+    graphTab.setAttribute("aria-pressed", String(!anyNavPanelActive));
+
+    // Sync footer toggles (reflects visibility even if Activity/Summary moved to left/right!)
+    for (const [panelId, toggleBtn] of [
+      ["activity", activityToggle],
+      ["summary", summaryToggle],
+    ]) {
+      const loc = findDockPanelLocation(layoutState, panelId);
+      const expanded = Boolean(
+        loc &&
+          loc.group.activeTab === panelId &&
+          isZoneCurrentlyShown(loc.zone, panelId)
+      );
+      toggleBtn.setAttribute("aria-expanded", String(expanded));
+      toggleBtn.setAttribute("aria-controls", `dockPane-${panelId}`);
+    }
+
+    // Keep editConnections aria-pressed accurate
+    const inspOpen = isInspectorVisible();
+    refs.editConnectionsBtn.setAttribute(
+      "aria-pressed",
+      String(inspOpen && Boolean(doc.getElementById("addConnAgentA")))
+    );
+
+    // Notify workbench if Permissions panel is currently visible so matrix renders live.
+    if (isPanelVisible("permissions")) {
+      options.onPermissionsVisible?.();
+    }
+  }
+
+  function setState(nextState, { persist = false, skipStructure = false } = {}) {
+    layoutState = nextState;
+    if (persist) {
+      saveDockLayout(storage, layoutState);
+    }
+    if (!skipStructure) {
+      renderZoneStructure();
+    } else {
+      applyEffectiveDimensions();
+      syncChromeState();
+    }
+  }
+
+  function activatePanelTab(zone, groupIndex, panelId) {
+    if (zone === "left" || zone === "right") {
+      lastActiveSideZone = zone;
+      mobileActivePanel = panelId;
+    } else if (zone === "bottom") {
+      mobileActiveBottomPanel = panelId;
+    }
+    setState(setDockActiveTab(layoutState, zone, groupIndex, panelId), { persist: true });
+    if (DOCK_PANELS[panelId]?.workbenchTab) {
+      options.onWorkbenchPanelActivated?.(panelId);
+    } else if (panelId === "permissions") {
+      options.onPermissionsVisible?.();
+    }
+  }
+
+  function openPanelById(panelId, opts = {}) {
+    if (!DOCK_PANELS[panelId]) return;
+    const next = openDockPanel(layoutState, panelId);
+    const loc = findDockPanelLocation(next, panelId);
+    if (loc && (loc.zone === "left" || loc.zone === "right")) {
+      lastActiveSideZone = loc.zone;
+      mobileActivePanel = panelId;
+    } else if (loc && loc.zone === "bottom") {
+      mobileActiveBottomPanel = panelId;
+    }
+    const persist = opts.persist !== false;
+    setState(next, { persist });
+    if (DOCK_PANELS[panelId]?.workbenchTab) {
+      options.onWorkbenchPanelActivated?.(panelId);
+    } else if (panelId === "permissions") {
+      options.onPermissionsVisible?.();
+    }
+  }
+
+  function closePanelById(panelId, { focusFallback = null, persist = true } = {}) {
+    if (!isDockPanelOpen(layoutState, panelId)) return;
+    const next = closeDockPanel(layoutState, panelId);
+    if (mobileActivePanel === panelId) {
+      mobileActivePanel =
+        next.zones.left.groups[0]?.activeTab ||
+        next.zones.right.groups[0]?.activeTab ||
+        null;
+    }
+    setState(next, { persist });
+    if (focusFallback && focusFallback.isConnected) {
+      focusFallback.focus();
+    }
+  }
+
+  function closeGroupByIndex(zone, groupIndex, focusFallback = null) {
+    const group = layoutState.zones[zone]?.groups[groupIndex];
+    if (!group) return;
+    const hadInspector = group.tabs.includes("inspector");
+    const next = closeDockGroup(layoutState, zone, groupIndex);
+    if (mobileActivePanel && group.tabs.includes(mobileActivePanel)) {
+      mobileActivePanel =
+        next.zones.left.groups[0]?.activeTab ||
+        next.zones.right.groups[0]?.activeTab ||
+        null;
+    }
+    setState(next, { persist: true });
+    if (hadInspector) {
+      dismiss(false);
+    }
+    if (focusFallback && focusFallback.isConnected) {
+      focusFallback.focus();
+    }
+  }
+
+  function commitMove(panelId, target) {
+    const next = moveDockPanel(layoutState, panelId, target);
+    const loc = findDockPanelLocation(next, panelId);
+    if (loc && (loc.zone === "left" || loc.zone === "right")) {
+      lastActiveSideZone = loc.zone;
+      mobileActivePanel = panelId;
+    } else if (loc && loc.zone === "bottom") {
+      mobileActiveBottomPanel = panelId;
+    }
+    setState(next, { persist: true });
+    if (DOCK_PANELS[panelId]?.workbenchTab) {
+      options.onWorkbenchPanelActivated?.(panelId);
+    } else if (panelId === "permissions") {
+      options.onPermissionsVisible?.();
+    }
+    const tabBtn = doc.getElementById(`dockTab-${panelId}`);
+    tabBtn?.focus?.({ preventScroll: true });
+  }
+
+  function resetLayout() {
+    closeMenu(false);
+    const defaults = createDefaultDockLayout();
+    lastActiveSideZone = "left";
+    mobileActivePanel = "tasks";
+    setState(defaults, { persist: true });
+    options.onWorkbenchPanelActivated?.("tasks");
+    options.onLayoutReset?.();
+  }
+
+  function isInspectorVisible() {
+    const loc = findDockPanelLocation(layoutState, "inspector");
+    return Boolean(loc && loc.group.activeTab === "inspector" && isZoneCurrentlyShown(loc.zone, "inspector"));
+  }
+
+  function isPanelVisible(panelId) {
+    const loc = findDockPanelLocation(layoutState, panelId);
+    return Boolean(loc && loc.group.activeTab === panelId && isZoneCurrentlyShown(loc.zone, panelId));
+  }
+
+  // --- Bind Zone Edge Splitters ---
+  bindDockSplitter(leftSplitterEl, {
+    doc,
+    win,
+    kind: "zone",
+    zone: "left",
+    orientation: "vertical",
+    getStartValue: () => effectiveLayout.leftWidth || layoutState.zones.left.size,
+    getBounds: () => {
+      const m = measureMetrics();
+      const rightTaken = effectiveLayout.showRight ? effectiveLayout.rightWidth + 6 : 0;
+      const max = Math.min(
+        DOCK_ZONE_LIMITS.left.max,
+        Math.max(DOCK_ZONE_LIMITS.left.min, m.viewportWidth - m.railWidth - rightTaken - effectiveLayout.minGraphWidth - 6)
+      );
+      return { min: DOCK_ZONE_LIMITS.left.min, max };
+    },
+    onPreview: (nextW) => applyEffectiveDimensions({ left: nextW }),
+    onCommit: (nextW) => {
+      setState(resizeDockZone(layoutState, "left", nextW), { persist: true, skipStructure: true });
+    },
+    onReset: () => {
+      setState(resetDockZoneSize(layoutState, "left"), { persist: true, skipStructure: true });
+    },
+    signal,
+  });
+
+  bindDockSplitter(rightSplitterEl, {
+    doc,
+    win,
+    kind: "zone",
+    zone: "right",
+    orientation: "vertical",
+    getStartValue: () => effectiveLayout.rightWidth || layoutState.zones.right.size,
+    getBounds: () => {
+      const m = measureMetrics();
+      const leftTaken = effectiveLayout.showLeft ? effectiveLayout.leftWidth + 6 : 0;
+      const max = Math.min(
+        DOCK_ZONE_LIMITS.right.max,
+        Math.max(DOCK_ZONE_LIMITS.right.min, m.viewportWidth - m.railWidth - leftTaken - effectiveLayout.minGraphWidth - 6)
+      );
+      return { min: DOCK_ZONE_LIMITS.right.min, max };
+    },
+    onPreview: (nextW) => applyEffectiveDimensions({ right: nextW }),
+    onCommit: (nextW) => {
+      setState(resizeDockZone(layoutState, "right", nextW), { persist: true, skipStructure: true });
+    },
+    onReset: () => {
+      setState(resetDockZoneSize(layoutState, "right"), { persist: true, skipStructure: true });
+    },
+    signal,
+  });
+
+  bindDockSplitter(bottomSplitterEl, {
+    doc,
+    win,
+    kind: "zone",
+    zone: "bottom",
+    orientation: "horizontal",
+    getStartValue: () => effectiveLayout.bottomHeight || layoutState.zones.bottom.size,
+    getBounds: () => {
+      const m = measureMetrics();
+      const max = Math.min(
+        DOCK_ZONE_LIMITS.bottom.max,
+        Math.max(DOCK_ZONE_LIMITS.bottom.min, m.mainHeight - 200 - 6)
+      );
+      return { min: DOCK_ZONE_LIMITS.bottom.min, max };
+    },
+    onPreview: (nextH) => applyEffectiveDimensions({ bottom: nextH }),
+    onCommit: (nextH) => {
+      setState(resizeDockZone(layoutState, "bottom", nextH), { persist: true, skipStructure: true });
+    },
+    onReset: () => {
+      setState(resetDockZoneSize(layoutState, "bottom"), { persist: true, skipStructure: true });
+    },
+    signal,
+  });
+
+  // --- Bind Drag-and-Drop Docking Controller ---
+  const dragController = createDockDragController({
+    doc,
+    win,
+    workspaceEl: workspace,
+    canvasEl: canvas,
+    zoneEls,
+    getState: () => layoutState,
+    getMode: () => effectiveLayout.mode,
+    onDrop: (panelId, target) => commitMove(panelId, target),
+    signal,
+  });
+
+  // --- Responsive ResizeObserver (coalesced via rAF, loop-safe) ---
+  const scheduleMeasure = () => {
+    if (sizeRafId !== null) return;
+    const run = () => {
+      sizeRafId = null;
+      const m = measureMetrics();
+      const key = `${Math.round(m.viewportWidth)}x${Math.round(m.mainHeight)}x${Math.round(m.railWidth)}`;
+      if (key === lastMeasuredKey) return;
+      lastMeasuredKey = key;
+      applyEffectiveDimensions();
+    };
+    if (typeof win?.requestAnimationFrame === "function") {
+      sizeRafId = win.requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  };
+
+  let resizeObserver = null;
+  if (typeof win?.ResizeObserver === "function") {
+    resizeObserver = new win.ResizeObserver(() => scheduleMeasure());
+    resizeObserver.observe(main);
+  }
+  win?.addEventListener("resize", scheduleMeasure, { signal });
+
+  // --- Keyboard Escape handling ---
   doc.addEventListener(
     "keydown",
     (event) => {
       if (event.key !== "Escape" || event.defaultPrevented || doc.querySelector("dialog[open]")) return;
-      if (currentDock && (bottom.contains(event.target) || dock.contains(event.target))) {
-        const toggle = currentDock === activity ? activityToggle : summaryToggle;
-        toggle.click();
-        toggle.focus();
-      } else if (!inspector.hidden) dismiss(true);
-      else if (!deck.hidden) closeDeck();
-      else if (currentDock) showDock(null);
-      else if (!refs.matrixViewEl.classList.contains("hidden")) graphTab.click();
+      if (dragController.active) return;
+      if (!menuEl.hidden) {
+        event.preventDefault();
+        closeMenu(true);
+        return;
+      }
+
+      const bottomOpen = layoutState.zones.bottom.groups.length > 0;
+      if (bottomOpen && (bottom.contains(event.target) || dock.contains(event.target))) {
+        const activeBottomId = layoutState.zones.bottom.groups[0]?.activeTab;
+        const fallback = activeBottomId === "summary" ? summaryToggle : activityToggle;
+        setState(closeDockZone(layoutState, "bottom"), { persist: true });
+        fallback.focus();
+      } else if (isInspectorVisible()) {
+        dismiss(true);
+      } else if (layoutState.zones.left.groups.length > 0 && effectiveLayout.showLeft) {
+        const activeLeftId = layoutState.zones.left.groups[0]?.activeTab;
+        closeGroupByIndex("left", 0, navButtonByPanel[activeLeftId] || graphTab);
+      } else if (bottomOpen) {
+        setState(closeDockZone(layoutState, "bottom"), { persist: true });
+      }
     },
     { signal }
   );
-  inspector.hidden = true;
+
+  // Initial render
+  renderZoneStructure();
+
+  function remember() {
+    const el = doc.activeElement;
+    if (!paneEls.inspector.contains(el)) {
+      inspectorOrigin = el === doc.body ? null : el;
+    }
+  }
+
+  function hideInspector(restore = false) {
+    if (isDockPanelOpen(layoutState, "inspector")) {
+      closePanelById("inspector", { persist: true });
+    }
+    refs.editConnectionsBtn.setAttribute("aria-pressed", "false");
+    if (restore) {
+      const target = (inspectorOrigin?.id && doc.getElementById(inspectorOrigin.id)) || inspectorOrigin;
+      const activeNav = views.find((b) => b.getAttribute("aria-pressed") === "true");
+      (target?.getClientRects?.().length ? target : activeNav || graphTab).focus();
+    }
+  }
+
   return {
-    sync,
+    sync: syncChromeState,
     remember,
     hideInspector,
+    resetLayout,
+    getState: () => layoutState,
+    getEffectiveLayout: () => ({ ...effectiveLayout }),
     get inspecting() {
-      return !inspector.hidden;
+      return isInspectorVisible();
     },
+    isPanelVisible,
+    isPanelOpen: (id) => isDockPanelOpen(layoutState, id),
+    findPanel: (id) => findDockPanelLocation(layoutState, id),
+    movePanel: (panelId, target) => commitMove(panelId, target),
+    openPanel: (panelId, opts) => openPanelById(panelId, opts),
+    closePanel: (panelId, opts) => closePanelById(panelId, opts),
     showInspector() {
-      inspector.hidden = false;
-      refs.editConnectionsBtn.setAttribute("aria-pressed", String(!!doc.getElementById("addConnAgentA")));
+      openPanelById("inspector", { persist: true });
+      refs.editConnectionsBtn.setAttribute("aria-pressed", String(Boolean(doc.getElementById("addConnAgentA"))));
     },
     showPanel(tab) {
-      hideInspector();
-      deck.hidden = !tab;
-      if (tab) deck.querySelector(".workbench-body").scrollTop = 0;
+      if (!tab) {
+        // Focus Graph: on mobile, return cleanly to full graph canvas without altering desktop prefs.
+        if (effectiveLayout.mode === "mobile") {
+          mobileActivePanel = null;
+          applyEffectiveDimensions();
+          syncMobileGroupVisibility();
+          syncChromeState();
+        }
+        return;
+      }
+      openPanelById(tab, { persist: true });
+    },
+    focusGraph() {
+      if (effectiveLayout.mode === "mobile") {
+        mobileActivePanel = null;
+        applyEffectiveDimensions();
+        syncMobileGroupVisibility();
+        syncChromeState();
+      }
+      refs.graphViewEl?.focus?.({ preventScroll: true });
     },
     dispose() {
+      if (sizeRafId !== null && typeof win?.cancelAnimationFrame === "function") {
+        win.cancelAnimationFrame(sizeRafId);
+      }
+      resizeObserver?.disconnect();
+      for (const z of DOCK_ZONES) {
+        zoneSplitControllers[z]?.abort();
+      }
+      dragController.dispose();
+      menuEl.remove();
+      parking.remove();
       controller.abort();
     },
   };
@@ -15335,6 +18228,7 @@ class BrowserWorkbenchApp {
       encode: () => this._encode(),
       decode: raw => decodeWorkspace(raw, this._engineOptions),
       replace: candidate => this._replaceWorkspace(candidate),
+      resetLayout: () => this.resetPanelLayout(),
     });
     this._storage = new WorkspaceStorage(options.browser ?? this._doc.defaultView, reportStorage);
     const restored = this._storage.load(this._engineOptions);
@@ -15358,9 +18252,41 @@ class BrowserWorkbenchApp {
     this._configureHeaderAndChrome();
     this._buildWorkbenchDeck();
     if (this._doc.defaultView) {
-      this._layout = mountWorkspaceLayout(this._doc, this._refs, this._wbTabBtns, this._guideToggleBtn, restore => {
-        this._dismissInspector(restore);
-      });
+      this._layout = mountWorkspaceLayout(
+        this._doc,
+        this._refs,
+        this._wbTabBtns,
+        this._guideToggleBtn,
+        restore => {
+          this._dismissInspector(restore);
+        },
+        {
+          storage: (options.browser ?? this._doc.defaultView)?.localStorage,
+          onWorkbenchPanelActivated: (panelId) => {
+            this._activeWorkbenchTab = panelId;
+            const snap = this._snap();
+            if (panelId === "efficiency") {
+              this._maybeMarkEfficiencyReviewed(snap);
+            }
+            this._renderWorkbench(snap);
+            this._renderGuide(snap);
+          },
+          onPermissionsVisible: () => {
+            if (this.matrixView) {
+              this.matrixView.render({
+                policyStore: this.policyStore,
+                snapshot: this._toViewSnapshot(this._snap()),
+              });
+            }
+          },
+          onLayoutReset: () => {
+            this._setFeedback(
+              "Panel layout reset to default. Agents, tasks, permissions, shared context, and graph positions were kept.",
+              "info"
+            );
+          },
+        }
+      );
     }
     this._initViews(options, initialSnap);
     this._bindControls();
@@ -16247,6 +19173,10 @@ class BrowserWorkbenchApp {
     this.setNetworkTab("graph");
   }
 
+  resetPanelLayout() {
+    this._layout?.resetLayout();
+  }
+
   openAuditLog() {
     this._activeWorkbenchTab = "efficiency";
     this._effOpen.audit = true;
@@ -16358,12 +19288,24 @@ class BrowserWorkbenchApp {
   }
 
   setNetworkTab(tab) {
-    this._layout?.showPanel(null);
     this._activeNetworkTab = tab === "matrix" ? "matrix" : "graph";
     const isGraph = this._activeNetworkTab === "graph";
+    if (this._layout) {
+      if (isGraph) {
+        this._layout.focusGraph();
+        this.graphView.refitLabels();
+      } else {
+        this._layout.showPanel("permissions");
+        this.matrixView.render({
+          policyStore: this.policyStore,
+          snapshot: this._toViewSnapshot(this._snap()),
+        });
+      }
+      this._layout.sync();
+      return;
+    }
     this._refs.graphViewEl.classList.toggle("hidden", !isGraph);
     this._refs.matrixViewEl.classList.toggle("hidden", isGraph);
-    this._layout?.sync();
     if (isGraph) this.graphView.refitLabels();
     else this._renderGraph(this._snap());
   }
@@ -16465,6 +19407,7 @@ class BrowserWorkbenchApp {
     this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
+    this._layout?.hideInspector();
     this.setNetworkTab("graph");
     this._layout?.showPanel("agents");
     this._tour = { kind: "scratch", hidden: false, flags: {} };
@@ -16516,6 +19459,7 @@ class BrowserWorkbenchApp {
     this._zoom = candidate?.zoom ?? 1;
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "tasks";
+    this._layout?.hideInspector();
     this.setNetworkTab("graph");
     this._layout?.showPanel("tasks");
     this._preferredAgent = null;
@@ -17590,6 +20534,7 @@ class BrowserWorkbenchApp {
     this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
+    this._layout?.hideInspector();
     this.setNetworkTab("graph");
     this._layout?.showPanel("agents");
     this._tour = { kind: "example", hidden: false, flags: {} };
@@ -17690,13 +20635,15 @@ class BrowserWorkbenchApp {
     }
     this._byId("webWorkbenchPanel").setAttribute("data-tab", this._activeWorkbenchTab);
     this._layout?.sync();
-    this._tasksPane.classList.toggle("hidden", this._activeWorkbenchTab !== "tasks");
-    this._agentsPane.classList.toggle("hidden", this._activeWorkbenchTab !== "agents");
-    this._contextPane.classList.toggle("hidden", this._activeWorkbenchTab !== "context");
-    this._efficiencyPane.classList.toggle(
-      "hidden",
-      this._activeWorkbenchTab !== "efficiency"
-    );
+    if (!this._layout) {
+      this._tasksPane.classList.toggle("hidden", this._activeWorkbenchTab !== "tasks");
+      this._agentsPane.classList.toggle("hidden", this._activeWorkbenchTab !== "agents");
+      this._contextPane.classList.toggle("hidden", this._activeWorkbenchTab !== "context");
+      this._efficiencyPane.classList.toggle(
+        "hidden",
+        this._activeWorkbenchTab !== "efficiency"
+      );
+    }
 
     const help = {
       tasks: "Output is simulated locally without a model. Running tasks execute now. Queued tasks wait for Run. Duplicate queues a copy with the same context version.",
@@ -17704,9 +20651,11 @@ class BrowserWorkbenchApp {
       context: "Use in task selects the latest version for a new task. Editing creates a version and leaves earlier attachments unchanged.",
       efficiency: "Check matching tasks before running a copy. Recommendations never execute, cancel or merge tasks.",
     };
-    this._helpButton.setAttribute("aria-label", "Help for " + this._wbTabBtns[this._activeWorkbenchTab].textContent);
-    this._helpButton.setAttribute("data-help", help[this._activeWorkbenchTab]);
-    this._helpButton.setAttribute("aria-description", help[this._activeWorkbenchTab]);
+    if (!this._layout) {
+      this._helpButton.setAttribute("aria-label", "Help for " + this._wbTabBtns[this._activeWorkbenchTab].textContent);
+      this._helpButton.setAttribute("data-help", help[this._activeWorkbenchTab]);
+      this._helpButton.setAttribute("aria-description", help[this._activeWorkbenchTab]);
+    }
 
     this._refs.editConnectionsBtn.setAttribute("data-help", help.agents);
 
@@ -18329,7 +21278,7 @@ class BrowserWorkbenchApp {
       pendingPairIds,
     });
 
-    if (this._activeNetworkTab === "matrix") {
+    if (this._activeNetworkTab === "matrix" || this._layout?.isPanelVisible("permissions")) {
       this.matrixView.render({
         policyStore: this.policyStore,
         snapshot: this._toViewSnapshot(snap),
@@ -18339,6 +21288,30 @@ class BrowserWorkbenchApp {
   }
 
   _renderInspector(snap) {
+    if (this._selection.type === "none") {
+      const body = this._refs.inspectorBodyEl;
+      this._refs.inspectTypeEl.textContent = "none";
+      body.replaceChildren();
+      const empty = createEl(
+        this._doc,
+        "p",
+        "detail-desc",
+        "No item selected. Select an agent, connection, task, shared context entry, or activity event to inspect it here."
+      );
+      const editBtn = createEl(this._doc, "button", "", "Edit connections");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => this.openAddConnection(null));
+      const actions = createEl(this._doc, "div", "inspector-actions");
+      actions.appendChild(editBtn);
+      const note = createEl(
+        this._doc,
+        "p",
+        "permission-note",
+        "In-browser policy enforcement via PermissionEngine (client-side session model, not a host security boundary). Provider output is simulated."
+      );
+      body.append(empty, actions, note);
+      return;
+    }
     if (this._selection.type === "context") {
       const body = this._refs.inspectorBodyEl;
       const item = snap.contexts.find(c => c.current.id === this._selection.id);

@@ -8,7 +8,7 @@ export function workspaceMenu(doc, trigger, actions) {
   const status = createEl(doc, "p", "small");
   status.setAttribute("role", "status");
   const note = createEl(doc, "p", "small muted",
-    "Local to this browser. Clearing site data removes your save. Exports include agents, layout, applied permissions, preferences and all context versions. Content may be sensitive. Keep files private. Tasks and drafts last only this session.");
+    "Local to this browser. Clearing site data removes your save. Exports include agents, graph layout, applied permissions, preferences and all context versions. Content may be sensitive. Keep files private. Tasks and drafts last only this session. Resetting panel layout restores default panels without modifying workspace data.");
   const message = createEl(doc, "p", "small");
   message.setAttribute("role", "alert");
   const controls = createEl(doc, "div", "workspace-actions");
@@ -63,7 +63,7 @@ export function workspaceMenu(doc, trigger, actions) {
 
   trigger.addEventListener("click", () => {
     message.textContent = "";
-    controls.replaceChildren(
+    const items = [
       button("Export workspace", () => {
         try {
           const link = createEl(doc, "a");
@@ -74,12 +74,23 @@ export function workspaceMenu(doc, trigger, actions) {
         } catch (error) { message.textContent = "Export failed. " + error.message; }
       }),
       button("Import workspace", () => file.click()),
+    ];
+    if (typeof actions.resetLayout === "function") {
+      items.push(
+        button("Reset panel layout", () => {
+          actions.resetLayout();
+          dialog.close();
+        })
+      );
+    }
+    items.push(
       button("Reset workspace", () => {
         attempt++;
         preview("Confirm reset", "Restore the original example team and welcome guide.", null);
       }),
       button("Close", () => dialog.close())
     );
+    controls.replaceChildren(...items);
     dialog.showModal();
   });
   return (label, detail) => {

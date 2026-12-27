@@ -1024,3 +1024,38 @@ La revisión manual de `0.9.0` en Chrome mostró cuatro fricciones principales e
 ### Consecuencias
 
 - Se difieren explícitamente para `0.9.2` los paneles redimensionables con divisores arrastrables tipo IDE, acoplamiento avanzado y preajustes de distribución; la cámara independiente basada en `ResizeObserver` queda preparada para contenedores de tamaño dinámico.
+
+<a id="adr-047"></a>
+
+## ADR-047 — Espacio de trabajo acoplable y redimensionable en la Edición Web Pública (0.9.2)
+
+**27 de diciembre de 2026 · Implementada y verificada (`324/324` pruebas automatizadas + integridad Chromium A–AM, zoom `100%–200%` e inspección visual de 10 capturas)**
+
+### Contexto
+
+Tras consolidar la identidad visual (`0.9.0`) y el lienzo extensible con cámara independiente (`0.9.1`), la Edición Web Pública mantenía una ubicación rígida de paneles (banco de trabajo a la izquierda, inspector a la derecha, operaciones abajo y matriz de permisos sustituyendo al grafo). Para flujos de trabajo reales de inspección y coordinación multiagente, los usuarios necesitan reorganizar paneles en pestañas o vistas simultáneas, redimensionar zonas y divisiones internas y conservar su disposición sin afectar el dominio ni el grafo central.
+
+### Decisión
+
+1. **Modelo de estado acotado y puro (`dashboard/src/dock-layout-model.js`):**
+   - Se introduce un modelo explícito separado de la lógica de dominio y de `web-workbench.js` que gobierna 3 zonas (`left`, `right`, `bottom`) alrededor del grafo central fijo y 8 paneles con identificadores estables (`tasks`, `agents`, `context`, `permissions`, `efficiency`, `inspector`, `activity`, `summary`). La cabecera y la barra lateral de navegación permanecen fijas en su rol estructural.
+   - Se imponen invariantes deterministas mediante `normalizeDockLayout`: pertenencia única de cada panel, eliminación automática de grupos vacíos, respaldo determinista de `activeTab`, cota de hasta 3 grupos por zona (apilados verticalmente en `left`/`right` y lado a lado en `bottom`), normalización de proporciones (`>= 0,18`) y límites de tamaño (`min`/`max`) que garantizan siempre un área usable para el grafo central.
+   - Se conservan ubicaciones preferidas (`panelPrefs`) al cerrar un panel para que reabrirlo desde la navegación o los controles existentes respete la zona elegida por el usuario sin duplicar ni reubicar paneles abiertos.
+2. **Interacciones fluidas y accesibles (`dashboard/src/dock-interactions.js` y `dashboard/src/workspace-layout.js`):**
+   - Arrastrar y soltar desde pestañas y cabeceras con umbral de 6 px, vista previa diferenciada de inserción de pestaña frente a división de grupo, zonas de borde para zonas vacías y cancelación segura ante `Escape`, `pointercancel`, pérdida de captura/foco, cambio de tamaño de ventana o destinos inválidos (sin ventanas flotantes ni reemplazo del grafo).
+   - Alternativa accesible sin arrastre mediante menú compacto `⋯` (`role="menu"` con navegación por flechas y restauración de foco) en cada grupo de paneles para mover, agrupar en pestañas, dividir, cerrar o restablecer.
+   - Divisores `role="separator"` para bordes de zona y divisiones internas con arrastre mediante `requestAnimationFrame`, ajuste por teclado (flechas, `Shift+flechas`, `Home`/`End`, `0`/`Enter`) y doble clic para restablecer tamaño.
+   - Los 8 contenedores de contenido persisten en el DOM (estacionados cuando están cerrados) para preservar entradas sin guardar, borradores, selecciones y desplazamiento al cambiar de pestaña o mover paneles. `GraphView` bloquea gestos de puntero mientras hay arrastre o redimensionado de paneles activos.
+3. **Persistencia independiente y validación estricta (`uao.public.workspace.layout.v1`):**
+   - Las preferencias visuales se almacenan en `localStorage` bajo `uao.public.workspace.layout.v1` (`format: "uao-layout"`, `version: 1`, máx. 16 KiB), completamente separadas de `uao.public.workspace` y del esquema portable `uao-workspace` v1.
+   - Nunca se persisten tareas, borradores, contexto compartido, credenciales, configuración de proveedor, estado de arrastre ni selecciones de agente (al recargar con el Inspector abierto, este muestra un estado neutro sin selección).
+   - Cualquier registro corrupto, de versión desconocida, con campos inesperados o con errores de acceso/cuota se recupera de forma segura al diseño por defecto sin modificar los datos del espacio de trabajo.
+   - **Reset layout** (disponible en el pie de escritorio, en cada menú `⋯` y como **Reset panel layout** en el diálogo **Workspace**) restaura la disposición visual por defecto sin tocar agentes, tareas, resultados, contexto, permisos ni coordenadas del grafo.
+4. **Proyección responsiva no destructiva:**
+   - `computeEffectiveZoneLayout` calcula en tiempo real la proyección efectiva (`desktop`, `compact-desktop` y `mobile` `<= 800 px`) a partir de las dimensiones reales del contenedor sin sobrescribir las dimensiones preferidas de escritorio, que se recuperan intactas al volver a ensanchar la ventana.
+   - Todos los estilos quedan encapsulados bajo `.web` para preservar sin cambios `DashboardController` y el Control Center local.
+
+### Consecuencias
+
+- Las operaciones de acoplamiento, pestañas, división y redimensionado producen cero escrituras en `uao.public.workspace`, cero entradas adicionales en `PermissionAuditLog`, cero ejecuciones de tareas y preservan intactas las coordenadas de agentes y la cámara del grafo.
+- Quedan fuera de alcance ventanas flotantes/desacopladas, perfiles con nombre, temas personalizables y cambios en proveedores o motor de tareas.

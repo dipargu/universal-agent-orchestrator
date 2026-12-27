@@ -898,6 +898,377 @@ async function checks() {
   assert(Number(g("footerAuditBtn").textContent.match(/(\d+)/)[1]) === auditBeforeAg, "AG zero audit growth");
   assert(storageBeforeAg !== null, "AG storage intact");
   gwFrame.remove();
+
+  // --- AH–AM: UAO 0.9.2 Dockable & Resizable Workspace (pointer drag, splits, splitters, menu, persistence, responsive, stress) ---
+  const dkFrame = await openDemo(1440, 900);
+  const dwin = () => dkFrame.contentWindow;
+  const ddoc = () => dkFrame.contentDocument;
+  const d = id => ddoc().getElementById(id);
+  const dAll = sel => [...ddoc().querySelectorAll(sel)];
+  const dRect = el => el.getBoundingClientRect();
+  const dVis = el => Boolean(el && !el.hidden && el.getClientRects().length);
+  const dSettle = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const dBtn = (parent, label) => [...ddoc().querySelectorAll(parent + " button")].find(b => b.textContent === label);
+
+  // Clean start
+  d("resetDockLayoutBtn").click();
+  d("reset").click();
+  dBtn("dialog", "Reset workspace").click();
+  dBtn("dialog", "Confirm reset").click();
+  await wait(() => d("guideExampleBtn"), "AH reset");
+  d("guideCloseBtn").click();
+  await wait(() => d("reset").innerText.includes("Saved"), "AH initial save");
+  await dSettle();
+
+  const pointerDrag = (el, fromX, fromY, toX, toY, opts = {}) => {
+    const pid = opts.pointerId ?? 31;
+    el.dispatchEvent(new (dwin().PointerEvent)("pointerdown", { bubbles: true, cancelable: true, pointerId: pid, clientX: fromX, clientY: fromY, button: 0 }));
+    const steps = opts.steps ?? 6;
+    for (let i = 1; i <= steps; i++) {
+      const cx = fromX + ((toX - fromX) * i) / steps;
+      const cy = fromY + ((toY - fromY) * i) / steps;
+      ddoc().dispatchEvent(new (dwin().PointerEvent)("pointermove", { bubbles: true, cancelable: true, pointerId: pid, clientX: cx, clientY: cy, button: 0 }));
+    }
+    if (opts.escape) {
+      ddoc().dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      return;
+    }
+    if (opts.cancel) {
+      ddoc().dispatchEvent(new (dwin().PointerEvent)("pointercancel", { bubbles: true, pointerId: pid, clientX: toX, clientY: toY }));
+      return;
+    }
+    ddoc().dispatchEvent(new (dwin().PointerEvent)("pointerup", { bubbles: true, cancelable: true, pointerId: pid, clientX: toX, clientY: toY, button: 0 }));
+  };
+
+  const dockGeometryCheck = (label) => {
+    const vw = ddoc().documentElement.clientWidth;
+    const vh = ddoc().documentElement.clientHeight;
+    assert(ddoc().documentElement.scrollWidth <= vw + 1, `${label} ${vw}x${vh} horizontal overflow`);
+    const topLevel = dAll(".topbar,.guide,#wbFeedback,.rail,.dock-zone-left,.network-panel,.dock-zone-right,.dock-zone-bottom,footer").filter(dVis);
+    for (const [i, aEl] of topLevel.entries()) {
+      const a = dRect(aEl);
+      assert(a.width > 0 && a.height > 0 && a.left >= -1 && a.right <= vw + 1, `${label} ${vw}x${vh} bounds ${aEl.className}`);
+      for (const bEl of topLevel.slice(i + 1)) {
+        const b = dRect(bEl);
+        const dx = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const dy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        assert(dx <= 1 || dy <= 1, `${label} ${vw}x${vh} overlap ${aEl.className} / ${bEl.className}`);
+      }
+    }
+    // Check visible dock groups do not overlap each other and headers/buttons stay inside bounds.
+    const groups = dAll(".dock-group").filter(dVis);
+    for (const [i, gA] of groups.entries()) {
+      const a = dRect(gA);
+      assert(a.width >= 100 && a.height >= 80, `${label} ${vw}x${vh} group too small (${a.width}x${a.height})`);
+      for (const gB of groups.slice(i + 1)) {
+        const b = dRect(gB);
+        const dx = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const dy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        assert(dx <= 1 || dy <= 1, `${label} ${vw}x${vh} group overlap`);
+      }
+      const head = gA.querySelector(".dock-group-head");
+      const hRect = dRect(head);
+      for (const btn of head.querySelectorAll(".dock-group-actions button")) {
+        if (!dVis(btn)) continue;
+        const br = dRect(btn);
+        assert(br.right <= hRect.right + 1 && br.left >= hRect.left - 1, `${label} ${vw}x${vh} clipped header button`);
+      }
+    }
+    if (dVis(d("graphView")) && vw > 800) {
+      const gv = dRect(d("graphView"));
+      assert(gv.width >= 260 && gv.height >= 120, `${label} ${vw}x${vh} insufficient graph viewport (${gv.width}x${gv.height})`);
+    }
+    // Invariant: each panel pane appears exactly once in DOM.
+    assert(dAll("[data-panel-id].dock-panel-pane").length === 8, `${label} exact 8 unique panel panes`);
+  };
+
+  // AH: Drag threshold, invalid drop, Escape/pointercancel cancellation, and all 5 required docking configs
+  const auditBeforeDock = Number(d("footerAuditBtn").textContent.match(/(\d+)/)[1]);
+  const parseDockPos = id => {
+    const m = d(id).getAttribute("transform").match(/translate\(([-\d.]+)\s+([-\d.]+)\)/);
+    return { x: Number(m[1]), y: Number(m[2]) };
+  };
+  const designPosBefore = parseDockPos("node-design");
+  const wsStorageBefore = dwin().localStorage.getItem("uao.public.workspace");
+
+  // Type a draft in Tasks to verify form preservation across tab switches and moves.
+  d("wbTaskDescription").value = "Preserve this unsaved draft";
+
+  // Small click (< 6px) must NOT initiate drag
+  const tasksTab = d("dockTab-tasks");
+  const ttRect = dRect(tasksTab);
+  pointerDrag(tasksTab, ttRect.left + 15, ttRect.top + 15, ttRect.left + 17, ttRect.top + 16, { steps: 1 });
+  assert(!ddoc().body.classList.contains("dock-dragging"), "AH small click does not drag");
+  assert(d("webWorkbenchPanel").contains(d("dockPane-tasks")), "AH tasks stays in left");
+
+  // Invalid drop over center of graph cancels safely (no floating panel, graph remains)
+  const gvBox = dRect(d("graphView"));
+  pointerDrag(d("dockTab-tasks"), ttRect.left + 15, ttRect.top + 15, gvBox.left + gvBox.width / 2, gvBox.top + gvBox.height / 2);
+  assert(d("webWorkbenchPanel").contains(d("dockPane-tasks")) && dVis(d("graphView")), "AH invalid center drop cancels");
+
+  // Escape during valid right-edge drag cancels cleanly without moving or persisting
+  const layoutBeforeEsc = dwin().localStorage.getItem("uao.public.workspace.layout.v1");
+  pointerDrag(d("dockTab-tasks"), ttRect.left + 15, ttRect.top + 15, gvBox.right - 20, gvBox.top + 180, { escape: true });
+  assert(!ddoc().body.classList.contains("dock-dragging"), "AH Escape exits drag");
+  assert(d("webWorkbenchPanel").contains(d("dockPane-tasks")), "AH Escape restores Tasks on left");
+  assert(dwin().localStorage.getItem("uao.public.workspace.layout.v1") === layoutBeforeEsc, "AH Escape does not persist");
+
+  // Pointercancel during drag cancels cleanly
+  pointerDrag(d("dockTab-tasks"), ttRect.left + 15, ttRect.top + 15, gvBox.right - 20, gvBox.top + 180, { cancel: true });
+  assert(!ddoc().body.classList.contains("dock-dragging") && d("webWorkbenchPanel").contains(d("dockPane-tasks")), "AH pointercancel restores");
+
+  // Config 1: Tasks & Agents grouped as tabs on Left, Inspector on Right, Activity at Bottom
+  d("wbTab-agents").click();
+  d("node-frontend").dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "Enter", bubbles: true }));
+  d("activityToggle").click();
+  await dSettle();
+  assert(d("webWorkbenchPanel").querySelectorAll(".dock-tab-btn").length === 2, "AH Config 1 tabbed Left");
+  assert(d("selectionPanel").contains(d("dockPane-inspector")) && dVis(d("dockPane-inspector")), "AH Config 1 Inspector Right");
+  assert(d("operations").contains(d("dockPane-activity")) && dVis(d("dockPane-activity")), "AH Config 1 Activity Bottom");
+  // Switch back to Tasks tab and verify unsaved draft preserved!
+  d("dockTab-tasks").click();
+  assert(d("wbTaskDescription").value === "Preserve this unsaved draft", "AH tab switch preserves form draft");
+  dockGeometryCheck("AH Config 1");
+
+  // Config 2: Drag Agents tab to bottom split band of Left group -> Tasks ABOVE Agents simultaneously visible!
+  const agentsTabRect = dRect(d("dockTab-agents"));
+  const leftGroupRect = dRect(d("webWorkbenchPanel").querySelector(".dock-group"));
+  pointerDrag(d("dockTab-agents"), agentsTabRect.left + 12, agentsTabRect.top + 12, leftGroupRect.left + leftGroupRect.width / 2, leftGroupRect.bottom - 24);
+  await dSettle();
+  assert(d("webWorkbenchPanel").querySelectorAll(".dock-group").length === 2, "AH Config 2 two stacked Left groups");
+  assert(dVis(d("dockPane-tasks")) && dVis(d("dockPane-agents")), "AH Config 2 Tasks and Agents both visible");
+  assert(dRect(d("dockPane-tasks")).bottom < dRect(d("dockPane-agents")).top, "AH Config 2 Tasks stacked above Agents");
+  assert(d("wbTaskDescription").value === "Preserve this unsaved draft", "AH split preserves form draft");
+  dockGeometryCheck("AH Config 2");
+
+  // Config 4: Activity and Run Summary visible side by side at Bottom
+  d("summaryToggle").click();
+  await dSettle();
+  const sumTabRect = dRect(d("dockTab-summary"));
+  const botGroupRect = dRect(d("operations").querySelector(".dock-group"));
+  pointerDrag(d("dockTab-summary"), sumTabRect.left + 12, sumTabRect.top + 12, botGroupRect.right - 24, botGroupRect.top + botGroupRect.height / 2);
+  await dSettle();
+  assert(d("operations").querySelectorAll(".dock-group").length === 2, "AH Config 4 two Bottom groups");
+  assert(dVis(d("dockPane-activity")) && dVis(d("dockPane-summary")), "AH Config 4 Activity & Summary both visible");
+  assert(dRect(d("dockPane-activity")).right < dRect(d("dockPane-summary")).left, "AH Config 4 side-by-side at Bottom");
+  dockGeometryCheck("AH Config 4");
+
+  // Config 3: Shared Context and Efficiency grouped on Right (via drag + non-drag menu!)
+  d("wbTab-context").click();
+  await dSettle();
+  const ctxTabRect = dRect(d("dockTab-context"));
+  const rightGroupRect = dRect(d("selectionPanel").querySelector(".dock-group"));
+  pointerDrag(d("dockTab-context"), ctxTabRect.left + 12, ctxTabRect.top + 12, rightGroupRect.left + rightGroupRect.width / 2, rightGroupRect.top + rightGroupRect.height / 2);
+  await dSettle();
+  assert(d("selectionPanel").contains(d("dockPane-context")), "AH Config 3 Context moved Right");
+  d("wbTab-efficiency").click();
+  await dSettle();
+
+  // AI: Accessible non-drag panel menu (open, keyboard nav, Escape focus restore, Move & Tab)
+  const effGroupEl = d("dockPane-efficiency").closest(".dock-group");
+  const effMenuBtn = effGroupEl.querySelector(".dock-menu-btn");
+  effMenuBtn.focus();
+  effMenuBtn.click();
+  assert(!d("dockPanelMenu").hidden, "AI panel menu opened");
+  ddoc().activeElement.dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "ArrowDown", bubbles: true }));
+  ddoc().activeElement.dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "Escape", bubbles: true }));
+  assert(d("dockPanelMenu").hidden && ddoc().activeElement === effMenuBtn, "AI Escape closes menu & restores focus");
+
+  effMenuBtn.click();
+  const moveEffRight = [...d("dockPanelMenu").querySelectorAll("button")].find(b => b.textContent === "Move to Right");
+  assert(moveEffRight, "AI Move to Right item present");
+  moveEffRight.click();
+  await dSettle();
+  assert(d("selectionPanel").contains(d("dockPane-efficiency")) && d("selectionPanel").contains(d("dockPane-context")), "AI Config 3 Context & Efficiency grouped on Right");
+
+  // Config 5: Tasks moved to Right, Inspector moved to Left -> navigation respects relocated locations!
+  d("dockTab-tasks").click();
+  const tasksMenuBtn = d("dockPane-tasks").closest(".dock-group").querySelector(".dock-menu-btn");
+  tasksMenuBtn.click();
+  [...d("dockPanelMenu").querySelectorAll("button")].find(b => b.textContent === "Move to Right").click();
+  await dSettle();
+  d("dockTab-inspector").click();
+  const inspMenuBtn = d("dockPane-inspector").closest(".dock-group").querySelector(".dock-menu-btn");
+  inspMenuBtn.click();
+  [...d("dockPanelMenu").querySelectorAll("button")].find(b => b.textContent === "Move to Left").click();
+  await dSettle();
+  assert(d("selectionPanel").contains(d("dockPane-tasks")), "AH Config 5 Tasks on Right");
+  assert(d("webWorkbenchPanel").contains(d("dockPane-inspector")), "AH Config 5 Inspector on Left");
+  assert(d("wbTaskDescription").value === "Preserve this unsaved draft", "AH Config 5 draft survived cross-zone move");
+
+  // Navigation reveals Tasks on the Right, and selecting Designer updates Inspector on the Left without relocating it!
+  d("dockTab-efficiency").click();
+  d("wbTab-tasks").click();
+  assert(dVis(d("dockPane-tasks")) && d("selectionPanel").contains(d("dockPane-tasks")), "AH nav activates relocated Tasks on Right");
+  d("node-design").dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "Enter", bubbles: true }));
+  assert(dVis(d("dockPane-inspector")) && d("webWorkbenchPanel").contains(d("dockPane-inspector")), "AH selection keeps Inspector on Left");
+  assert(d("inspector").textContent.includes("Designer"), "AH relocated Inspector updated content");
+  dockGeometryCheck("AH Config 5");
+
+  // Verify AH/AI docking moves & menu operations wrote ZERO changes to uao.public.workspace
+  assert(dwin().localStorage.getItem("uao.public.workspace") === wsStorageBefore, "AI workspace document untouched by docking");
+
+  // AJ: Resizable zone splitters & internal splitters (drag, Escape cancel, dblclick reset, keyboard resize, graph stability)
+  d("zoomReset").click();
+  await wait(() => d("reset").innerText.includes("Saved"), "AJ zoomReset save settled");
+  await dSettle();
+  const wsStorageBeforeResize = dwin().localStorage.getItem("uao.public.workspace");
+  const nodeWBeforeResize = dRect(d("node-frontend").querySelector(".node-bg")).width;
+  const camBeforeResize = d("network").getAttribute("viewBox").split(" ").map(Number);
+
+  const leftSpl = d("dockSplitterLeft");
+  const lsRect = dRect(leftSpl);
+  const leftW0 = dRect(d("webWorkbenchPanel")).width;
+
+  // Escape during splitter drag reverts size!
+  pointerDrag(leftSpl, lsRect.left + 3, lsRect.top + 80, lsRect.left + 93, lsRect.top + 80, { escape: true });
+  await dSettle();
+  assert(Math.abs(dRect(d("webWorkbenchPanel")).width - leftW0) < 2, "AJ splitter Escape reverts width");
+
+  // Commit splitter drag (+70px)
+  pointerDrag(leftSpl, lsRect.left + 3, lsRect.top + 80, lsRect.left + 73, lsRect.top + 80);
+  await dSettle();
+  const leftWResized = dRect(d("webWorkbenchPanel")).width;
+  assert(leftWResized > leftW0 + 50, `AJ Left splitter resized (${leftW0} -> ${leftWResized})`);
+
+  // Graph node width and camera origin MUST NOT shrink or jump during splitter resize!
+  const nodeWAfterResize = dRect(d("node-frontend").querySelector(".node-bg")).width;
+  const camAfterResize = d("network").getAttribute("viewBox").split(" ").map(Number);
+  assert(Math.abs(nodeWAfterResize - nodeWBeforeResize) < 1.5, "AJ graph nodes did not shrink on splitter resize");
+  assert(Math.abs(camAfterResize[0] - camBeforeResize[0]) < 1 && Math.abs(camAfterResize[1] - camBeforeResize[1]) < 1, "AJ camera origin stable");
+
+  // Keyboard resize & double-click reset on Left splitter
+  leftSpl.focus();
+  leftSpl.dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "ArrowRight", shiftKey: true, bubbles: true }));
+  await dSettle();
+  assert(dRect(d("webWorkbenchPanel")).width > leftWResized + 30, "AJ keyboard Shift+ArrowRight widens zone");
+  leftSpl.dispatchEvent(new (dwin().MouseEvent)("dblclick", { bubbles: true }));
+  await dSettle();
+  assert(Math.abs(dRect(d("webWorkbenchPanel")).width - 344) < 3, "AJ dblclick resets splitter to default 344px");
+
+  // Internal bottom splitter drag + dblclick equalize
+  const botSpl = d("operations").querySelector(".dock-group-splitter");
+  assert(botSpl, "AJ internal bottom splitter present");
+  const bsRect = dRect(botSpl);
+  const actW0 = dRect(d("dockPane-activity")).width;
+  pointerDrag(botSpl, bsRect.left + 3, bsRect.top + 30, bsRect.left + 123, bsRect.top + 30);
+  await dSettle();
+  assert(dRect(d("dockPane-activity")).width > actW0 + 80, "AJ internal bottom splitter resizes side-by-side groups");
+  botSpl.dispatchEvent(new (dwin().MouseEvent)("dblclick", { bubbles: true }));
+  await dSettle();
+  assert(Math.abs(dRect(d("dockPane-activity")).width - dRect(d("dockPane-summary")).width) < 10, "AJ dblclick equalizes internal split");
+
+  // Domain & audit invariants: zero audit growth, unchanged agent coordinates, unchanged workspace save
+  assert(Number(d("footerAuditBtn").textContent.match(/(\d+)/)[1]) === auditBeforeDock, "AJ zero audit growth from docking/resizing");
+  assert(parseDockPos("node-design").x === designPosBefore.x && parseDockPos("node-design").y === designPosBefore.y, "AJ agent coordinates untouched");
+  assert(dwin().localStorage.getItem("uao.public.workspace") === wsStorageBeforeResize, "AJ workspace document untouched by layout prefs");
+
+  // AK: Layout persistence across real reload, neutral inspector on reload, malformed recovery, non-destructive Reset layout
+  // Set custom width 392px on Left and publish shared context + move node-design to verify Reset layout preserves workspace data.
+  leftSpl.focus();
+  for (let i = 0; i < 3; i++) {
+    leftSpl.dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "ArrowRight", bubbles: true }));
+  }
+  await dSettle();
+  const savedLeftW = Math.round(dRect(d("webWorkbenchPanel")).width);
+  d("wbTab-context").click();
+  d("wbContextTitle").value = "Dock persistence note";
+  d("wbContextText").value = "Must survive layout reset";
+  d("wbPublishContextBtn").click();
+  await wait(() => d("reset").innerText.includes("Saved"), "AK workspace saved");
+
+  // Confirm layout storage contains NO task draft, context text, or agent selection.
+  const rawLayoutBeforeReload = dwin().localStorage.getItem("uao.public.workspace.layout.v1");
+  assert(rawLayoutBeforeReload && !rawLayoutBeforeReload.includes("Preserve this unsaved draft") && !rawLayoutBeforeReload.includes("Must survive layout reset"), "AK layout prefs exclude content");
+
+  const prevDockDoc = ddoc();
+  const dockReloaded = new Promise(r => dkFrame.addEventListener("load", r, { once: true }));
+  dwin().location.reload();
+  await dockReloaded;
+  await wait(() => ddoc() !== prevDockDoc && d("dockPane-tasks") && d("resetDockLayoutBtn"), "AK reloaded");
+  await dSettle();
+
+  assert(d("selectionPanel").contains(d("dockPane-tasks")), "AK Tasks restored on Right after reload");
+  assert(d("webWorkbenchPanel").contains(d("dockPane-inspector")), "AK Inspector restored on Left after reload");
+  assert(d("operations").querySelectorAll(".dock-group").length === 2, "AK Bottom side-by-side restored after reload");
+  assert(Math.abs(dRect(d("webWorkbenchPanel")).width - savedLeftW) < 4, "AK Left width restored after reload");
+  // Inspector restored open without persisting agent-specific selection!
+  assert(d("inspectType").textContent === "none" && d("inspector").textContent.includes("No item selected"), "AK Inspector neutral after reload (no persisted selection)");
+
+  // AL: Responsive geometry across all 9 required viewports + desktop preference preservation after narrow/mobile!
+  for (const [vw, vh] of [[1920,1080],[1536,864],[1440,900],[1366,768],[1280,720],[1024,768],[768,1024],[390,844],[360,800]]) {
+    dkFrame.width = vw;
+    dkFrame.height = vh;
+    await dSettle();
+    dockGeometryCheck(`AL ${vw}x${vh}`);
+  }
+  // Return to desktop 1440x900 -> custom desktop preferences MUST be preserved!
+  dkFrame.width = 1440;
+  dkFrame.height = 900;
+  await dSettle();
+  assert(d("selectionPanel").contains(d("dockPane-tasks")), "AL desktop Tasks Right survived mobile resize");
+  assert(d("webWorkbenchPanel").contains(d("dockPane-inspector")), "AL desktop Inspector Left survived mobile resize");
+  assert(Math.abs(dRect(d("webWorkbenchPanel")).width - savedLeftW) < 4, "AL desktop Left width survived mobile resize");
+
+  // Non-destructive Reset layout restores default panels while keeping shared context and agents!
+  d("resetDockLayoutBtn").click();
+  await dSettle();
+  assert(d("webWorkbenchPanel").contains(d("dockPane-tasks")) && dVis(d("dockPane-tasks")), "AK Reset layout restores Tasks Left");
+  assert(d("selectionPanel").hidden && d("operations").hidden, "AK Reset layout closes Right and Bottom");
+  assert(Math.abs(dRect(d("webWorkbenchPanel")).width - 344) < 3, "AK Reset layout restores default width");
+  d("wbTab-context").click();
+  assert(d("wbContextList").textContent.includes("Dock persistence note"), "AK Reset layout preserved shared context");
+
+  // Malformed layout preference recovery on real reload
+  dwin().localStorage.setItem("uao.public.workspace.layout.v1", "{corrupted-json!!!");
+  const prevDocCorrupt = ddoc();
+  const corruptReload = new Promise(r => dkFrame.addEventListener("load", r, { once: true }));
+  dwin().location.reload();
+  await corruptReload;
+  await wait(() => ddoc() !== prevDocCorrupt && d("dockPane-tasks"), "AK corrupt layout recovered");
+  await dSettle();
+  assert(d("webWorkbenchPanel").contains(d("dockPane-tasks")) && dVis(d("dockPane-tasks")), "AK corrupt layout fell back to default");
+  d("wbTab-context").click();
+  assert(d("wbContextList").textContent.includes("Dock persistence note"), "AK corrupt layout left workspace data untouched");
+
+  // AM: Stress test — rapid repeated moves, grouping, splitting, resizing, closing, reopening, reset, and graph verification
+  const auditBeforeStress = Number(d("footerAuditBtn").textContent.match(/(\d+)/)[1]);
+  const panelSequence = ["tasks", "agents", "context", "permissions", "efficiency", "activity", "summary"];
+  for (let round = 0; round < 3; round++) {
+    for (const pid of panelSequence) {
+      if (pid === "permissions") d("matrixTab").click();
+      else if (pid === "activity") d("activityToggle").click();
+      else if (pid === "summary") d("summaryToggle").click();
+      else d(`wbTab-${pid}`).click();
+    }
+    // Move panels around via panel menu
+    for (const zoneLabel of ["Move to Right", "Move to Bottom", "Move to Left"]) {
+      const mBtn = dAll(".dock-menu-btn").find(dVis);
+      if (mBtn) {
+        mBtn.click();
+        const item = [...d("dockPanelMenu").querySelectorAll("button")].find(b => b.textContent === zoneLabel);
+        if (item) item.click();
+        else ddoc().dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "Escape", bubbles: true }));
+      }
+    }
+    // Keyboard resize & reset
+    if (dVis(d("dockSplitterLeft"))) {
+      d("dockSplitterLeft").focus();
+      d("dockSplitterLeft").dispatchEvent(new (dwin().KeyboardEvent)("keydown", { key: "ArrowRight", bubbles: true }));
+    }
+    d("resetDockLayoutBtn").click();
+  }
+  await dSettle();
+  dockGeometryCheck("AM post-stress");
+  assert(dAll("#closePanel").length <= 1 && dAll("#closeInspector").length <= 1, "AM no duplicate close IDs");
+  assert(Number(d("footerAuditBtn").textContent.match(/(\d+)/)[1]) === auditBeforeStress, "AM zero audit growth after stress");
+  // Verify graph Fit & pan still work cleanly after stress
+  d("fitView").click();
+  await dSettle();
+  const gvFinal = dRect(d("graphView"));
+  const orchFinal = dRect(d("node-orchestrator").querySelector(".node-bg"));
+  assert(orchFinal.left >= gvFinal.left - 2 && orchFinal.right <= gvFinal.right + 2, "AM graph Fit operational post-stress");
+  dkFrame.remove();
 }
 
 const base = "/universal-agent-orchestrator/";
@@ -941,7 +1312,7 @@ try {
     once(browser, "exit").then(() => { throw Error("Browser exited early"); }),
   ]);
   if (result !== "ok") throw Error(result);
-  console.log("Browser integrity A-H, acceptance I-N, workspace O-Z and graph workspace AA-AG passed");
+  console.log("Browser integrity A-H, acceptance I-N, workspace O-Z, graph workspace AA-AG and dockable workspace AH-AM passed");
 } finally {
   server.close();
   server.closeAllConnections();

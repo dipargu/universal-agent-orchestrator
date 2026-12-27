@@ -693,6 +693,12 @@ export class GraphView {
       (ev) => {
         if (ev.button !== undefined && ev.button !== 0 && ev.button !== 1) return;
         if (this._dragState) return;
+        if (
+          this._doc?.body?.classList?.contains("dock-dragging") ||
+          this._doc?.body?.classList?.contains("dock-resizing")
+        ) {
+          return;
+        }
         if (isInteractiveChild(ev.target)) return;
         this._suppressBackgroundClick = false;
 
@@ -972,6 +978,12 @@ export class GraphView {
     nodeEl.addEventListener("pointerdown", (ev) => {
       if (ev.button !== undefined && ev.button !== 0) return;
       if (this._dragState) return;
+      if (
+        this._doc?.body?.classList?.contains("dock-dragging") ||
+        this._doc?.body?.classList?.contains("dock-resizing")
+      ) {
+        return;
+      }
       if (typeof ev.stopPropagation === "function") ev.stopPropagation();
       this._movedNode = null;
       const startWorld = this.clientToWorld(ev.clientX, ev.clientY);

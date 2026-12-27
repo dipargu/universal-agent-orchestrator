@@ -163,6 +163,7 @@ export class BrowserWorkbenchApp {
       encode: () => this._encode(),
       decode: raw => decodeWorkspace(raw, this._engineOptions),
       replace: candidate => this._replaceWorkspace(candidate),
+      resetLayout: () => this.resetPanelLayout(),
     });
     this._storage = new WorkspaceStorage(options.browser ?? this._doc.defaultView, reportStorage);
     const restored = this._storage.load(this._engineOptions);
@@ -186,9 +187,41 @@ export class BrowserWorkbenchApp {
     this._configureHeaderAndChrome();
     this._buildWorkbenchDeck();
     if (this._doc.defaultView) {
-      this._layout = mountWorkspaceLayout(this._doc, this._refs, this._wbTabBtns, this._guideToggleBtn, restore => {
-        this._dismissInspector(restore);
-      });
+      this._layout = mountWorkspaceLayout(
+        this._doc,
+        this._refs,
+        this._wbTabBtns,
+        this._guideToggleBtn,
+        restore => {
+          this._dismissInspector(restore);
+        },
+        {
+          storage: (options.browser ?? this._doc.defaultView)?.localStorage,
+          onWorkbenchPanelActivated: (panelId) => {
+            this._activeWorkbenchTab = panelId;
+            const snap = this._snap();
+            if (panelId === "efficiency") {
+              this._maybeMarkEfficiencyReviewed(snap);
+            }
+            this._renderWorkbench(snap);
+            this._renderGuide(snap);
+          },
+          onPermissionsVisible: () => {
+            if (this.matrixView) {
+              this.matrixView.render({
+                policyStore: this.policyStore,
+                snapshot: this._toViewSnapshot(this._snap()),
+              });
+            }
+          },
+          onLayoutReset: () => {
+            this._setFeedback(
+              "Panel layout reset to default. Agents, tasks, permissions, shared context, and graph positions were kept.",
+              "info"
+            );
+          },
+        }
+      );
     }
     this._initViews(options, initialSnap);
     this._bindControls();
@@ -1075,6 +1108,10 @@ export class BrowserWorkbenchApp {
     this.setNetworkTab("graph");
   }
 
+  resetPanelLayout() {
+    this._layout?.resetLayout();
+  }
+
   openAuditLog() {
     this._activeWorkbenchTab = "efficiency";
     this._effOpen.audit = true;
@@ -1186,12 +1223,24 @@ export class BrowserWorkbenchApp {
   }
 
   setNetworkTab(tab) {
-    this._layout?.showPanel(null);
     this._activeNetworkTab = tab === "matrix" ? "matrix" : "graph";
     const isGraph = this._activeNetworkTab === "graph";
+    if (this._layout) {
+      if (isGraph) {
+        this._layout.focusGraph();
+        this.graphView.refitLabels();
+      } else {
+        this._layout.showPanel("permissions");
+        this.matrixView.render({
+          policyStore: this.policyStore,
+          snapshot: this._toViewSnapshot(this._snap()),
+        });
+      }
+      this._layout.sync();
+      return;
+    }
     this._refs.graphViewEl.classList.toggle("hidden", !isGraph);
     this._refs.matrixViewEl.classList.toggle("hidden", isGraph);
-    this._layout?.sync();
     if (isGraph) this.graphView.refitLabels();
     else this._renderGraph(this._snap());
   }
@@ -1293,6 +1342,7 @@ export class BrowserWorkbenchApp {
     this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
+    this._layout?.hideInspector();
     this.setNetworkTab("graph");
     this._layout?.showPanel("agents");
     this._tour = { kind: "scratch", hidden: false, flags: {} };
@@ -1344,6 +1394,7 @@ export class BrowserWorkbenchApp {
     this._zoom = candidate?.zoom ?? 1;
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "tasks";
+    this._layout?.hideInspector();
     this.setNetworkTab("graph");
     this._layout?.showPanel("tasks");
     this._preferredAgent = null;
@@ -2418,6 +2469,7 @@ export class BrowserWorkbenchApp {
     this._syncZoomLabel();
     this._selection = { type: "none" };
     this._activeWorkbenchTab = "agents";
+    this._layout?.hideInspector();
     this.setNetworkTab("graph");
     this._layout?.showPanel("agents");
     this._tour = { kind: "example", hidden: false, flags: {} };
@@ -2518,13 +2570,15 @@ export class BrowserWorkbenchApp {
     }
     this._byId("webWorkbenchPanel").setAttribute("data-tab", this._activeWorkbenchTab);
     this._layout?.sync();
-    this._tasksPane.classList.toggle("hidden", this._activeWorkbenchTab !== "tasks");
-    this._agentsPane.classList.toggle("hidden", this._activeWorkbenchTab !== "agents");
-    this._contextPane.classList.toggle("hidden", this._activeWorkbenchTab !== "context");
-    this._efficiencyPane.classList.toggle(
-      "hidden",
-      this._activeWorkbenchTab !== "efficiency"
-    );
+    if (!this._layout) {
+      this._tasksPane.classList.toggle("hidden", this._activeWorkbenchTab !== "tasks");
+      this._agentsPane.classList.toggle("hidden", this._activeWorkbenchTab !== "agents");
+      this._contextPane.classList.toggle("hidden", this._activeWorkbenchTab !== "context");
+      this._efficiencyPane.classList.toggle(
+        "hidden",
+        this._activeWorkbenchTab !== "efficiency"
+      );
+    }
 
     const help = {
       tasks: "Output is simulated locally without a model. Running tasks execute now. Queued tasks wait for Run. Duplicate queues a copy with the same context version.",
@@ -2532,9 +2586,11 @@ export class BrowserWorkbenchApp {
       context: "Use in task selects the latest version for a new task. Editing creates a version and leaves earlier attachments unchanged.",
       efficiency: "Check matching tasks before running a copy. Recommendations never execute, cancel or merge tasks.",
     };
-    this._helpButton.setAttribute("aria-label", "Help for " + this._wbTabBtns[this._activeWorkbenchTab].textContent);
-    this._helpButton.setAttribute("data-help", help[this._activeWorkbenchTab]);
-    this._helpButton.setAttribute("aria-description", help[this._activeWorkbenchTab]);
+    if (!this._layout) {
+      this._helpButton.setAttribute("aria-label", "Help for " + this._wbTabBtns[this._activeWorkbenchTab].textContent);
+      this._helpButton.setAttribute("data-help", help[this._activeWorkbenchTab]);
+      this._helpButton.setAttribute("aria-description", help[this._activeWorkbenchTab]);
+    }
 
     this._refs.editConnectionsBtn.setAttribute("data-help", help.agents);
 
@@ -3157,7 +3213,7 @@ export class BrowserWorkbenchApp {
       pendingPairIds,
     });
 
-    if (this._activeNetworkTab === "matrix") {
+    if (this._activeNetworkTab === "matrix" || this._layout?.isPanelVisible("permissions")) {
       this.matrixView.render({
         policyStore: this.policyStore,
         snapshot: this._toViewSnapshot(snap),
@@ -3167,6 +3223,30 @@ export class BrowserWorkbenchApp {
   }
 
   _renderInspector(snap) {
+    if (this._selection.type === "none") {
+      const body = this._refs.inspectorBodyEl;
+      this._refs.inspectTypeEl.textContent = "none";
+      body.replaceChildren();
+      const empty = createEl(
+        this._doc,
+        "p",
+        "detail-desc",
+        "No item selected. Select an agent, connection, task, shared context entry, or activity event to inspect it here."
+      );
+      const editBtn = createEl(this._doc, "button", "", "Edit connections");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => this.openAddConnection(null));
+      const actions = createEl(this._doc, "div", "inspector-actions");
+      actions.appendChild(editBtn);
+      const note = createEl(
+        this._doc,
+        "p",
+        "permission-note",
+        "In-browser policy enforcement via PermissionEngine (client-side session model, not a host security boundary). Provider output is simulated."
+      );
+      body.append(empty, actions, note);
+      return;
+    }
     if (this._selection.type === "context") {
       const body = this._refs.inspectorBodyEl;
       const item = snap.contexts.find(c => c.current.id === this._selection.id);

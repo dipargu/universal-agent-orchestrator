@@ -27,6 +27,34 @@ import {
   zoomCameraAtPoint,
 } from "../src/graph-layout.js";
 import {
+  DOCK_LAYOUT_STORAGE_KEY,
+  DOCK_MAX_GROUPS_PER_ZONE,
+  DOCK_MIN_GRAPH_WIDTH,
+  DOCK_PANEL_IDS,
+  DOCK_ZONE_DEFAULTS,
+  DOCK_ZONE_LIMITS,
+  closeDockGroup,
+  closeDockPanel,
+  closeDockZone,
+  computeEffectiveZoneLayout,
+  createDefaultDockLayout,
+  decodeDockLayout,
+  encodeDockLayout,
+  findDockPanelLocation,
+  isDockPanelOpen,
+  loadDockLayout,
+  moveDockPanel,
+  normalizeDockLayout,
+  openDockPanel,
+  resetDockSplit,
+  resetDockZoneSize,
+  resizeDockSplit,
+  resizeDockZone,
+  saveDockLayout,
+  setDockActiveTab,
+} from "../src/dock-layout-model.js";
+import { resolveDockDropTarget } from "../src/dock-interactions.js";
+import {
   assembleDemoAssets,
   buildDemoAssets,
   normalizeLineEndings,
@@ -2883,6 +2911,401 @@ describe("UAO 0.9.1 — Graph camera, hierarchical layout, persistence, navigati
       app.autoArrangeLayout();
       assert.ok(app._nodePositions.orchestrator.x < app._nodePositions.design.x);
       assert.ok(app._nodePositions.frontend.x < app._nodePositions.backend.x);
+    } finally {
+      app.dispose();
+    }
+  });
+});
+
+describe("UAO 0.9.2 — Dockable & resizable workspace layout model, persistence & invariants", () => {
+  it("enforces default layout, unique panel membership, empty-group cleanup, and deterministic activeTab fallbacks", () => {
+    const def = createDefaultDockLayout();
+    assert.deepEqual(def.zones.left.groups[0].tabs, ["tasks"]);
+    assert.equal(def.zones.left.groups[0].activeTab, "tasks");
+    assert.equal(def.zones.right.groups.length, 0);
+    assert.equal(def.zones.bottom.groups.length, 0);
+    assert.equal(def.zones.left.size, DOCK_ZONE_DEFAULTS.left);
+
+    // Malformed state with duplicates, unknown panel IDs, empty groups, invalid activeTab, and extreme sizes.
+    const messy = normalizeDockLayout({
+      railCompact: true,
+      zones: {
+        left: {
+          size: -999,
+          groups: [
+            { tabs: [], activeTab: "tasks", ratio: 0 },
+            { tabs: ["tasks", "unknown_panel", "tasks", "agents"], activeTab: "bogus", ratio: -5 },
+            { tabs: ["agents", "context"], activeTab: "context", ratio: 0.5 },
+            { tabs: ["permissions"], activeTab: "permissions", ratio: 0.5 },
+            { tabs: ["efficiency"], activeTab: "efficiency", ratio: 0.5 },
+          ],
+        },
+        right: {
+          size: 99999,
+          groups: [{ tabs: ["tasks", "inspector"], activeTab: "tasks", ratio: NaN }],
+        },
+        bottom: {
+          size: NaN,
+          groups: [{ tabs: ["activity", "summary"], activeTab: "summary", ratio: 1 }],
+        },
+      },
+    });
+
+    // Every panel appears at most once across all zones.
+    const seen = [];
+    for (const z of ["left", "right", "bottom"]) {
+      assert.ok(messy.zones[z].groups.length <= DOCK_MAX_GROUPS_PER_ZONE);
+      for (const g of messy.zones[z].groups) {
+        assert.ok(g.tabs.length > 0, "Empty groups must be removed");
+        assert.ok(g.tabs.includes(g.activeTab), "activeTab must exist in group tabs");
+        for (const t of g.tabs) {
+          assert.ok(DOCK_PANEL_IDS.includes(t), "Unknown panel IDs must be stripped");
+          assert.ok(!seen.includes(t), `Duplicate panel "${t}" must not exist`);
+          seen.push(t);
+        }
+      }
+    }
+    assert.equal(messy.zones.left.size, DOCK_ZONE_LIMITS.left.min);
+    assert.equal(messy.zones.right.size, DOCK_ZONE_LIMITS.right.max);
+    assert.equal(messy.zones.bottom.size, DOCK_ZONE_DEFAULTS.bottom);
+    assert.equal(messy.zones.left.groups[0].activeTab, "tasks");
+    // Right lost duplicate "tasks", so activeTab falls back deterministically to "inspector".
+    assert.deepEqual(messy.zones.right.groups[0].tabs, ["inspector"]);
+    assert.equal(messy.zones.right.groups[0].activeTab, "inspector");
+  });
+
+  it("supports all required docking moves, tab grouping, reordering, splitting, closing, and preferred-location reopening", () => {
+    let state = createDefaultDockLayout();
+
+    // Config 1: Tasks & Agents grouped on Left, Inspector on Right, Activity at Bottom.
+    state = openDockPanel(state, "agents");
+    state = openDockPanel(state, "inspector");
+    state = openDockPanel(state, "activity");
+    assert.deepEqual(state.zones.left.groups[0].tabs, ["tasks", "agents"]);
+    assert.equal(state.zones.left.groups[0].activeTab, "agents");
+    assert.deepEqual(state.zones.right.groups[0].tabs, ["inspector"]);
+    assert.deepEqual(state.zones.bottom.groups[0].tabs, ["activity"]);
+
+    // Repeated open never duplicates a panel.
+    state = openDockPanel(state, "tasks");
+    assert.deepEqual(state.zones.left.groups[0].tabs, ["tasks", "agents"]);
+    assert.equal(state.zones.left.groups[0].activeTab, "tasks");
+
+    // Reorder tabs within the same group (forward & backward).
+    state = moveDockPanel(state, "tasks", { kind: "tab", zone: "left", groupIndex: 0, insertIndex: 2 });
+    assert.deepEqual(state.zones.left.groups[0].tabs, ["agents", "tasks"]);
+    state = moveDockPanel(state, "tasks", { kind: "tab", zone: "left", groupIndex: 0, insertIndex: 0 });
+    assert.deepEqual(state.zones.left.groups[0].tabs, ["tasks", "agents"]);
+
+    // Config 2: Tasks above Agents on Left (simultaneous vertical split) + Inspector on Right.
+    state = moveDockPanel(state, "agents", { kind: "split", zone: "left", groupIndex: 0, position: "after" });
+    assert.equal(state.zones.left.groups.length, 2);
+    assert.deepEqual(state.zones.left.groups[0].tabs, ["tasks"]);
+    assert.deepEqual(state.zones.left.groups[1].tabs, ["agents"]);
+    assert.ok(Math.abs(state.zones.left.groups[0].ratio + state.zones.left.groups[1].ratio - 1) < 0.01);
+
+    // Config 3: Shared Context and Efficiency grouped on Right.
+    state = moveDockPanel(state, "context", { kind: "zone", zone: "right" });
+    state = moveDockPanel(state, "efficiency", { kind: "tab", zone: "right", groupIndex: 0 });
+    assert.ok(state.zones.right.groups[0].tabs.includes("context"));
+    assert.ok(state.zones.right.groups[0].tabs.includes("efficiency"));
+
+    // Config 4: Activity and Run Summary side by side at Bottom.
+    state = openDockPanel(state, "summary");
+    state = moveDockPanel(state, "summary", { kind: "split", zone: "bottom", groupIndex: 0, position: "after" });
+    assert.equal(state.zones.bottom.groups.length, 2);
+    assert.deepEqual(state.zones.bottom.groups[0].tabs, ["activity"]);
+    assert.deepEqual(state.zones.bottom.groups[1].tabs, ["summary"]);
+
+    // Config 5: Tasks moved to Right, Inspector moved to Left.
+    state = moveDockPanel(state, "tasks", { kind: "zone", zone: "right" });
+    state = moveDockPanel(state, "inspector", { kind: "zone", zone: "left" });
+    assert.equal(findDockPanelLocation(state, "tasks")?.zone, "right");
+    assert.equal(findDockPanelLocation(state, "inspector")?.zone, "left");
+
+    // Closing Tasks and reopening retains its remembered Right location!
+    state = closeDockPanel(state, "tasks");
+    assert.equal(isDockPanelOpen(state, "tasks"), false);
+    assert.equal(state.panelPrefs.tasks.zone, "right");
+    state = openDockPanel(state, "tasks");
+    assert.equal(findDockPanelLocation(state, "tasks")?.zone, "right");
+
+    // Moving the last panel out of a group removes the empty group cleanly.
+    const soloBottomBefore = state.zones.bottom.groups.length;
+    state = moveDockPanel(state, "summary", { kind: "zone", zone: "left" });
+    assert.equal(state.zones.bottom.groups.length, soloBottomBefore - 1);
+
+    // Closing an entire zone collapses it while retaining panel preferences.
+    state = closeDockZone(state, "bottom");
+    assert.equal(state.zones.bottom.groups.length, 0);
+    assert.equal(state.panelPrefs.activity.zone, "bottom");
+    state = openDockPanel(state, "activity");
+    assert.equal(findDockPanelLocation(state, "activity")?.zone, "bottom");
+
+    // Closing a group preserves activeTab fallback and cleans up.
+    state = closeDockGroup(state, "left", 0);
+    assert.ok(state.zones.left.groups.every((g) => g.tabs.length > 0));
+  });
+
+  it("clamps zone sizes, split ratios, and responsive viewport projections without mutating preferred desktop sizes", () => {
+    let state = createDefaultDockLayout();
+    state = openDockPanel(state, "inspector");
+    state = openDockPanel(state, "activity");
+    state = resizeDockZone(state, "left", 520);
+    state = resizeDockZone(state, "right", 480);
+    state = resizeDockZone(state, "bottom", 340);
+    assert.equal(state.zones.left.size, 520);
+    assert.equal(state.zones.right.size, 480);
+    assert.equal(state.zones.bottom.size, 340);
+
+    // Extreme values clamp safely.
+    assert.equal(resizeDockZone(state, "left", -100).zones.left.size, DOCK_ZONE_LIMITS.left.min);
+    assert.equal(resizeDockZone(state, "left", 5000).zones.left.size, DOCK_ZONE_LIMITS.left.max);
+    assert.equal(resetDockZoneSize(state, "left").zones.left.size, DOCK_ZONE_DEFAULTS.left);
+
+    // Split ratio clamping & reset.
+    state = openDockPanel(state, "agents");
+    state = moveDockPanel(state, "agents", { kind: "split", zone: "left", groupIndex: 0, position: "after" });
+    const resizedSplit = resizeDockSplit(state, "left", 0, 0.99);
+    assert.ok(resizedSplit.zones.left.groups[1].ratio >= 0.17);
+    const equalized = resetDockSplit(resizedSplit, "left", 0);
+    assert.ok(Math.abs(equalized.zones.left.groups[0].ratio - 0.5) < 0.01);
+
+    // Wide desktop: both side zones visible with preferred sizes.
+    const wide = computeEffectiveZoneLayout(state, { viewportWidth: 1920, mainHeight: 960, railWidth: 156 });
+    assert.equal(wide.mode, "desktop");
+    assert.equal(wide.showLeft, true);
+    assert.equal(wide.showRight, true);
+    assert.equal(wide.leftWidth, 520);
+    assert.equal(wide.rightWidth, 480);
+
+    // Mid desktop (1280px): scales side widths down proportionally so graph keeps >= DOCK_MIN_GRAPH_WIDTH.
+    const mid = computeEffectiveZoneLayout(state, { viewportWidth: 1280, mainHeight: 640, railWidth: 156 });
+    assert.equal(mid.mode, "desktop");
+    const remainingGraphW = 1280 - 156 - mid.leftWidth - mid.rightWidth - 12;
+    assert.ok(remainingGraphW >= DOCK_MIN_GRAPH_WIDTH, `Graph width must stay >= ${DOCK_MIN_GRAPH_WIDTH}, got ${remainingGraphW}`);
+
+    // Compact desktop (860px): shows only lastActiveSideZone alongside Graph.
+    const compact = computeEffectiveZoneLayout(state, {
+      viewportWidth: 860,
+      mainHeight: 600,
+      railWidth: 76,
+      lastActiveSideZone: "right",
+    });
+    assert.equal(compact.mode, "compact-desktop");
+    assert.equal(compact.showLeft, false);
+    assert.equal(compact.showRight, true);
+
+    // Mobile (390px): enters mobile single-view mode without mutating preferred desktop sizes!
+    const mobile = computeEffectiveZoneLayout(state, { viewportWidth: 390, mainHeight: 740, railWidth: 0 });
+    assert.equal(mobile.mode, "mobile");
+    assert.equal(state.zones.left.size, 520, "Preferred left desktop width must survive mobile resize");
+    assert.equal(state.zones.right.size, 480, "Preferred right desktop width must survive mobile resize");
+    assert.equal(state.zones.bottom.size, 340, "Preferred bottom desktop height must survive mobile resize");
+  });
+
+  it("persists validated layout preferences separately from uao-workspace and recovers cleanly from corruption or storage errors", () => {
+    const storage = new MemoryStorage();
+    let custom = createDefaultDockLayout();
+    custom = moveDockPanel(custom, "tasks", { kind: "zone", zone: "right" });
+    custom = openDockPanel(custom, "activity");
+    custom = resizeDockZone(custom, "right", 412);
+
+    assert.equal(saveDockLayout(storage, custom), true);
+    const raw = storage.getItem(DOCK_LAYOUT_STORAGE_KEY);
+    assert.ok(raw && raw.includes('"format":"uao-layout"'));
+    // Must never store workspace document key or transient data.
+    assert.equal(storage.getItem("uao.public.workspace"), null);
+
+    const restored = loadDockLayout(storage);
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restored, true);
+    assert.equal(findDockPanelLocation(restored.layout, "tasks")?.zone, "right");
+    assert.equal(restored.layout.zones.right.size, 412);
+    assert.equal(findDockPanelLocation(restored.layout, "activity")?.zone, "bottom");
+
+    // Malformed payloads must safely fall back to default layout.
+    for (const bad of [
+      "",
+      "{not valid json",
+      JSON.stringify([]),
+      JSON.stringify({ format: "uao-layout", version: 99, zones: {} }),
+      JSON.stringify({ format: "wrong", version: 1, zones: {} }),
+      JSON.stringify({ format: "uao-layout", version: 1, zones: {}, tasks: ["secret"] }),
+      JSON.stringify({ format: "uao-layout", version: 1, zones: { left: "broken" } }),
+      "x".repeat(20 * 1024),
+    ]) {
+      const dec = decodeDockLayout(bad);
+      assert.equal(dec.ok, false);
+      assert.deepEqual(dec.layout.zones.left.groups[0].tabs, ["tasks"]);
+    }
+
+    // Throwing storage (disabled / quota exceeded) never crashes.
+    const failingStorage = {
+      getItem() {
+        throw new Error("SecurityError");
+      },
+      setItem() {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    const loadedFail = loadDockLayout(failingStorage);
+    assert.equal(loadedFail.ok, false);
+    assert.deepEqual(loadedFail.layout.zones.left.groups[0].tabs, ["tasks"]);
+    assert.equal(saveDockLayout(failingStorage, custom), false);
+    assert.equal(encodeDockLayout(setDockActiveTab(custom, "right", 0, "tasks")).includes('"version":1'), true);
+  });
+
+  it("resolves drop targets accurately for tab insertion, splits, empty edges, and rejects graph center / self drops", () => {
+    const state = openDockPanel(createDefaultDockLayout(), "agents");
+    // Mock live group geometry for left zone (x: 156..496, y: 50..650).
+    const makeRect = (left, top, width, height) => ({
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+    });
+    const fakeLeftGroup = {
+      getBoundingClientRect: () => makeRect(156, 50, 340, 600),
+      querySelector(sel) {
+        if (sel === ".dock-group-head") return { getBoundingClientRect: () => makeRect(156, 50, 340, 38) };
+        if (sel === ".dock-group-body") return { getBoundingClientRect: () => makeRect(156, 88, 340, 562) };
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === ".dock-tab-item") {
+          return [
+            { getBoundingClientRect: () => makeRect(160, 50, 110, 38) },
+            { getBoundingClientRect: () => makeRect(272, 50, 110, 38) },
+          ];
+        }
+        return [];
+      },
+    };
+    const zoneEls = {
+      left: { hidden: false, querySelectorAll: () => [fakeLeftGroup] },
+      right: { hidden: true, querySelectorAll: () => [] },
+      bottom: { hidden: true, querySelectorAll: () => [] },
+    };
+    const workspaceRect = makeRect(0, 50, 1440, 600);
+    const canvasRect = makeRect(502, 50, 938, 600);
+
+    // 1. Center of graph canvas -> rejected (null; no floating panels, cannot replace graph).
+    const graphCenter = resolveDockDropTarget({
+      clientX: 950,
+      clientY: 320,
+      panelId: "agents",
+      state,
+      workspaceRect,
+      canvasRect,
+      zoneEls,
+    });
+    assert.equal(graphCenter, null);
+
+    // 2. Right edge of canvas (empty right zone) -> Dock right!
+    const rightEdge = resolveDockDropTarget({
+      clientX: 1410,
+      clientY: 320,
+      panelId: "agents",
+      state,
+      workspaceRect,
+      canvasRect,
+      zoneEls,
+    });
+    assert.equal(rightEdge?.kind, "zone");
+    assert.equal(rightEdge?.zone, "right");
+
+    // 3. Bottom edge of canvas (empty bottom zone) -> Dock bottom!
+    const bottomEdge = resolveDockDropTarget({
+      clientX: 950,
+      clientY: 630,
+      panelId: "agents",
+      state,
+      workspaceRect,
+      canvasRect,
+      zoneEls,
+    });
+    assert.equal(bottomEdge?.kind, "zone");
+    assert.equal(bottomEdge?.zone, "bottom");
+
+    // 4. Bottom 28% of left group body -> Split below!
+    const splitBelow = resolveDockDropTarget({
+      clientX: 300,
+      clientY: 610,
+      panelId: "agents",
+      state,
+      workspaceRect,
+      canvasRect,
+      zoneEls,
+    });
+    assert.equal(splitBelow?.kind, "split");
+    assert.equal(splitBelow?.zone, "left");
+    assert.equal(splitBelow?.position, "after");
+
+    // 5. Left edge of tab bar -> Reorder tab to index 0!
+    const reorder = resolveDockDropTarget({
+      clientX: 170,
+      clientY: 65,
+      panelId: "agents",
+      state,
+      workspaceRect,
+      canvasRect,
+      zoneEls,
+    });
+    assert.equal(reorder?.kind, "tab");
+    assert.equal(reorder?.insertIndex, 0);
+
+    // 6. Outside workspace -> rejected (null).
+    const outside = resolveDockDropTarget({
+      clientX: 500,
+      clientY: 10,
+      panelId: "agents",
+      state,
+      workspaceRect,
+      canvasRect,
+      zoneEls,
+    });
+    assert.equal(outside, null);
+  });
+
+  it("keeps domain state, agent coordinates, portable uao-workspace v1, and audit log completely invariant under layout preference writes", () => {
+    const storage = new MemoryStorage();
+    const host = {
+      localStorage: storage,
+      navigator: { locks: { request: async (_, write) => write() } },
+      crypto: globalThis.crypto,
+    };
+    const app = new BrowserWorkbenchApp({ root: createDashboardDocument(), browser: host, providerDelayMs: 0, reducedMotion: () => true });
+    try {
+      app._nodePositions.design = { x: -240, y: -110 };
+      app._save();
+      const wsBefore = storage.getItem("uao.public.workspace");
+      const auditBefore = app._snap().auditSnapshot.totalRecorded;
+      const routesBefore = [...app.policyStore.exportRoutes()].sort();
+
+      // Write layout preferences to separate storage key.
+      let layout = createDefaultDockLayout();
+      layout = moveDockPanel(layout, "tasks", { kind: "zone", zone: "right" });
+      layout = resizeDockZone(layout, "right", 420);
+      saveDockLayout(storage, layout);
+
+      // Workspace document, agent positions, permissions, and audit log must be untouched.
+      assert.equal(storage.getItem("uao.public.workspace"), wsBefore);
+      assert.deepEqual(app._nodePositions.design, { x: -240, y: -110 });
+      assert.equal(app._snap().auditSnapshot.totalRecorded, auditBefore);
+      assert.deepEqual([...app.policyStore.exportRoutes()].sort(), routesBefore);
+
+      // Portable export remains strictly valid uao-workspace v1 without layout preference keys.
+      const exported = app._encode();
+      const parsed = JSON.parse(exported);
+      assert.equal(parsed.format, "uao-workspace");
+      assert.equal(parsed.version, 1);
+      assert.equal("panelPrefs" in parsed, false);
+      assert.equal("zones" in parsed, false);
+      const decoded = decodeWorkspace(exported);
+      assert.deepEqual(decoded.positions.design, { x: -240, y: -110 });
     } finally {
       app.dispose();
     }

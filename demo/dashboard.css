@@ -2248,7 +2248,7 @@ html:has(.web) { overflow: visible; }
 .web .mode-pill { color: var(--warn); margin-right: 4px; }
 .web main {
   display: grid;
-  grid-template-rows: auto auto minmax(220px, 1fr) auto auto;
+  grid-template-rows: auto auto minmax(220px, 1fr) auto auto auto;
   grid-template-columns: minmax(0, 1fr);
   width: 100%;
   max-width: none;
@@ -2261,7 +2261,9 @@ html:has(.web) { overflow: visible; }
   display: flex;
   align-items: stretch;
   min-height: 0;
+  min-width: 0;
   gap: 0;
+  overflow: hidden;
 }
 .web .panel {
   margin: 0;
@@ -2309,14 +2311,435 @@ html:has(.web) { overflow: visible; }
 .rail.compact { flex-basis: 60px; }
 .rail.compact button { justify-content: center; }
 .rail.compact span { display: none; }
-.web .workbench-panel, .web .inspector {
+.web .dock-zone {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--panel);
+}
+.web .dock-zone-left,
+.web .dock-zone-right {
+  flex: 0 0 auto;
+  flex-direction: column;
+}
+.web .dock-zone-bottom {
+  grid-row: 5;
+  margin: 0;
+  flex-direction: row;
+  border-top: 1px solid var(--line);
+}
+.web .dock-group {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--panel);
 }
-.web .workbench-panel { flex: 0 0 var(--sidebar); border-right: 1px solid var(--line); }
-.web .inspector { flex: 0 0 var(--inspector); border-left: 1px solid var(--line); }
-.web .workbench-body, .web .inspector-body { overflow: auto; padding: 16px; }
+.web .dock-group-head {
+  min-height: 38px;
+  padding: 0 6px 0 4px;
+  gap: 4px;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  cursor: grab;
+}
+.web .dock-tablist {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.web .dock-tablist::-webkit-scrollbar {
+  display: none;
+}
+.web .dock-tab-item {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 176px;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  transition: background-color var(--motion) ease, border-color var(--motion) ease;
+}
+.web .dock-tab-item:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+.web .dock-tab-item.is-active {
+  background: var(--panel);
+  border-bottom-color: var(--accent);
+}
+.web .dock-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px 4px 4px 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: grab;
+}
+.web .dock-tab-btn:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+.web .dock-tab-item.is-active .dock-tab-btn {
+  color: var(--text);
+  font-weight: 600;
+}
+.web .dock-tab-btn svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.web .dock-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.web .dock-grip {
+  flex: none;
+  width: 4px;
+  height: 12px;
+  background-image: radial-gradient(circle, currentColor 1px, transparent 1px);
+  background-size: 4px 4px;
+  opacity: 0.34;
+  transition: opacity var(--motion) ease;
+}
+.web .dock-tab-item:hover .dock-grip,
+.web .dock-tab-btn:focus-visible .dock-grip {
+  opacity: 0.85;
+}
+.web .dock-tab-close {
+  flex: none;
+  min-width: 22px;
+  min-height: 22px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin-right: 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.web .dock-tab-close:hover:not(:disabled) {
+  background: var(--raised);
+  color: var(--text);
+}
+.web .dock-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 4px 0;
+}
+.web .dock-menu-btn {
+  min-width: 26px;
+  min-height: 26px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.web .dock-menu-btn:hover:not(:disabled),
+.web .dock-menu-btn[aria-expanded="true"] {
+  background: var(--raised);
+  border-color: var(--line);
+  color: var(--text);
+}
+.web .dock-group-close {
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+.web .dock-group-actions .context-help {
+  min-width: 26px;
+  min-height: 26px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.web .dock-group-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.web .dock-panel-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.web .dock-panel-pane.workbench-body {
+  padding: 14px;
+}
+.web .dock-panel-pane.dock-pane-inspector,
+.web .dock-panel-pane.dock-pane-activity {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.web .dock-pane-inspector .inspector-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px;
+}
+.web .dock-pane-activity .event-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.web .dock-pane-summary .summary-body {
+  padding: 10px 14px 14px;
+}
+.web .dock-pane-permissions .matrix {
+  min-height: 0;
+  padding: 12px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.web .dock-pane-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--graph-bg);
+  flex: none;
+  flex-wrap: wrap;
+}
+.web .dock-activity-subbar .activity-head-right {
+  width: 100%;
+  justify-content: space-between;
+}
+
+/* Splitters */
+.web .dock-splitter {
+  flex: 0 0 6px;
+  position: relative;
+  background: var(--bg);
+  touch-action: none;
+  z-index: 2;
+}
+.web .dock-splitter::after {
+  content: "";
+  position: absolute;
+  background: var(--line);
+  transition: background-color var(--motion) ease;
+}
+.web .dock-splitter-vertical {
+  width: 6px;
+  cursor: col-resize;
+}
+.web .dock-splitter-vertical::after {
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+}
+.web .dock-splitter-horizontal {
+  height: 6px;
+  cursor: row-resize;
+}
+.web .dock-splitter-horizontal::after {
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 2px;
+}
+.web #dockSplitterBottom {
+  grid-row: 4;
+}
+.web .dock-splitter:hover::after,
+.web .dock-splitter:focus-visible::after,
+.web .dock-splitter.is-active::after {
+  background: var(--accent);
+}
+.web .dock-splitter:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* Active drag and resize states */
+.web.dock-dragging,
+.web.dock-resizing {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.web.dock-dragging #graphView,
+.web.dock-resizing #graphView {
+  pointer-events: none;
+}
+.web.dock-dragging .dock-tab-btn,
+.web.dock-dragging .dock-group-head {
+  cursor: grabbing;
+}
+.web .dock-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 40;
+  pointer-events: none;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  background: var(--raised);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  max-width: 240px;
+}
+.web .dock-drag-ghost-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.web .dock-drop-preview {
+  position: fixed;
+  z-index: 30;
+  pointer-events: none;
+  background: rgba(180, 215, 148, 0.14);
+  border: 2px dashed var(--accent);
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.web .dock-drop-preview-label {
+  background: var(--bg);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.web .dock-tab-insert-line {
+  position: fixed;
+  z-index: 35;
+  pointer-events: none;
+  background: var(--accent);
+  border-radius: 2px;
+}
+.web .dock-edge-hint {
+  position: fixed;
+  z-index: 25;
+  pointer-events: none;
+  width: 40px;
+  border: 1px dashed #637357;
+  background: rgba(180, 215, 148, 0.06);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+}
+.web .dock-edge-hint-left,
+.web .dock-edge-hint-right {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+}
+.web .dock-edge-hint-bottom {
+  width: auto;
+  height: 34px;
+}
+.web .dock-edge-hint.is-hot {
+  border-style: solid;
+  border-color: var(--accent);
+  background: rgba(180, 215, 148, 0.16);
+  color: var(--accent);
+}
+
+/* Non-drag accessible panel actions menu */
+.web .dock-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 196px;
+  max-width: min(260px, calc(100vw - 16px));
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.web .dock-menu-item {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.web .dock-menu-item:hover:not(:disabled),
+.web .dock-menu-item:focus-visible {
+  background: var(--raised);
+  color: var(--accent);
+}
+.web .dock-menu-sep {
+  height: 1px;
+  background: var(--line);
+  margin: 3px 4px;
+}
 .web .context-help { justify-self: start; }
 .web .workbench-pane { gap: 16px; }
 .web .workbench-card, .web .local-task-row {
@@ -2476,14 +2899,13 @@ html:has(.web) { overflow: visible; }
 .guide-milestones { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 4px 20px; }
 .guide-more[open] { flex-basis: 100%; }
 .guide-hint { grid-column: 1 / -1; color: var(--secondary); }
-.web .bottom { grid-row: 4; margin: 0; display: block; border-top: 1px solid var(--line); }
-.web .bottom .panel { height: clamp(140px, 28dvh, 360px); }
+.web .bottom { grid-row: 5; margin: 0; border-top: 1px solid var(--line); }
 .web .activity-filters { flex-wrap: wrap; }
 .web .event-row { white-space: normal; }
 .web .activity-filters button { padding: 4px 8px; }
 .web .workbench-card-head > .task-status-badge { white-space: normal; }
 .web footer {
-  grid-row: 5;
+  grid-row: 6;
   padding: 6px 12px;
   align-items: center;
   flex-direction: row;
@@ -2563,9 +2985,8 @@ html:has(.web) { overflow: visible; }
 }
 .web #footerStatus { display: none; }
 
-/* At intermediate widths, the inspector takes the place of the editor. */
+/* Intermediate widths compact the rail; container-aware zone constraints handle side zones. */
 @media (max-width: 1239px) {
-  .web .workspace:has(.inspector:not([hidden])) .workbench-panel { display: none; }
   .web .rail { flex-basis: 76px; padding: 4px; }
   .web .rail button { justify-content: center; flex-direction: column; min-height: 56px; padding: 4px; gap: 4px; }
   .web .rail button span { display: block; font-size: 11px; }
@@ -2579,18 +3000,27 @@ html:has(.web) { overflow: visible; }
 }
 @media (max-width: 800px) {
   .web .workspace { display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
-  .web .workspace:has(.inspector:not([hidden]), .workbench-panel:not([hidden])) .network-panel { display: none; }
+  .web.dock-mode-mobile.dock-mobile-panel-open .network-panel { display: none; }
+  .web.dock-mode-mobile .dock-zone-left,
+  .web.dock-mode-mobile .dock-zone-right { width: 100% !important; flex: 1 1 auto; border: 0; }
+  .web.dock-mode-mobile .dock-group { flex: 1 1 100% !important; }
+  .web.dock-mode-mobile .dock-reset-btn { display: none; }
+  .web.dock-mode-mobile .dock-tab-btn,
+  .web.dock-mode-mobile .dock-group-head { cursor: default; }
+  .web.dock-mode-mobile .dock-grip { display: none; }
   .web .rail { display: flex; padding: 4px; border: 0; border-bottom: 1px solid var(--line); }
   .web .rail button { min-height: 44px; gap: 2px; }
   .web .rail button span { display: block; font-size: 12px; }
-  .web .workbench-panel, .web .inspector { border: 0; }
-  .web .workbench-body, .web .inspector-body { padding: 12px 16px; }
+  .web .dock-panel-pane.workbench-body, .web .dock-pane-inspector .inspector-body { padding: 12px 16px; }
   .web .guide, .web .workbench-feedback { padding: 8px 12px; }
   .web .guide { max-height: 26dvh; }
   .web .guide-text { gap: 2px; }
   .web .guide-head .guide-actions { flex-basis: auto; }
   .web .guide-detail > strong { flex-basis: 100%; }
   .web button, .web .zoom-group button, .web .orientation-group button { min-height: 40px; }
+  .web .dock-tab-btn { min-height: 38px; }
+  .web .dock-tab-close { min-width: 28px; min-height: 28px; width: 28px; height: 28px; }
+  .web .dock-group-actions button { min-height: 32px; }
   .web .dock .dock-tab { min-height: 36px; padding: 5px 10px; }
   .web .footer-audit-btn { min-height: 34px; padding: 4px 8px; }
   .web .topbar, .web footer { padding: 4px 8px; }
@@ -2627,7 +3057,6 @@ html:has(.web) { overflow: visible; }
 @media (max-height: 640px) {
   .web .guide { max-height: max(148px, 21dvh); }
   .web .workbench-feedback { max-height: max(104px, 16dvh); }
-  .web .bottom .panel { height: 24dvh; }
   .web .legend { display: none; }
-  .web main { grid-template-rows: max-content max-content minmax(320px, 1fr) max-content max-content; }
+  .web main { grid-template-rows: max-content max-content minmax(240px, 1fr) max-content max-content max-content; }
 }

@@ -60,6 +60,8 @@ const MODULE_ORDER = [
   "workspace-file.js",
   "workspace-storage.js",
   "workspace-menu.js",
+  "dock-layout-model.js",
+  "dock-interactions.js",
   "workspace-layout.js",
   "web-workbench.js",
   "main.js",

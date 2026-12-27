@@ -6,7 +6,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual** — Hito `0.9.1` de la Edición Web Pública. Pasaron 258 pruebas del núcleo y 60 del dashboard (318 en total), más la aceptación en Chromium A–AG (`320–1920` px CSS, resaltado semántico, recarga real y zoom nativo `100%–200%`) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
+> **Estado actual** — Hito `0.9.2` de la Edición Web Pública (espacio de trabajo acoplable y redimensionable). Pasaron 258 pruebas del núcleo y 66 del dashboard (324 en total), más la aceptación en Chromium A–AM (`320–1920` px CSS, acoplamiento por arrastre y menú accesible, divisiones, redimensionado, recarga real y zoom `100%–200%`) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
 > **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €; publicación en GitHub Pages pendiente de despliegue en la URL prevista `https://dipargu.github.io/universal-agent-orchestrator/`).
 
 ---
@@ -26,7 +26,7 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta 0.9.1)
+### Implementado y probado hoy (hasta 0.9.2)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
@@ -78,7 +78,7 @@ Consulta el [formato JSON y sus límites](docs/ARCHITECTURE.md#formato-uao-works
 | **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
 | **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
 | **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 – 0.9.0** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad, rediseño centrado en el grafo, integridad web y flujo guiado progresivo | **Implementada** (pendientes validación con personas, licencia y publicación autorizada en Pages) |
+| **0.8.0 – 0.9.2** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad, grafo extensible jerárquico con resaltado semántico (`0.9.1`) y espacio de trabajo acoplable y redimensionable con pestañas, divisiones y persistencia de disposición (`0.9.2`) | **Implementada** (pendientes validación con personas, licencia y publicación autorizada en Pages) |
 | **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
 | **0.9** | Estabilización y preparación del lanzamiento | Planificada |
 | **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |
@@ -157,7 +157,7 @@ npm run typecheck                             # verificación estricta de tipos 
 npm test                                      # compila pruebas a dist-test/ y ejecuta node --test
 npm run control-center                        # inicia el Control Center local en loopback (modo LOCAL; LIVE deshabilitado por defecto)
 node dashboard/scripts/build-demo.mjs         # genera dashboard/src/uao-browser-core.js y demo/ de forma determinista (LF)
-node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (52 pruebas)
+node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (66 pruebas)
 node dashboard/tests/browser-integrity.mjs chromium # o ruta al ejecutable de Chrome, sin instalar dependencias
 ```
 
@@ -171,7 +171,7 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo   # abrir http://12
 
 También puede abrirse directamente `demo/index.html` en un navegador moderno (`file://`) sin instalar Node.js ni iniciar servidor.
 
-**Graph** abre el lienzo completo. Selecciona un agente o una ruta para inspeccionarlos. Mantén **Shift** al arrastrar para alinear los nodos y pulsa el porcentaje del zoom para ajustar la vista. **Close** o **Escape** cierran el inspector. **Activity** y **Run summary** alternan el panel inferior.
+**Graph** y el espacio acoplable (`0.9.2`) mantienen el lienzo extensible en el centro. Arrastra pestañas o cabeceras para mover **Tasks**, **Agents**, **Shared context**, **Permissions**, **Efficiency**, **Inspector**, **Activity** o **Run summary** entre las zonas **Left**, **Right** y **Bottom**, agruparlos en pestañas o dividirlos en paralelo (apilados en los laterales o lado a lado abajo), o usa el menú `⋯` de cada panel como alternativa accesible sin arrastre. Los divisores admiten arrastre, teclado y doble clic para restablecer el tamaño. Las preferencias de disposición se guardan aparte (`uao.public.workspace.layout.v1`) sin alterar el documento `uao-workspace.json`, y **Reset layout** recupera la distribución inicial conservando agentes, tareas, contexto, permisos y posiciones del grafo.
 
 **View result** muestra la salida simulada. **Copy result** la copia bajo petición o permite seleccionarla manualmente si falla el portapapeles. Las tareas y sus resultados duran la sesión actual.
 
@@ -201,7 +201,7 @@ universal-agent-orchestrator/
 │   └── index.ts        # Punto de entrada público
 ├── scripts/            # Arranque local del Control Center y smoke script opt-in de Antigravity ACP
 ├── tests/              # Pruebas del núcleo, edición web, ACP, puente WSL y Control Center con node:test
-├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 52 pruebas)
+├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 66 pruebas)
 ├── demo/               # Edición web pública estática autónoma generada en LF (file:// y GitHub Pages)
 ├── tools/
 │   └── dev-runner/  # Herramienta interna temporalmente aparcada (fuera del núcleo)
@@ -223,7 +223,7 @@ universal-agent-orchestrator/
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
 - [`docs/DASHBOARD.md`](docs/DASHBOARD.md): documentación del dashboard y de la edición web pública.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-045).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-047).
 - [`docs/BACKLOG.md`](docs/BACKLOG.md): ideas futuras sin compromiso de MVP.
 - [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 
