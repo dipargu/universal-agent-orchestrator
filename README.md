@@ -22,7 +22,7 @@
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript Strict" />
     <img src="https://img.shields.io/badge/Runtime_Deps-0-black?style=for-the-badge" alt="Zero Runtime Dependencies" />
-    <img src="https://img.shields.io/badge/Tests-324_Passing-brightgreen?style=for-the-badge" alt="324 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-328_Passing-brightgreen?style=for-the-badge" alt="328 Tests Passing" />
       <img src="https://img.shields.io/badge/License-TBD-lightgrey?style=for-the-badge" alt="License TBD" />
 </p>
 
@@ -61,7 +61,7 @@
 - **Two runtimes, one core** — try the static Public Web Edition in your browser or run the Local Control Center via Node.js.
 - **No fabricated savings** — duration and declared usage are tracked separately, while unmeasured costs, quotas, and token savings remain explicitly `unknown`.
 
-> **Current status:** Milestone `0.9.2` (Public Web Edition — Dockable & Resizable Workspace) — 324 automated tests passing (`258` core + `66` dashboard) plus Chromium integrity, workspace, graph, docking, splitter, reload, responsive (`320–1920` CSS px), and zoom (`100%–200%`) checks A–AM under `/universal-agent-orchestrator/`. Independent human usability validation, open-source license selection, and GitHub Pages deployment remain pending ahead of the **Hack Club Clanker** MVP target (December 31, 2026).
+> **Current status:** Milestone `0.9.3` (Public Web Edition — Interactive Product Value & Efficiency Demonstration) — 328 automated tests passing (`258` core + `70` dashboard) plus Chromium integrity, workspace, graph, docking, splitter, reload, responsive (`320–1920` CSS px), zoom (`100%–200%`), and interactive value demonstration checks A–AP under `/universal-agent-orchestrator/`. Independent human usability validation, open-source license selection, and GitHub Pages deployment remain pending ahead of the **Hack Club Clanker** MVP target (December 31, 2026).
 
 ---
 
@@ -200,7 +200,7 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo
 
 ```bash
 npm run dev                                         # Watch mode during development
-node --test dashboard/tests/dashboard.test.js       # Dashboard & Public Web Edition suite (66 tests)
+node --test dashboard/tests/dashboard.test.js       # Dashboard & Public Web Edition suite (70 tests)
 node dashboard/tests/browser-integrity.mjs chromium # Or path to Chrome executable, zero extra deps
 ```
 
@@ -209,6 +209,7 @@ node dashboard/tests/browser-integrity.mjs chromium # Or path to Chrome executab
 <details>
 <summary><strong>Quick walkthrough: Interactive Guide & Redundancy Check</strong></summary>
 
+- **Interactive Value & Efficiency Demonstration (0.9.3):** From the welcome **Guide**, choose **Interactive value demo** (alongside **Try example workflow** and **Start from scratch**) to step interactively through 5 real operations on UAO's in-browser core: (1) publish versioned shared context (`v1`) and run a read-only task to inspect/copy its simulated result; (2) update context to `v2` and see the earlier `v1` task flagged **Outdated context**; (3) run one allowed route and two denied actions (unpermitted route and read-only context write) enforced synchronously by `PermissionEngine` and logged with opaque HMAC-SHA256 audit references; (4) queue an equivalent read-only duplicate task to observe an advisory **Reuse recommended** decision (`applied: 0`, never skipped automatically; cancelling it increments `Cancelled before invocation`); and (5) inspect the honest measurement boundary (**Real:** `TaskEngine`, `PermissionEngine`, `SharedContextStore`, `EfficiencyEngine`, browser-clock durations; **Simulated:** deterministic `BrowserSimulatedProvider` output; **Explicitly `Unknown`:** real tokens, API cost, quota, effective human activity, and measured token savings). If your workspace already contains custom data, an inline confirmation lets you **Export workspace first** or **Keep my workspace** before loading demo data, and **Replay demo** resets the session cleanly without altering custom docking panel layouts.
 - **Graph & Dockable Workspace (0.9.2):** **Graph** (or clicking the **UAO** brand mark) keeps the extensible world-coordinate canvas at the center without resetting drafts or positions. Drag panel tabs or headers to dock **Tasks**, **Agents**, **Shared context**, **Permissions**, **Efficiency**, **Inspector**, **Activity**, or **Run summary** into the **Left**, **Right**, or **Bottom** zones, combine panels into tab groups, stack panels vertically in side zones, or split panels side by side at the bottom. Use each group's `⋯` menu as a keyboard-accessible non-drag alternative. Drag splitters (or use arrow keys / double-click to reset) to resize zones and splits. Layout preferences persist locally in `uao.public.workspace.layout.v1` separately from portable `uao-workspace.json` files, and **Reset layout** restores default panel arrangement without modifying workspace data or graph coordinates.
 - Use **View result** to inspect simulated output, or **Copy result** from completed task cards, result notifications, the task inspector, or the agent inspector's latest result view (falls back to selectable text if clipboard access is denied). Tasks and outputs stay in the current session.
 - In **Guide**, click any step (even completed ones). **Show me where** opens the relevant panel and highlights the control without triggering it. From an empty workspace, add two agents to edit a connection between them.

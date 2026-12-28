@@ -63,6 +63,7 @@ const MODULE_ORDER = [
   "dock-layout-model.js",
   "dock-interactions.js",
   "workspace-layout.js",
+  "value-demo.js",
   "web-workbench.js",
   "main.js",
 ];

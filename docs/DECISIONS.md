@@ -1059,3 +1059,18 @@ Tras consolidar la identidad visual (`0.9.0`) y el lienzo extensible con cámara
 
 - Las operaciones de acoplamiento, pestañas, división y redimensionado producen cero escrituras en `uao.public.workspace`, cero entradas adicionales en `PermissionAuditLog`, cero ejecuciones de tareas y preservan intactas las coordenadas de agentes y la cámara del grafo.
 - Quedan fuera de alcance ventanas flotantes/desacopladas, perfiles con nombre, temas personalizables y cambios en proveedores o motor de tareas.
+
+---
+
+## ADR-048 — Demostración interactiva de valor de producto y eficiencia en la Edición Web Pública (UAO 0.9.3)
+
+- **Estado:** Aceptada e implementada (`feature/efficiency-demo-0.9.3`).
+- **Contexto:** Hasta `0.9.2`, la Edición Web Pública ya ejecutaba el núcleo real de UAO en navegador y disponía de una guía progresiva de 5 pasos y un botón de reproducción automática en lote (`Auto-play demo`), pero faltaba un recorrido interactivo, paso a paso, repetible y seguro que demostrara de forma inmediata la propuesta de valor de UAO (calidad de desarrollo por token consumido mediante permisos deterministas, contexto compartido versionado y detección consultiva de redundancia) sin sustituir silenciosamente el espacio de trabajo del usuario ni inventar ahorros de tokens.
+- **Decisión:**
+  1. **Integración en la guía progresiva existente (`#uaoGuide`):** Añadir el modo `demo` (**Interactive value demo**) dentro del componente existente de guía en lugar de crear un segundo tutorial competidor o banners permanentes, manteniendo la guía opcional y ocultable.
+  2. **Capa de presentación sin modificar `src/core/`:** Implementar el controlador de 5 etapas en `dashboard/src/value-demo.js` (empaquetado en `demo/` mediante `dashboard/scripts/build-demo.mjs`) consumiendo exclusivamente la API pública de `BrowserWorkspaceEngine` (`publishContext`, `updateContext`, `createTask`, `sendAgentMessage`, `getSnapshot`). No se modifica el núcleo, los contratos ni las dependencias de runtime (0 dependencias).
+  3. **Protección explícita de datos del usuario y preservación del acoplamiento:** Detectar datos existentes en el espacio de trabajo (`_hasUserWorkspaceData`: tareas, contexto, agentes modificados, revisiones de política, nodos movidos o borradores en formularios) y mostrar una confirmación explícita en línea (`#demoSafeConfirm`) con **Export workspace first**, **Start demo (replace workspace)** y **Keep my workspace**. Ninguna acción de inicio o repetición (**Replay demo**) modifica `uao.public.workspace.layout.v1` ni la disposición personalizada de paneles acoplables.
+  4. **Honestidad de simulación y medición:** Etiquetar explícitamente en cada paso y en el panel **Efficiency** qué es real en el núcleo en navegador (`TaskEngine`, `PermissionEngine` + auditoría HMAC-SHA256, `SharedContextStore`, `EfficiencyEngine` consultivo con `applied: 0`, duraciones medidas con reloj del navegador), qué es simulado (`BrowserSimulatedProvider`) y qué permanece honestamente en `Unknown` (tokens reales, coste, cuota, actividad humana efectiva y ahorro medido de tokens).
+- **Consecuencias y límites:**
+  - La demostración es repetible, compatible con escritorios y móviles (`390–1440` px) y con disposiciones personalizadas de paneles acoplables, y deja intactos los 324 tests previos más 4 nuevas pruebas unitarias/integración (`328` totales) y 3 nuevos escenarios en Chromium (`A–AP`).
+  - La inferencia sigue siendo determinista simulada en navegador; los ahorros reales de tokens solo podrán medirse en fases posteriores cuando existan proveedores reales con telemetría verificable de consumo.

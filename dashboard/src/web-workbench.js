@@ -19,6 +19,14 @@ import { checkContextAddition, decodeWorkspace, encodeWorkspace } from "./worksp
 import { WorkspaceStorage } from "./workspace-storage.js";
 import { mountWorkspaceLayout, appendResultCopy, copyTextToClipboard } from "./workspace-layout.js";
 import { workspaceMenu } from "./workspace-menu.js";
+import {
+  VALUE_DEMO_STEPS,
+  createValueDemoState,
+  isValueDemoComplete,
+  nextPendingValueDemoStepId,
+  runValueDemoStep,
+  summarizeDemoStepEvidence,
+} from "./value-demo.js";
 import { availablePosition } from "./geometry.js";
 import {
   computeFitCamera,
@@ -146,6 +154,8 @@ export class BrowserWorkbenchApp {
     this._ctxEditDraft = "";
     this._effOpen = { metrics: false, audit: false };
     this._tour = { kind: "welcome", hidden: false, flags: {} };
+    this._demoState = null;
+    this._pendingDemoConfirm = false;
     this._inTransitById = new Map();
     this._recentConnections = new Map();
     this._connectionStats = new Map();
@@ -1286,19 +1296,192 @@ export class BrowserWorkbenchApp {
     this._setFeedback("Communication routes restored to workspace defaults.", "info");
   }
 
-  _confirmStart() {
-    const snap = this._snap();
-    if (this._busyForm || snap.executionState.busy) return false;
+  _hasUserWorkspaceData(snap = this._snap()) {
+    const defaultIds = ["orchestrator", "design", "frontend", "backend", "review"];
+    const sameDefaultAgents =
+      snap.preset === "example" &&
+      snap.agents.length === defaultIds.length &&
+      defaultIds.every((id, idx) => snap.agents[idx]?.id === id);
     const expected = buildDefaultPositions(snap.agents, this._orientation);
     const layoutMoved = snap.agents.some(({ id }) => {
       const a = this._nodePositions[id];
       const b = expected[id];
       return a && b && (Math.round(a.x) !== Math.round(b.x) || Math.round(a.y) !== Math.round(b.y));
     });
-    const changed = snap.tasks.length || snap.contexts.length || snap.preset !== "example" ||
-      snap.policyRevision > 1 || layoutMoved;
+    const hasDraft = Boolean(
+      this._taskDescInput?.value?.trim() ||
+      this._ctxTitleInput?.value?.trim() ||
+      this._ctxTextInput?.value?.trim() ||
+      this._agentNameInput?.value?.trim()
+    );
+    return Boolean(
+      snap.tasks.length ||
+      snap.contexts.length ||
+      !sameDefaultAgents ||
+      snap.policyRevision > 1 ||
+      layoutMoved ||
+      hasDraft
+    );
+  }
+
+  _confirmStart() {
+    const snap = this._snap();
+    if (this._busyForm || snap.executionState.busy) return false;
+    const changed = this._hasUserWorkspaceData(snap);
     return !changed || !this._doc.defaultView ||
       this._doc.defaultView.confirm("Replace your current workspace with this starting point? Export first to keep a copy.");
+  }
+
+  exportWorkspaceFile() {
+    try {
+      const raw = this._encode();
+      const link = createEl(this._doc, "a");
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function" && typeof Blob !== "undefined") {
+        link.href = URL.createObjectURL(new Blob([raw], { type: "application/json" }));
+        link.download = "uao-workspace.json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+      }
+      this._setFeedback("Workspace exported as uao-workspace.json.", "good");
+      return true;
+    } catch (error) {
+      this._setFeedback("Export failed. " + error.message, "bad");
+      return false;
+    }
+  }
+
+  startInteractiveDemo({ force = false } = {}) {
+    const currentSnap = this._snap();
+    if (this._busyForm || currentSnap.executionState.busy) {
+      this._setFeedback(
+        "Wait for the running task to finish or cancel it before starting the interactive demo.",
+        "warn"
+      );
+      return false;
+    }
+    if (!force && this._tour.kind !== "demo" && this._hasUserWorkspaceData(currentSnap)) {
+      this._pendingDemoConfirm = true;
+      this._tour.hidden = false;
+      this._renderGuide(currentSnap);
+      this._byId("demoConfirmCancelBtn")?.focus?.({ preventScroll: true });
+      return false;
+    }
+    this._pendingDemoConfirm = false;
+    this._resetTransientState();
+    const snap = this.workspace.reset("example");
+    for (const form of ["wbTaskForm", "wbAgentForm", "wbContextForm"]) {
+      this._byId(form)?.reset?.();
+    }
+    this._ctxActorSelect.value = "operator";
+    this._taskCtxRefSelect.value = "";
+    this._layoutsByOrientation = {
+      [this._orientation]: buildDefaultPositions(snap.agents, this._orientation),
+    };
+    this._nodePositions = this._layoutsByOrientation[this._orientation];
+    this._syncAgentsToViews(snap);
+    this._zoom = this.graphView.fitToView({ maxFitZoom: 1 });
+    this._syncZoomLabel();
+    this._selection = { type: "none" };
+    this._demoState = createValueDemoState();
+    this._tour = { kind: "demo", hidden: false, flags: {}, expanded: 0 };
+    this._setFeedback(
+      "Interactive value demo ready. Run each step to see real permissions, versioned context, and advisory reuse on UAO's browser core (provider output is simulated).",
+      "info"
+    );
+    this._renderAll(snap);
+    this._byId("demoRunStepBtn")?.focus?.({ preventScroll: true });
+    this._save(snap);
+    return true;
+  }
+
+  async runInteractiveDemoStep(stepId) {
+    const snapBefore = this._snap();
+    if (
+      this._busyForm ||
+      snapBefore.executionState.busy ||
+      this._tour.kind !== "demo" ||
+      !this._demoState
+    ) {
+      return { ok: false, reason: "Demo is busy or not active." };
+    }
+    this._busyForm = true;
+    this._demoState.runningStepId = stepId;
+    this._renderGuide(snapBefore);
+    let res;
+    try {
+      res = await runValueDemoStep(stepId, this.workspace, this._demoState);
+    } finally {
+      this._busyForm = false;
+      if (this._demoState) this._demoState.runningStepId = null;
+    }
+
+    const snap = this._snap();
+    if (!res.ok) {
+      this._failure(res, "Interactive demo");
+      this._renderAll(snap);
+      return res;
+    }
+
+    const nextPending = nextPendingValueDemoStepId(this._demoState);
+    if (!nextPending) {
+      this._tour.expanded = -1;
+    } else {
+      this._tour.expanded = VALUE_DEMO_STEPS.findIndex((s) => s.id === nextPending);
+    }
+
+    const focus = res.focus;
+    if (focus?.panel === "tasks") {
+      this._activeWorkbenchTab = "tasks";
+      this._layout?.showPanel("tasks");
+    } else if (focus?.panel === "context") {
+      this._activeWorkbenchTab = "context";
+      this._layout?.showPanel("context");
+    } else if (focus?.panel === "efficiency") {
+      this._activeWorkbenchTab = "efficiency";
+      this._layout?.showPanel("efficiency");
+    } else if (focus?.panel === "activity") {
+      this._layout?.showPanel("activity");
+    }
+
+    if (focus?.type === "task" && focus.id) {
+      this._openTaskResult(focus.id, { keepTab: true });
+    } else if (focus?.type === "context" && focus.id) {
+      this.select("context", focus.id);
+    } else if (focus?.type === "metrics") {
+      this._effOpen.metrics = true;
+      this._effOpen.audit = true;
+      this._activeWorkbenchTab = "efficiency";
+      this._layout?.showPanel("efficiency");
+    }
+
+    const evidence = summarizeDemoStepEvidence(stepId, snap, this._demoState);
+    const task1 = this._demoState.ids.task1Id
+      ? snap.tasks.find((t) => t.task.id === this._demoState.ids.task1Id)
+      : null;
+    let action = null;
+    if (stepId === "context-task" && task1 && typeof task1.result?.output === "string") {
+      const outputText = task1.result.output;
+      action = [
+        { label: "View result", run: () => this._openTaskResult(task1.task.id) },
+        {
+          id: "feedbackCopyResult",
+          label: "Copy result",
+          run: () => void this._copyTaskOutput(task1.task.id, outputText),
+        },
+      ];
+    } else if (stepId === "permissions") {
+      action = { label: "Inspect audit log", run: () => this.openAuditLog() };
+    } else if (stepId === "redundancy" && this._demoState.ids.duplicateTaskId) {
+      const dupId = this._demoState.ids.duplicateTaskId;
+      action = { label: "View duplicate", run: () => this._openTaskResult(dupId, { keepTab: true }) };
+    }
+    this._setFeedback(evidence || "Demo step completed.", "good", action);
+    this._renderAll(snap);
+    return res;
+  }
+
+  async runAllInteractiveDemoSteps() {
+    return this.runInteractiveDemoStep("honesty");
   }
 
   async runExampleWorkflow() {
@@ -1381,6 +1564,8 @@ export class BrowserWorkbenchApp {
     this._resetTransientState();
     this.workspace = engine;
     this._bindWorkspace(snap);
+    this._demoState = null;
+    this._pendingDemoConfirm = false;
     this._tour = { kind: "welcome", hidden: candidate?.guideHidden ?? false, flags: {} };
     this._orientation = candidate?.orientation ?? DEFAULT_ORIENTATION;
     this._layoutsByOrientation = this._initOrientationLayouts(
@@ -2242,6 +2427,51 @@ export class BrowserWorkbenchApp {
       "Hide this guide. Reopen it with the Guide button."
     );
 
+    const renderSafeConfirm = () => {
+      const box = createEl(this._doc, "div", "demo-confirm");
+      box.id = "demoSafeConfirm";
+      box.setAttribute("role", "alertdialog");
+      box.setAttribute("aria-label", "Confirm loading interactive demonstration");
+      box.append(
+        createEl(this._doc, "strong", "", "Keep your current workspace?"),
+        createEl(
+          this._doc,
+          "p",
+          "small muted",
+          "Your workspace has existing data. Starting the interactive demo loads the example team and clears session tasks, while preserving your custom panel layout."
+        )
+      );
+      const btns = createEl(this._doc, "div", "guide-actions");
+      btns.append(
+        mkBtn(
+          "Export workspace first",
+          "",
+          "demoConfirmExportBtn",
+          () => this.exportWorkspaceFile(),
+          "Download a JSON copy of your current workspace before loading the demo"
+        ),
+        mkBtn(
+          "Start demo (replace workspace)",
+          "primary",
+          "demoConfirmProceedBtn",
+          () => this.startInteractiveDemo({ force: true }),
+          "Replace workspace data with the interactive demo while keeping your panel layout"
+        ),
+        mkBtn(
+          "Keep my workspace",
+          "btn-quiet",
+          "demoConfirmCancelBtn",
+          () => {
+            this._pendingDemoConfirm = false;
+            this._renderGuide(this._snap());
+          },
+          "Cancel and keep all current workspace data unchanged"
+        )
+      );
+      box.appendChild(btns);
+      return box;
+    };
+
     if (this._tour.kind === "welcome") {
       const text = createEl(this._doc, "div", "guide-text");
       text.append(
@@ -2250,17 +2480,24 @@ export class BrowserWorkbenchApp {
           this._doc,
           "span",
           "muted",
-          "Agents exchange messages under explicit permissions and share versioned context. It runs in your browser; model output is simulated."
+          "See deterministic permissions, versioned shared context, and advisory reuse running on UAO's browser core (provider output is simulated)."
         )
       );
       const actions = createEl(this._doc, "div", "guide-actions");
       actions.append(
         mkBtn(
-          "Try example workflow",
+          "Interactive value demo",
           "primary",
+          "guideDemoBtn",
+          () => this.startInteractiveDemo(),
+          "Walk through 5 real interactive steps proving permissions, versioned context, and advisory reuse"
+        ),
+        mkBtn(
+          "Try example workflow",
+          "",
           "guideExampleBtn",
           () => this.startExampleTour(),
-          "Load a ready-made team and follow a short guided tour"
+          "Load a ready-made team and follow the hands-on 5-step tour"
         ),
         mkBtn(
           "Start from scratch",
@@ -2272,6 +2509,208 @@ export class BrowserWorkbenchApp {
         hideBtn
       );
       el.append(text, actions);
+      if (this._pendingDemoConfirm) {
+        el.appendChild(renderSafeConfirm());
+      }
+      return;
+    }
+
+    if (this._tour.kind === "demo" && this._demoState) {
+      const demoSteps = VALUE_DEMO_STEPS;
+      const doneCount = demoSteps.filter((s) => this._demoState.completed[s.id]).length;
+      const allDone = isValueDemoComplete(this._demoState);
+      const nextPendingId = nextPendingValueDemoStepId(this._demoState);
+      const currentIdx = nextPendingId
+        ? demoSteps.findIndex((s) => s.id === nextPendingId)
+        : -1;
+      const selected =
+        typeof this._tour.expanded === "number"
+          ? this._tour.expanded
+          : currentIdx;
+      const step = selected >= 0 ? demoSteps[selected] : undefined;
+
+      el.classList.toggle("guide-complete", allDone);
+
+      const head = createEl(this._doc, "div", "guide-head");
+      head.append(
+        createEl(
+          this._doc,
+          "strong",
+          "",
+          allDone ? "Demo complete" : "Interactive value demo"
+        ),
+        createEl(
+          this._doc,
+          "span",
+          allDone ? "small mono text-good" : "small mono muted",
+          allDone
+            ? `${doneCount} of ${demoSteps.length} done · Complete`
+            : `${doneCount} of ${demoSteps.length} done`
+        )
+      );
+      const headActions = createEl(this._doc, "div", "guide-actions");
+      if (!allDone) {
+        const runAllBtn = mkBtn(
+          this._demoState.runningStepId ? "Running…" : "Run all steps",
+          "",
+          "demoRunAllBtn",
+          () => void this.runAllInteractiveDemoSteps(),
+          "Execute all remaining demonstration steps through UAO's real browser core"
+        );
+        runAllBtn.disabled = this._busyForm || snap.executionState.busy;
+        headActions.appendChild(runAllBtn);
+      } else {
+        headActions.appendChild(
+          mkBtn(
+            "Open Efficiency",
+            "",
+            "guideEfficiencyBtn",
+            () => this._showGuideTarget(["efficiency", "wbEfficiencyRecs"]),
+            "Open Efficiency to inspect advisory reuse recommendations and metrics"
+          )
+        );
+      }
+      const replayBtn = mkBtn(
+        "Replay demo",
+        "",
+        "demoReplayBtn",
+        () => this.startInteractiveDemo({ force: true }),
+        "Reset the demo session cleanly while keeping your custom panel layout"
+      );
+      replayBtn.disabled = this._busyForm || snap.executionState.busy;
+      headActions.append(
+        replayBtn,
+        mkBtn(
+          "Change start",
+          "btn-quiet",
+          "guideRestartBtn",
+          () => {
+            this._pendingDemoConfirm = false;
+            this._tour = { kind: "welcome", hidden: false, flags: {} };
+            this._renderGuide(this._snap());
+            this._byId("guideDemoBtn")?.focus?.();
+          },
+          "Go back to the starting choices"
+        ),
+        hideBtn
+      );
+      head.appendChild(headActions);
+
+      const list = createEl(this._doc, "ol", "guide-steps");
+      demoSteps.forEach((s, i) => {
+        const isDone = Boolean(this._demoState.completed[s.id]);
+        const isCurrent = i === currentIdx;
+        const li = createEl(this._doc, "li", isDone ? "done" : isCurrent ? "current" : "");
+        if (isCurrent) li.setAttribute("aria-current", "step");
+        const button = mkBtn(s.label, "guide-step", "guideStep" + (i + 1), () => {
+          this._tour.expanded = i === selected ? -1 : i;
+          this._renderGuide(this._snap());
+        });
+        button.setAttribute(
+          "aria-label",
+          `Step ${i + 1}: ${s.label}${isDone ? ", completed" : ""}`
+        );
+        button.setAttribute("aria-expanded", String(i === selected));
+        button.setAttribute("aria-controls", "guideDetail");
+        li.appendChild(button);
+        list.appendChild(li);
+      });
+
+      const detail = createEl(this._doc, "div", "guide-detail");
+      detail.id = "guideDetail";
+      detail.hidden = !step;
+      if (step) {
+        const isDone = Boolean(this._demoState.completed[step.id]);
+        const isRunning = this._demoState.runningStepId === step.id;
+        const info = createEl(this._doc, "div", "guide-current-action");
+        info.append(
+          createEl(this._doc, "strong", "", `${selected + 1}. ${step.label}`),
+          createEl(this._doc, "span", "demo-mechanism mono", step.mechanism),
+          createEl(this._doc, "p", "small", step.objective)
+        );
+        const evidence = summarizeDemoStepEvidence(step.id, snap, this._demoState);
+        if (evidence) {
+          info.appendChild(createEl(this._doc, "p", "small demo-evidence", evidence));
+        }
+
+        const controlsRow = createEl(this._doc, "div", "guide-detail-actions");
+        if (!isDone) {
+          const runBtn = mkBtn(
+            isRunning ? "Running…" : step.actionLabel,
+            "primary",
+            "demoRunStepBtn",
+            () => void this.runInteractiveDemoStep(step.id),
+            `Execute step ${selected + 1} on the real in-browser UAO core`
+          );
+          runBtn.disabled = this._busyForm || snap.executionState.busy;
+          controlsRow.appendChild(runBtn);
+        } else if (nextPendingId) {
+          const nextIdx = demoSteps.findIndex((s) => s.id === nextPendingId);
+          controlsRow.appendChild(
+            mkBtn(
+              `Next: ${demoSteps[nextIdx].label}`,
+              "primary",
+              "demoNextStepBtn",
+              () => {
+                this._tour.expanded = nextIdx;
+                this._renderGuide(this._snap());
+                this._byId("demoRunStepBtn")?.focus?.({ preventScroll: true });
+              }
+            )
+          );
+        }
+
+        if (step.id === "context-task" && isDone && this._demoState.ids.task1Id) {
+          const t1 = snap.tasks.find((t) => t.task.id === this._demoState.ids.task1Id);
+          if (t1) {
+            controlsRow.appendChild(
+              mkBtn("View result", "", "demoInspectResultBtn", () =>
+                this._openTaskResult(t1.task.id)
+              )
+            );
+            if (typeof t1.result?.output === "string") {
+              const out = t1.result.output;
+              controlsRow.appendChild(
+                mkBtn("Copy result", "", "demoCopyResultBtn", () =>
+                  void this._copyTaskOutput(t1.task.id, out)
+                )
+              );
+            }
+          }
+        } else if (step.id === "permissions" && isDone) {
+          controlsRow.appendChild(
+            mkBtn("Inspect audit log", "", "demoInspectAuditBtn", () => this.openAuditLog())
+          );
+        } else if (step.id === "redundancy" && isDone && this._demoState.ids.duplicateTaskId) {
+          const dupId = this._demoState.ids.duplicateTaskId;
+          controlsRow.appendChild(
+            mkBtn("Inspect duplicate", "", "demoInspectDupBtn", () =>
+              this._openTaskResult(dupId, { keepTab: true })
+            )
+          );
+        } else if (step.id === "honesty" && isDone) {
+          controlsRow.appendChild(
+            mkBtn("Inspect audit log", "", "demoInspectAuditBtn", () => this.openAuditLog())
+          );
+        }
+
+        controlsRow.appendChild(
+          mkBtn("Show me where", "", "guideLocate", () => this._showGuideTarget(step.target))
+        );
+        detail.append(info, controlsRow);
+      }
+
+      const hint = createEl(
+        this._doc,
+        "p",
+        "guide-hint small",
+        allDone
+          ? "All 5 value pillars verified on UAO's real browser core (provider output is simulated; tokens, cost, quota, and savings remain Unknown). Click any step to review, replay, or hide this guide."
+          : "Click any step to review, or run steps in order. Your panel docking layout is preserved."
+      );
+      el.append(head, list, detail);
+      if (!step || allDone) el.appendChild(hint);
+      if (focusId) this._byId(focusId)?.focus?.({ preventScroll: true });
       return;
     }
 
@@ -3012,13 +3451,20 @@ export class BrowserWorkbenchApp {
       createEl(this._doc, "h3", "workbench-card-title", "Redundancy recommendations")
     );
     const explanation = createEl(this._doc, "details", "wb-options");
-    explanation.appendChild(createEl(this._doc, "summary", "", "How recommendations work"));
-    explanation.appendChild(
+    explanation.id = "wbEfficiencyHowItWorks";
+    explanation.appendChild(createEl(this._doc, "summary", "", "How recommendations & measurement work"));
+    explanation.append(
       createEl(
         this._doc,
         "p",
         "small muted",
         "Possible duplicate: similar work exists. Reuse recommended: an identical read-only task already succeeded. Tasks that change state are never reused. These are suggestions; nothing has been executed or skipped."
+      ),
+      createEl(
+        this._doc,
+        "p",
+        "small muted",
+        "Real in browser: TaskEngine, PermissionEngine allow/deny + HMAC-SHA256 audit, SharedContextStore versions/staleness, EfficiencyEngine, and browser-clock durations. Simulated: deterministic provider output. Explicitly Unknown: actual tokens, API cost, quota, effective human activity, and measured token savings."
       )
     );
     const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
@@ -3079,6 +3525,7 @@ export class BrowserWorkbenchApp {
 
     // Metrics (real EfficiencySummary and telemetry)
     const metrics = makeDetails("metrics", "Metrics");
+    metrics.id = "wbEfficiencyMetrics";
     const grid = createEl(this._doc, "div", "workbench-eff-grid");
     const effCard = createEl(this._doc, "div", "workbench-card");
     effCard.appendChild(createEl(this._doc, "h3", "workbench-card-title", "Efficiency summary"));

@@ -3311,3 +3311,210 @@ describe("UAO 0.9.2 — Dockable & resizable workspace layout model, persistence
     }
   });
 });
+
+describe("UAO 0.9.3 — Interactive Product Value and Efficiency Demonstration", () => {
+  it("completes all 5 interactive demonstration stages through real TaskEngine, PermissionEngine, SharedContextStore, and EfficiencyEngine with honest metrics", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      providerDelayMs: 0,
+      reducedMotion: () => true,
+    });
+    try {
+      const demoBtn = doc.getElementById("guideDemoBtn");
+      assert.ok(demoBtn, "Interactive value demo button must be discoverable in the welcome guide");
+
+      // Clean starter workspace starts immediately without unnecessary confirmation.
+      demoBtn.click();
+      assert.equal(app._tour.kind, "demo");
+      assert.match(doc.getElementById("uaoGuide").textContent, /0 of 5 done/);
+
+      // Step 1: Shared context (v1) + read-only task + simulated result discovery.
+      await app.runInteractiveDemoStep("context-task");
+      let snap = app._snap();
+      assert.equal(snap.contexts.length, 1);
+      assert.equal(snap.contexts[0].current.id, "ui-spec");
+      assert.equal(snap.contexts[0].current.version, 1);
+      assert.equal(snap.tasks.length, 1);
+      assert.equal(snap.tasks[0].task.status, "succeeded");
+      assert.match(snap.tasks[0].result.output, /Simulated · Deterministic browser provider/);
+      assert.match(doc.getElementById("inspector").textContent, /Simulated output from the deterministic browser provider/);
+      assert.ok(doc.getElementById("copyResult"), "Inspector must expose Copy result for the completed task");
+
+      // Step 2: Context versioning (v1 -> v2) + staleness visibility on Task 1.
+      await app.runInteractiveDemoStep("versioning");
+      snap = app._snap();
+      const uiSpec = snap.contexts.find((c) => c.current.id === "ui-spec");
+      assert.equal(uiSpec.current.version, 2);
+      assert.equal(uiSpec.history.length, 2);
+      const task1 = snap.tasks.find((t) => t.task.id === app._demoState.ids.task1Id);
+      assert.ok(task1.contextRefs.some((r) => r.stale && r.version === 1 && r.latestVersion === 2));
+      assert.match(doc.getElementById("inspector").textContent, /Version 2 · active/);
+      assert.match(doc.getElementById("inspector").textContent, /Version 1 · superseded/);
+      assert.match(doc.getElementById("wbTaskList").textContent, /Outdated context/);
+
+      // Step 3: Deterministic permissions — 1 allowed route + 2 denied operations + HMAC audit.
+      const auditBeforePerm = snap.auditSnapshot.totalRecorded;
+      await app.runInteractiveDemoStep("permissions");
+      snap = app._snap();
+      assert.equal(app._demoState.outcomes.allowedRoute.ok, true);
+      assert.equal(app._demoState.outcomes.deniedRoute.ok, false);
+      assert.equal(app._demoState.outcomes.deniedRoute.denied, true);
+      assert.equal(app._demoState.outcomes.deniedContextWrite.ok, false);
+      assert.equal(app._demoState.outcomes.deniedContextWrite.denied, true);
+      assert.ok(snap.counts.denied >= 2, "Denied route and denied context write must be counted");
+      assert.ok(snap.auditSnapshot.totalRecorded > auditBeforePerm, "PermissionAuditLog must record decisions");
+
+      // Step 4: Advisory redundancy detection & reuse recommendation (no auto-skip).
+      await app.runInteractiveDemoStep("redundancy");
+      snap = app._snap();
+      const dup = snap.tasks.find((t) => t.task.id === app._demoState.ids.duplicateTaskId);
+      assert.equal(dup.task.status, "queued", "Duplicate task must stay queued (never auto-skipped)");
+      assert.equal(dup.efficiencyDecision?.kind, "reusable_result");
+      assert.equal(snap.efficiencySummary.reuseRecommended, 1);
+      assert.equal(snap.efficiencySummary.applied, 0);
+      assert.match(doc.getElementById("wbPane-efficiency").textContent, /Reuse recommended/);
+
+      // Explicit user disposition: cancelling duplicate increments cancelledWithoutInvocation.
+      app._handleCancelTask(dup.task.id);
+      snap = app._snap();
+      assert.equal(snap.efficiencySummary.cancelledWithoutInvocation, 1);
+      assert.equal(snap.efficiencySummary.applied, 0);
+
+      // Step 5: Honest metrics & simulation boundary inspection.
+      await app.runInteractiveDemoStep("honesty");
+      snap = app._snap();
+      assert.equal(snap.executionMetrics.includesSimulations, true);
+      const effText = doc.getElementById("wbPane-efficiency").textContent;
+      assert.match(effText, /Simulated/);
+      assert.match(effText, /Unknown/);
+      assert.match(effText, /0 \(advisory only\)/);
+      assert.match(doc.getElementById("uaoGuide").textContent, /5 of 5 done · Complete/);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("protects existing user workspace data with explicit confirmation and export-first option before loading demo", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      providerDelayMs: 0,
+      reducedMotion: () => true,
+    });
+    try {
+      // User adds a custom agent and publishes personal shared context.
+      doc.getElementById("wbAgentName").value = "Security Auditor";
+      app._handleAddAgent();
+      doc.getElementById("wbContextTitle").value = "User note";
+      doc.getElementById("wbContextText").value = "Keep this data safe";
+      app._handlePublishContext();
+
+      const agentCountBefore = app._snap().agents.length;
+      const ctxBefore = app._snap().contexts.length;
+      assert.equal(agentCountBefore, 6);
+      assert.equal(ctxBefore, 1);
+
+      // Clicking Interactive value demo MUST NOT overwrite user data; it opens inline safe confirmation.
+      doc.getElementById("guideDemoBtn").click();
+      assert.ok(doc.getElementById("demoSafeConfirm"), "Safe confirmation dialog must appear when user data exists");
+      assert.equal(app._tour.kind, "welcome");
+      assert.equal(app._snap().agents.length, 6);
+      assert.equal(app._snap().contexts.length, 1);
+
+      // Export workspace first keeps user data intact.
+      doc.getElementById("demoConfirmExportBtn").click();
+      assert.equal(app._snap().agents.length, 6);
+      assert.equal(app._snap().contexts.length, 1);
+
+      // Keep my workspace cancels safely with zero data loss.
+      doc.getElementById("demoConfirmCancelBtn").click();
+      assert.equal(doc.getElementById("demoSafeConfirm"), null);
+      assert.equal(app._snap().agents.length, 6);
+      assert.equal(app._snap().contexts[0].current.title, "User note");
+
+      // Explicit confirmation proceeds and loads clean demo workspace.
+      doc.getElementById("guideDemoBtn").click();
+      doc.getElementById("demoConfirmProceedBtn").click();
+      assert.equal(app._tour.kind, "demo");
+      assert.equal(app._snap().agents.length, 5);
+      assert.equal(app._snap().contexts.length, 0);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("is cleanly repeatable via Replay demo and preserves custom docking layout preferences", async () => {
+    const storage = new MemoryStorage();
+    let customLayout = createDefaultDockLayout();
+    customLayout = moveDockPanel(customLayout, "tasks", { kind: "zone", zone: "right" });
+    customLayout = resizeDockZone(customLayout, "right", 430);
+    saveDockLayout(storage, customLayout);
+    const savedLayoutRaw = storage.getItem("uao.public.workspace.layout.v1");
+
+    const host = {
+      localStorage: storage,
+      navigator: { locks: { request: async (_, write) => write() } },
+      crypto: globalThis.crypto,
+    };
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      browser: host,
+      providerDelayMs: 0,
+      reducedMotion: () => true,
+    });
+    try {
+      // Run full demo once via Run all steps.
+      doc.getElementById("guideDemoBtn").click();
+      await app.runAllInteractiveDemoSteps();
+      assert.match(doc.getElementById("uaoGuide").textContent, /5 of 5 done · Complete/);
+      assert.equal(app._snap().tasks.length, 3);
+      assert.equal(app._snap().contexts.length, 2);
+
+      // Replay demo resets cleanly without accumulating tasks/contexts or touching custom layout prefs.
+      doc.getElementById("demoReplayBtn").click();
+      assert.equal(app._tour.kind, "demo");
+      assert.equal(app._snap().tasks.length, 0);
+      assert.equal(app._snap().contexts.length, 0);
+      assert.match(doc.getElementById("uaoGuide").textContent, /0 of 5 done/);
+
+      // Second complete run produces identical clean state.
+      await app.runAllInteractiveDemoSteps();
+      assert.equal(app._snap().tasks.length, 3);
+      assert.equal(app._snap().contexts.length, 2);
+      assert.equal(app._snap().efficiencySummary.reuseRecommended, 1);
+      assert.equal(app._snap().efficiencySummary.applied, 0);
+      assert.equal(
+        storage.getItem("uao.public.workspace.layout.v1"),
+        savedLayoutRaw,
+        "Custom docking layout preferences must remain completely untouched across demo runs and replays"
+      );
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("supports result discovery and clipboard fallback cleanly when clipboard API is unavailable", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      providerDelayMs: 0,
+      reducedMotion: () => true,
+    });
+    try {
+      doc.getElementById("guideDemoBtn").click();
+      await app.runInteractiveDemoStep("context-task");
+      const task1 = app._snap().tasks[0];
+      assert.ok(task1 && typeof task1.result?.output === "string");
+
+      // In headless test DOM without navigator.clipboard, _copyTaskOutput falls back gracefully to Inspector.
+      const copied = await app._copyTaskOutput(task1.task.id, task1.result.output);
+      assert.equal(copied, false);
+      assert.match(doc.getElementById("wbFeedback").textContent, /Clipboard unavailable/);
+      assert.match(doc.getElementById("inspector").textContent, /Define settings API contract/);
+    } finally {
+      app.dispose();
+    }
+  });
+});

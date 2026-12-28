@@ -1269,6 +1269,118 @@ async function checks() {
   const orchFinal = dRect(d("node-orchestrator").querySelector(".node-bg"));
   assert(orchFinal.left >= gvFinal.left - 2 && orchFinal.right <= gvFinal.right + 2, "AM graph Fit operational post-stress");
   dkFrame.remove();
+
+  // --- UAO 0.9.3: Interactive Product Value and Efficiency Demonstration (AN-AP) ---
+  const vdFrame = await openDemo(1440, 900);
+  const vdoc = () => vdFrame.contentDocument;
+  const vwin = () => vdFrame.contentWindow;
+  const v = id => vdoc().getElementById(id);
+  const vSettle = async () => {
+    await new Promise(r => setTimeout(r, 90));
+    await new Promise(r => vwin().requestAnimationFrame(() => vwin().requestAnimationFrame(r)));
+  };
+
+  // Start clean: reset workspace and panel layout, then customize docking (move Tasks to Right).
+  v("reset").click();
+  [...vdoc().querySelectorAll("dialog button")].find(b => b.textContent === "Reset workspace").click();
+  [...vdoc().querySelectorAll("dialog button")].find(b => b.textContent === "Confirm reset").click();
+  await wait(() => v("guideDemoBtn"), "AN reset to welcome");
+  v("resetDockLayoutBtn").click();
+  await vSettle();
+
+  // Customize layout: move Tasks to Right via accessible panel menu before running the demo.
+  const firstMenuBtn = [...vdoc().querySelectorAll(".dock-menu-btn")].find(el => el.getBoundingClientRect().width > 0);
+  assert(firstMenuBtn, "AN dock menu button visible");
+  firstMenuBtn.click();
+  [...v("dockPanelMenu").querySelectorAll("button")].find(b => b.textContent === "Move to Right").click();
+  await vSettle();
+  assert(v("selectionPanel").contains(v("dockPane-tasks")), "AN Tasks moved to Right before demo");
+
+  // AN: Complete all 5 interactive demonstration stages step-by-step and verify real core mechanisms + layout preservation.
+  v("guideDemoBtn").click();
+  await vSettle();
+  assert(v("uaoGuide").textContent.includes("0 of 5 done"), "AN demo started at 0/5");
+
+  // Step 1: Shared context (v1) + task execution + simulated result & Copy result.
+  v("demoRunStepBtn").click();
+  await wait(() => v("uaoGuide").textContent.includes("1 of 5 done"), "AN step 1 complete");
+  assert(v("inspector").textContent.includes("Simulated output from the deterministic browser provider"), "AN step 1 simulated result visible");
+  assert(v("copyResult"), "AN step 1 Copy result visible in Inspector");
+  v("copyResult").click();
+  await wait(() => v("inspector").textContent.includes("Result copied") || v("inspector").textContent.includes("Clipboard unavailable"), "AN step 1 clipboard handled");
+
+  // Step 2: Context versioning (v1 -> v2) + Outdated context visibility.
+  v("demoRunStepBtn").click();
+  await wait(() => v("uaoGuide").textContent.includes("2 of 5 done"), "AN step 2 complete");
+  assert(v("inspector").textContent.includes("Version 2 · active") && v("inspector").textContent.includes("Version 1 · superseded"), "AN step 2 context versions visible");
+  assert(v("wbTaskList").textContent.includes("Outdated context"), "AN step 2 Task 1 flagged outdated");
+
+  // Step 3: Deterministic permissions (allow vs. deny) + audit log.
+  v("demoRunStepBtn").click();
+  await wait(() => v("uaoGuide").textContent.includes("3 of 5 done"), "AN step 3 complete");
+  assert(v("eventList").textContent.includes("denied") || v("eventList").textContent.includes("Denied"), "AN step 3 denied event in Activity");
+  assert(v("uaoGuide").textContent.includes("allowed") || v("wbFeedback").textContent.includes("denied"), "AN step 3 feedback reports allow/deny");
+
+  // Step 4: Advisory redundancy detection & reuse recommendation (not auto-skipped).
+  v("demoRunStepBtn").click();
+  await wait(() => v("uaoGuide").textContent.includes("4 of 5 done"), "AN step 4 complete");
+  assert(v("wbPane-efficiency").textContent.includes("Reuse recommended"), "AN step 4 Reuse recommended visible");
+  assert(v("inspector").textContent.includes("Reuse recommended"), "AN step 4 Inspector shows recommendation");
+  // Cancel the queued duplicate explicitly -> increments Cancelled before invocation.
+  const cancelDupBtn = [...v("inspector").querySelectorAll("button")].find(b => b.textContent === "Cancel task");
+  assert(cancelDupBtn, "AN step 4 Cancel task button present on queued duplicate");
+  cancelDupBtn.click();
+  await vSettle();
+
+  // Step 5: Honest metrics & simulation boundary.
+  v("demoRunStepBtn").click();
+  await wait(() => v("uaoGuide").textContent.includes("5 of 5 done · Complete"), "AN step 5 complete");
+  const effPaneText = v("wbPane-efficiency").textContent;
+  assert(effPaneText.includes("Simulated") && effPaneText.includes("Unknown") && effPaneText.includes("0 (advisory only)"), "AN step 5 honest metrics");
+  assert(v("selectionPanel").contains(v("dockPane-tasks")), "AN custom docking layout (Tasks Right) preserved throughout demo");
+
+  // AO: Repeatability via Replay demo + safe protection of existing user workspace data.
+  v("demoReplayBtn").click();
+  await vSettle();
+  assert(v("uaoGuide").textContent.includes("0 of 5 done") && v("wbTaskList").textContent.includes("No tasks yet"), "AO Replay demo reset cleanly");
+  assert(v("selectionPanel").contains(v("dockPane-tasks")), "AO custom docking layout preserved on Replay");
+
+  // Switch back to welcome, add user data, and verify safe confirmation protects workspace data.
+  v("guideRestartBtn").click();
+  await vSettle();
+  v("wbTab-context").click();
+  v("wbContextTitle").value = "Owner private note";
+  v("wbContextText").value = "Must not be overwritten silently";
+  v("wbPublishContextBtn").click();
+  await vSettle();
+  assert(v("wbContextList").textContent.includes("Owner private note"), "AO user context created");
+
+  v("guideDemoBtn").click();
+  await vSettle();
+  assert(v("demoSafeConfirm"), "AO safe confirmation shown when user data exists");
+  v("demoConfirmCancelBtn").click();
+  await vSettle();
+  assert(!v("demoSafeConfirm") && v("wbContextList").textContent.includes("Owner private note"), "AO Keep my workspace preserved user data");
+
+  v("guideDemoBtn").click();
+  await vSettle();
+  v("demoConfirmProceedBtn").click();
+  await vSettle();
+  assert(v("uaoGuide").textContent.includes("0 of 5 done"), "AO explicit confirm started demo");
+  v("demoRunAllBtn").click();
+  await wait(() => v("uaoGuide").textContent.includes("5 of 5 done · Complete"), "AO Run all steps completed cleanly");
+
+  // AP: Desktop & Mobile usability check (1440x900 and 390x844) with zero horizontal overflow.
+  for (const [vw, vh, label] of [[1440, 900, "desktop"], [390, 844, "mobile"]]) {
+    vdFrame.width = vw;
+    vdFrame.height = vh;
+    await vSettle();
+    const overflow = vdoc().documentElement.scrollWidth - vwin().innerWidth;
+    assert(overflow <= 2, `AP ${label} no horizontal overflow (${overflow}px)`);
+    assert(v("uaoGuide").getBoundingClientRect().height > 20, `AP ${label} guide visible`);
+    assert(v("demoReplayBtn").getBoundingClientRect().width > 0, `AP ${label} Replay demo reachable`);
+  }
+  vdFrame.remove();
 }
 
 const base = "/universal-agent-orchestrator/";
@@ -1312,7 +1424,7 @@ try {
     once(browser, "exit").then(() => { throw Error("Browser exited early"); }),
   ]);
   if (result !== "ok") throw Error(result);
-  console.log("Browser integrity A-H, acceptance I-N, workspace O-Z, graph workspace AA-AG and dockable workspace AH-AM passed");
+  console.log("Browser integrity A-H, acceptance I-N, workspace O-Z, graph workspace AA-AG, dockable workspace AH-AM and interactive value demo AN-AP passed");
 } finally {
   server.close();
   server.closeAllConnections();

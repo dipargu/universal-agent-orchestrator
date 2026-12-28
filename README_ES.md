@@ -6,7 +6,7 @@
 
 Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
 
-> **Estado actual** — Hito `0.9.2` de la Edición Web Pública (espacio de trabajo acoplable y redimensionable). Pasaron 258 pruebas del núcleo y 66 del dashboard (324 en total), más la aceptación en Chromium A–AM (`320–1920` px CSS, acoplamiento por arrastre y menú accesible, divisiones, redimensionado, recarga real y zoom `100%–200%`) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
+> **Estado actual** — Hito `0.9.3` de la Edición Web Pública (demostración interactiva de valor de producto y eficiencia). Pasaron 258 pruebas del núcleo y 70 del dashboard (328 en total), más la aceptación en Chromium A–AP (`320–1920` px CSS, acoplamiento, divisiones, redimensionado, recarga real, zoom `100%–200%` y demostración interactiva de 5 etapas) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
 > **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €; publicación en GitHub Pages pendiente de despliegue en la URL prevista `https://dipargu.github.io/universal-agent-orchestrator/`).
 
 ---
@@ -26,7 +26,7 @@ UAO parte de la idea opuesta:
 
 ## Qué funciona hoy vs. qué viene en el MVP
 
-### Implementado y probado hoy (hasta 0.9.2)
+### Implementado y probado hoy (hasta 0.9.3)
 
 - **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
 - **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
@@ -78,7 +78,7 @@ Consulta el [formato JSON y sus límites](docs/ARCHITECTURE.md#formato-uao-works
 | **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
 | **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
 | **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 – 0.9.2** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad, grafo extensible jerárquico con resaltado semántico (`0.9.1`) y espacio de trabajo acoplable y redimensionable con pestañas, divisiones y persistencia de disposición (`0.9.2`) | **Implementada** (pendientes validación con personas, licencia y publicación autorizada en Pages) |
+| **0.8.0 – 0.9.3** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad, grafo extensible jerárquico con resaltado semántico (`0.9.1`), espacio de trabajo acoplable y redimensionable (`0.9.2`) y demostración interactiva guiada de valor y eficiencia con protección de datos del usuario (`0.9.3`) | **Implementada** (pendientes validación con personas, licencia y publicación autorizada en Pages) |
 | **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
 | **0.9** | Estabilización y preparación del lanzamiento | Planificada |
 | **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |
@@ -177,6 +177,8 @@ También puede abrirse directamente `demo/index.html` en un navegador moderno (`
 
 En **Guide**, selecciona cualquier paso, incluso si ya está completo. **Show me where** abre el panel y resalta el control sin activarlo. Desde cero, añade dos agentes para editar una conexión entre ellos.
 
+Para probar la propuesta de valor sin configurar nada, abre **Guide → Interactive value demo**: recorre en 5 pasos reales sobre el núcleo en navegador (1) contexto compartido `v1` + tarea de solo lectura con resultado simulado y copia al portapapeles, (2) actualización a `v2` con aviso `Outdated context`, (3) una operación permitida y dos denegadas evaluadas por `PermissionEngine` con auditoría HMAC-SHA256, (4) detección consultiva de redundancia (`Reuse recommended`, `applied: 0`, sin omisión automática) y (5) frontera honesta de medición (duraciones reales de reloj del navegador y contadores internos; salida del proveedor simulada; tokens reales, coste, cuota, actividad humana y ahorro medido explícitamente en `Unknown`). Si ya tienes datos en tu espacio de trabajo, aparece una confirmación explícita con opción de exportar antes de reemplazar, y **Replay demo** reinicia la demostración sin alterar tu disposición personalizada de paneles acoplables.
+
 Para completar **Share context, then duplicate**, rellena **Title** y **Content** en **Shared context**, pulsa **Add context** y después **Use in task**. En **Tasks**, comprueba **Shared context (optional)**, escribe una descripción y ejecuta una consulta de solo lectura con **Run task**. Cuando termine correctamente, pulsa **Duplicate** en esa misma fila. Consulta **Efficiency → Redundancy recommendations**. La copia conserva la versión adjunta y queda en cola. El paso exige que la recomendación vigente identifique como reutilizable el resultado de esa misma tarea. Un posible duplicado no basta. El contexto por sí solo no determina si se puede reutilizar un resultado.
 
 Para compilar en modo watch durante el desarrollo:
@@ -201,7 +203,7 @@ universal-agent-orchestrator/
 │   └── index.ts        # Punto de entrada público
 ├── scripts/            # Arranque local del Control Center y smoke script opt-in de Antigravity ACP
 ├── tests/              # Pruebas del núcleo, edición web, ACP, puente WSL y Control Center con node:test
-├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 66 pruebas)
+├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 70 pruebas)
 ├── demo/               # Edición web pública estática autónoma generada en LF (file:// y GitHub Pages)
 ├── tools/
 │   └── dev-runner/  # Herramienta interna temporalmente aparcada (fuera del núcleo)
@@ -223,7 +225,7 @@ universal-agent-orchestrator/
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
 - [`docs/DASHBOARD.md`](docs/DASHBOARD.md): documentación del dashboard y de la edición web pública.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-047).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-048).
 - [`docs/BACKLOG.md`](docs/BACKLOG.md): ideas futuras sin compromiso de MVP.
 - [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
 
