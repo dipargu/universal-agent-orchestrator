@@ -1321,11 +1321,15 @@ async function checks() {
   assert(v("eventList").textContent.includes("denied") || v("eventList").textContent.includes("Denied"), "AN step 3 denied event in Activity");
   assert(v("uaoGuide").textContent.includes("allowed") || v("wbFeedback").textContent.includes("denied"), "AN step 3 feedback reports allow/deny");
 
-  // Step 4: Advisory redundancy detection & reuse recommendation (not auto-skipped).
+  // Step 4: Advisory redundancy detection & reuse recommendation on active context (not auto-skipped).
   v("demoRunStepBtn").click();
   await wait(() => v("uaoGuide").textContent.includes("4 of 5 done"), "AN step 4 complete");
   assert(v("wbPane-efficiency").textContent.includes("Reuse recommended"), "AN step 4 Reuse recommended visible");
+  assert(!v("wbPane-efficiency").textContent.includes("historical context"), "AN step 4 uses active context, not historical");
   assert(v("inspector").textContent.includes("Reuse recommended"), "AN step 4 Inspector shows recommendation");
+  assert(v("inspector").textContent.includes("Implement settings form validation"), "AN step 4 duplicates Task 2");
+  assert(v("inspector").textContent.includes("v2: current") && v("inspector").textContent.includes("v1: current"), "AN step 4 attached contexts are current");
+  assert(v("wbTaskList").textContent.includes("Outdated context"), "AN step 4 Task 1 remains flagged Outdated context");
   // Cancel the queued duplicate explicitly -> increments Cancelled before invocation.
   const cancelDupBtn = [...v("inspector").querySelectorAll("button")].find(b => b.textContent === "Cancel task");
   assert(cancelDupBtn, "AN step 4 Cancel task button present on queued duplicate");
@@ -1369,6 +1373,7 @@ async function checks() {
   assert(v("uaoGuide").textContent.includes("0 of 5 done"), "AO explicit confirm started demo");
   v("demoRunAllBtn").click();
   await wait(() => v("uaoGuide").textContent.includes("5 of 5 done · Complete"), "AO Run all steps completed cleanly");
+  assert(v("uaoGuide").textContent.includes("2 executed, 1 queued"), "AO completion summary distinguishes queued unexecuted task");
 
   // AP: Desktop & Mobile usability check (1440x900 and 390x844) with zero horizontal overflow.
   for (const [vw, vh, label] of [[1440, 900, "desktop"], [390, 844, "mobile"]]) {

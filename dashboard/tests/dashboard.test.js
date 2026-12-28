@@ -3365,15 +3365,31 @@ describe("UAO 0.9.3 — Interactive Product Value and Efficiency Demonstration",
       assert.ok(snap.counts.denied >= 2, "Denied route and denied context write must be counted");
       assert.ok(snap.auditSnapshot.totalRecorded > auditBeforePerm, "PermissionAuditLog must record decisions");
 
-      // Step 4: Advisory redundancy detection & reuse recommendation (no auto-skip).
+      // Step 4: Advisory redundancy detection & reuse recommendation on active context (no auto-skip).
       await app.runInteractiveDemoStep("redundancy");
       snap = app._snap();
       const dup = snap.tasks.find((t) => t.task.id === app._demoState.ids.duplicateTaskId);
+      const task1AfterStep4 = snap.tasks.find((t) => t.task.id === app._demoState.ids.task1Id);
+      const task2AfterStep4 = snap.tasks.find((t) => t.task.id === app._demoState.ids.task2Id);
       assert.equal(dup.task.status, "queued", "Duplicate task must stay queued (never auto-skipped)");
       assert.equal(dup.efficiencyDecision?.kind, "reusable_result");
+      assert.equal(dup.efficiencyDecision?.candidateTaskId, task2AfterStep4.task.id, "Duplicate must match Task 2 with active context");
+      assert.equal(
+        dup.efficiencyDecision?.limitations.includes("superseded_context_version"),
+        false,
+        "Active-context duplicate must not carry superseded_context_version limitation"
+      );
+      assert.equal(dup.contextRefs.length, 2);
+      assert.ok(dup.contextRefs.every((r) => r.status === "active" && !r.stale), "Duplicate context refs must be active and current");
+      assert.ok(
+        task1AfterStep4.contextRefs.some((r) => r.status === "superseded" && r.stale),
+        "Task 1 must remain preserved as evidence of outdated context"
+      );
       assert.equal(snap.efficiencySummary.reuseRecommended, 1);
       assert.equal(snap.efficiencySummary.applied, 0);
+      assert.equal(snap.efficiencySummary.savings, "unknown");
       assert.match(doc.getElementById("wbPane-efficiency").textContent, /Reuse recommended/);
+      assert.doesNotMatch(doc.getElementById("wbPane-efficiency").textContent, /historical context/i);
 
       // Explicit user disposition: cancelling duplicate increments cancelledWithoutInvocation.
       app._handleCancelTask(dup.task.id);
@@ -3468,9 +3484,13 @@ describe("UAO 0.9.3 — Interactive Product Value and Efficiency Demonstration",
       // Run full demo once via Run all steps.
       doc.getElementById("guideDemoBtn").click();
       await app.runAllInteractiveDemoSteps();
-      assert.match(doc.getElementById("uaoGuide").textContent, /5 of 5 done · Complete/);
+      const guideTextAfterAll = doc.getElementById("uaoGuide").textContent;
+      assert.match(guideTextAfterAll, /5 of 5 done · Complete/);
+      assert.match(guideTextAfterAll, /2 executed, 1 queued \(?not executed\)?/);
       assert.equal(app._snap().tasks.length, 3);
       assert.equal(app._snap().contexts.length, 2);
+      assert.equal(app._snap().efficiencySummary.executed, 2);
+      assert.equal(app._snap().efficiencySummary.pending, 1);
 
       // Replay demo resets cleanly without accumulating tasks/contexts or touching custom layout prefs.
       doc.getElementById("demoReplayBtn").click();
@@ -3513,6 +3533,67 @@ describe("UAO 0.9.3 — Interactive Product Value and Efficiency Demonstration",
       assert.equal(copied, false);
       assert.match(doc.getElementById("wbFeedback").textContent, /Clipboard unavailable/);
       assert.match(doc.getElementById("inspector").textContent, /Define settings API contract/);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("distinguishes historical superseded-context reuse from current-context reuse and rejects cross-version reuse", async () => {
+    const doc = createDashboardDocument();
+    const app = new BrowserWorkbenchApp({
+      root: doc,
+      providerDelayMs: 0,
+      reducedMotion: () => true,
+    });
+    try {
+      doc.getElementById("guideDemoBtn").click();
+      await app.runInteractiveDemoStep("versioning");
+
+      const snapAfterV2 = app._snap();
+      const task1 = snapAfterV2.tasks.find((t) => t.task.id === app._demoState.ids.task1Id);
+
+      // 1. Same task description & agent on newer ui-spec v2 must NOT reuse Task 1's v1 result.
+      const onV2 = await app.workspace.createTask({
+        description: task1.task.description,
+        agentId: task1.task.assignedAgentId,
+        workEffect: "pure_query",
+        contextRefs: [{ scopeId: "workspace", contextId: "ui-spec", version: 2 }],
+        autoStart: false,
+      });
+      assert.equal(onV2.ok, true);
+      assert.equal(onV2.decision?.kind, "execute");
+      assert.equal(onV2.decision?.reason, "no_equivalent_work");
+
+      // 2. Explicitly duplicating Task 1 (pinned to superseded ui-spec v1) preserves historical-version
+      //    core semantics AND clearly labels it as historical context in Tasks, Efficiency, and Inspector.
+      const historicalDup = await app.workspace.createTask({
+        description: task1.task.description,
+        agentId: task1.task.assignedAgentId,
+        workEffect: "pure_query",
+        contextRefs: [{ scopeId: "workspace", contextId: "ui-spec", version: 1 }],
+        autoStart: false,
+      });
+      assert.equal(historicalDup.ok, true);
+      assert.equal(historicalDup.decision?.kind, "reusable_result");
+      assert.equal(historicalDup.decision?.candidateTaskId, task1.task.id);
+      assert.ok(historicalDup.decision?.limitations.includes("superseded_context_version"));
+
+      app.select("task", historicalDup.task.id);
+      assert.match(doc.getElementById("wbTaskList").textContent, /Historical reuse/);
+      assert.match(doc.getElementById("wbPane-efficiency").textContent, /Reuse recommended \(historical context\)/);
+      assert.match(doc.getElementById("inspector").textContent, /Reuse recommended \(historical context\)/);
+      assert.match(doc.getElementById("inspector").textContent, /superseded historical context version/i);
+      assert.match(doc.getElementById("inspector").textContent, /Historical version \(superseded\)/);
+
+      // 3. Invalidating ui-spec expires the historical recommendation cleanly.
+      const inv = app.workspace.invalidateContext({
+        contextId: "ui-spec",
+        expectedVersion: 2,
+        reason: "Retired",
+      });
+      assert.equal(inv.ok, true);
+      assert.equal(app._snap().efficiencySummary.reuseRecommended, 0);
+      assert.equal(app._snap().efficiencySummary.staleRecommendations, 1);
     } finally {
       app.dispose();
     }

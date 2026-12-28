@@ -84,8 +84,19 @@ function shortText(text, max) {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
+function isHistoricalContextReuse(decision, contextRefs = []) {
+  if (!decision || decision.kind !== "reusable_result") return false;
+  if (
+    Array.isArray(decision.limitations) &&
+    decision.limitations.includes("superseded_context_version")
+  ) {
+    return true;
+  }
+  return Array.isArray(contextRefs) && contextRefs.some((r) => r.status === "superseded");
+}
+
 // Plain-English wording for advisory efficiency decisions (never claims anything was applied).
-function explainDecision(decision, descById, ownDescription = "") {
+function explainDecision(decision, descById, ownDescription = "", contextRefs = []) {
   const candidateDesc = decision.candidateTaskId
     ? descById[decision.candidateTaskId]
     : undefined;
@@ -94,9 +105,15 @@ function explainDecision(decision, descById, ownDescription = "") {
       ? ` ("${shortText(candidateDesc, 40)}")`
       : "";
   if (decision.kind === "reusable_result") {
+    if (isHistoricalContextReuse(decision, contextRefs)) {
+      return {
+        title: "Reuse recommended (historical context)",
+        body: `An identical read-only task already succeeded on the same superseded historical context version${match}. This advisory match applies only to that pinned historical version—not to current context. Nothing was skipped automatically; cancel, run, or start a new task with the current context version.`,
+      };
+    }
     return {
       title: "Reuse recommended",
-      body: `An identical read-only task already succeeded${match}. Reusing its result would avoid repeating the work. Nothing was skipped automatically; you decide whether to run or cancel this one.`,
+      body: `An identical read-only task already succeeded with matching current context${match}. Reusing its result would avoid repeating the work. Nothing was skipped automatically; you decide whether to run or cancel this one.`,
     };
   }
   if (decision.kind === "in_flight_equivalent") {
@@ -2700,12 +2717,13 @@ export class BrowserWorkbenchApp {
         detail.append(info, controlsRow);
       }
 
+      const eff = snap.efficiencySummary;
       const hint = createEl(
         this._doc,
         "p",
         "guide-hint small",
         allDone
-          ? "All 5 value pillars verified on UAO's real browser core (provider output is simulated; tokens, cost, quota, and savings remain Unknown). Click any step to review, replay, or hide this guide."
+          ? `All 5 value pillars verified on UAO's real browser core (${eff.executed} executed, ${eff.pending} queued not executed, ${eff.cancelledWithoutInvocation} cancelled before run; provider output is simulated; tokens, cost, quota, and savings remain Unknown). Click any step to review, replay, or hide this guide.`
           : "Click any step to review, or run steps in order. Your panel docking layout is preserved."
       );
       el.append(head, list, detail);
@@ -3152,15 +3170,20 @@ export class BrowserWorkbenchApp {
         (efficiencyDecision.kind === "reusable_result" ||
           efficiencyDecision.kind === "potential_duplicate")
       ) {
+        const historicalReuse = isHistoricalContextReuse(efficiencyDecision, contextRefs);
         const tag = createEl(
           this._doc,
           "span",
           "wb-badge-reuse mono",
           efficiencyDecision.kind === "reusable_result"
-            ? "Reuse recommended"
+            ? historicalReuse
+              ? "Historical reuse"
+              : "Reuse recommended"
             : "Possible duplicate"
         );
-        tag.title = "Advisory only. Nothing was skipped automatically.";
+        tag.title = historicalReuse
+          ? "Advisory match for a superseded historical context version only (not current context). Nothing was skipped automatically."
+          : "Advisory only. Nothing was skipped automatically.";
         titleWrap.appendChild(tag);
       }
 
@@ -3489,7 +3512,12 @@ export class BrowserWorkbenchApp {
       );
     }
     for (const item of flagged) {
-      const exp = explainDecision(item.efficiencyDecision, descById, item.task.description);
+      const exp = explainDecision(
+        item.efficiencyDecision,
+        descById,
+        item.task.description,
+        item.contextRefs
+      );
       const row = createEl(this._doc, "div", "wb-rec");
       row.appendChild(createEl(this._doc, "strong", "", exp.title));
       row.appendChild(
@@ -3917,7 +3945,7 @@ export class BrowserWorkbenchApp {
     }
     if (this._isRecommendation(efficiencyDecision)) {
       const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
-      const exp = explainDecision(efficiencyDecision, descById, task.description);
+      const exp = explainDecision(efficiencyDecision, descById, task.description, contextRefs);
       body.appendChild(createEl(this._doc, "div", "section-label", "Efficiency recommendation"));
       const box = createEl(this._doc, "div", "wb-rec");
       box.append(
@@ -3977,6 +4005,18 @@ export class BrowserWorkbenchApp {
     if (efficiencyDecision) {
       addFact(this._doc, dl, "Decision", efficiencyDecision.kind, "mono");
       addFact(this._doc, dl, "Reason code", efficiencyDecision.reason, "mono");
+      if (isHistoricalContextReuse(efficiencyDecision, contextRefs)) {
+        addFact(
+          this._doc,
+          dl,
+          "Context currency",
+          "Historical version (superseded)",
+          "mono text-warn"
+        );
+      }
+      if (Array.isArray(efficiencyDecision.limitations) && efficiencyDecision.limitations.length > 0) {
+        addFact(this._doc, dl, "Limitations", efficiencyDecision.limitations.join(", "), "mono");
+      }
       addFact(this._doc, dl, "Applied automatically", "No (advisory)", "mono");
       addFact(this._doc, dl, "Measured savings", "Unknown", "mono muted");
     }

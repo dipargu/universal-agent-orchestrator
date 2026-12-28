@@ -1494,13 +1494,16 @@ export class BrowserWorkspaceEngine {
         category: "finding",
       });
 
-      // 6. Redundancy detection: queue an equivalent duplicate of Task 1 and evaluate efficiency.
+      // 6. Redundancy detection: queue an equivalent duplicate of Task 2 (active context) while Task 1 stays stale.
       await this.createTask({
-        description: "Define settings API contract",
-        agentId: "backend",
+        description: "Implement settings form validation",
+        agentId: "frontend",
         priority: "normal",
         workEffect: "pure_query",
-        contextRefs: [{ scopeId: DEFAULT_SCOPE, contextId: "ui-spec", version: uiSpec.record.version }],
+        contextRefs: [
+          { scopeId: DEFAULT_SCOPE, contextId: "ui-spec", version: uiSpecV2.record.version },
+          { scopeId: DEFAULT_SCOPE, contextId: "api-contract", version: apiContract.record.version },
+        ],
         autoStart: false,
       });
 

@@ -183,8 +183,25 @@ describe("Efficiency engine", () => {
     const historical = decide(engine, "new");
     assert.equal(historical.kind, "reusable_result");
     assert.ok(historical.limitations.includes("superseded_context_version"));
+    // A task referencing the newer v2 version must never reuse a v1 result.
+    add(engine, "on-v2");
+    engine.classifyTaskEffect(host, "on-v2", "pure_query");
+    engine.referenceTaskContext(host, "on-v2", { scopeId: "area", contextId: "item", version: 2 });
+    const v2Decision = decide(engine, "on-v2");
+    assert.equal(v2Decision.kind, "execute");
+    assert.equal(v2Decision.reason, "no_equivalent_work");
+    // Once a v2 task succeeds, an equivalent v2 task gets active-context reuse without superseded limitation.
+    await engine.startTask(host, "on-v2");
+    add(engine, "on-v2-dup");
+    engine.classifyTaskEffect(host, "on-v2-dup", "pure_query");
+    engine.referenceTaskContext(host, "on-v2-dup", { scopeId: "area", contextId: "item", version: 2 });
+    const v2Reuse = decide(engine, "on-v2-dup");
+    assert.equal(v2Reuse.kind, "reusable_result");
+    assert.equal(v2Reuse.candidateTaskId, "on-v2");
+    assert.equal(v2Reuse.limitations.includes("superseded_context_version"), false);
     engine.invalidateContext(host, "area", "item", { expectedVersion: 2 });
     assert.equal(decide(engine, "new").reason, "context_invalidated");
+    assert.equal(decide(engine, "on-v2-dup").reason, "context_invalidated");
   });
 
   it("filters candidates by permission before comparing and reveals no hidden work", async () => {

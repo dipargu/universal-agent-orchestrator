@@ -417,6 +417,18 @@ describe("BrowserWorkspaceEngine — authentic TaskEngine, PermissionEngine, Con
     assert.equal(ex1.snapshot.efficiencySummary.executed, 2);
     assert.equal(ex1.snapshot.efficiencySummary.pending, 1);
     assert.equal(ex1.snapshot.efficiencySummary.reuseRecommended, 1);
+    assert.equal(ex1.snapshot.efficiencySummary.applied, 0);
+    assert.equal(ex1.snapshot.efficiencySummary.savings, "unknown");
+    const exTask1 = ex1.snapshot.tasks[0];
+    const exTask2 = ex1.snapshot.tasks[1];
+    const exDup = ex1.snapshot.tasks[2];
+    assert.ok(exTask1?.contextRefs.some((r) => r.contextId === "ui-spec" && r.version === 1 && r.stale));
+    assert.ok(exTask2?.contextRefs.every((r) => !r.stale && r.status === "active"));
+    assert.equal(exDup?.task.status, "queued");
+    assert.equal(exDup?.efficiencyDecision?.kind, "reusable_result");
+    assert.equal(exDup?.efficiencyDecision?.candidateTaskId, exTask2?.task.id);
+    assert.equal(exDup?.efficiencyDecision?.limitations.includes("superseded_context_version"), false);
+    assert.ok(exDup?.contextRefs.every((r) => !r.stale && r.status === "active"));
     assert.ok(ex1.snapshot.counts.denied >= 2);
     assert.ok(
       ex1.snapshot.events.some(

@@ -6510,13 +6510,16 @@ class BrowserWorkspaceEngine {
                 text: "Settings form completed; ready for QA inspection.",
                 category: "finding",
             });
-            // 6. Redundancy detection: queue an equivalent duplicate of Task 1 and evaluate efficiency.
+            // 6. Redundancy detection: queue an equivalent duplicate of Task 2 (active context) while Task 1 stays stale.
             await this.createTask({
-                description: "Define settings API contract",
-                agentId: "backend",
+                description: "Implement settings form validation",
+                agentId: "frontend",
                 priority: "normal",
                 workEffect: "pure_query",
-                contextRefs: [{ scopeId: DEFAULT_SCOPE, contextId: "ui-spec", version: uiSpec.record.version }],
+                contextRefs: [
+                    { scopeId: DEFAULT_SCOPE, contextId: "ui-spec", version: uiSpecV2.record.version },
+                    { scopeId: DEFAULT_SCOPE, contextId: "api-contract", version: apiContract.record.version },
+                ],
                 autoStart: false,
             });
             return { ok: true, snapshot: this.getSnapshot() };
@@ -18118,7 +18121,7 @@ const VALUE_DEMO_STEPS = Object.freeze([
     actionLabel: "Run step 4",
     mechanism: "Real: EfficiencyEngine (advisory only · 0 auto-skipped)",
     objective:
-      "Queue an equivalent read-only duplicate task to see Reuse recommended. Nothing is skipped or run automatically; you decide to cancel or run.",
+      "Queue an equivalent read-only duplicate of Task 2 (active ui-spec v2 + api-contract v1) to see Reuse recommended while Task 1 remains flagged Outdated context. Nothing is skipped or run automatically; you decide to cancel or run.",
     target: ["efficiency", "wbEfficiencyRecs"],
   }),
   Object.freeze({
@@ -18190,7 +18193,7 @@ function summarizeDemoStepEvidence(stepId, snap, state) {
       ? task1.contextRefs.filter((r) => r.stale).length
       : 0;
     const versions = uiSpec ? uiSpec.history.length : 2;
-    return `ui-spec now has ${versions} versions (v1 preserved, v2 active); Task 1 shows ${staleCount} outdated reference while Task 2 uses v2.`;
+    return `ui-spec now has ${versions} versions (v1 preserved, v2 active); Task 1 shows ${staleCount} outdated reference while Task 2 uses active ui-spec v2 and api-contract v1.`;
   }
 
   if (stepId === "permissions") {
@@ -18217,7 +18220,7 @@ function summarizeDemoStepEvidence(stepId, snap, state) {
     }
     const kind = dup?.efficiencyDecision?.kind;
     if (kind === "reusable_result") {
-      return `Reuse recommended on queued duplicate (${eff.reuseRecommended} advisory, ${eff.applied} auto-applied). Cancel it in Tasks/Inspector to avoid re-running, or run it anyway.`;
+      return `Reuse recommended on queued duplicate of Task 2 using active context (ui-spec v2, api-contract v1) — ${eff.reuseRecommended} advisory, ${eff.applied} auto-applied; still queued (not executed). Task 1 remains flagged Outdated context.`;
     }
     return `Duplicate evaluated (${eff.evaluated} evaluated, ${eff.applied} auto-applied).`;
   }
@@ -18225,7 +18228,7 @@ function summarizeDemoStepEvidence(stepId, snap, state) {
   if (stepId === "honesty") {
     const m = snap.executionMetrics;
     const eff = snap.efficiencySummary;
-    return `Verified: ${eff.executed} executed, ${eff.cancelledWithoutInvocation} cancelled before run, provider=${m.includesSimulations ? "Simulated" : "None"}, tokens/cost/quota/savings=Unknown.`;
+    return `Verified: ${eff.executed} executed, ${eff.pending} queued (not executed), ${eff.cancelledWithoutInvocation} cancelled before run, provider=${m.includesSimulations ? "Simulated" : "None"}, tokens/cost/quota/savings=Unknown.`;
   }
 
   return "";
@@ -18422,15 +18425,20 @@ async function executeSingleStep(stepId, workspace, state) {
     }
 
     const dup = await workspace.createTask({
-      description: "Define settings API contract",
-      agentId: "backend",
+      description: "Implement settings form validation",
+      agentId: "frontend",
       priority: "normal",
       workEffect: "pure_query",
       contextRefs: [
         {
           scopeId: "workspace",
           contextId: state.ids.uiSpecId || "ui-spec",
-          version: state.ids.uiSpecV1 ?? 1,
+          version: state.ids.uiSpecV2 ?? 2,
+        },
+        {
+          scopeId: "workspace",
+          contextId: state.ids.apiContractId || "api-contract",
+          version: state.ids.apiContractV1 ?? 1,
         },
       ],
       autoStart: false,
@@ -18527,8 +18535,19 @@ function shortText(text, max) {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
+function isHistoricalContextReuse(decision, contextRefs = []) {
+  if (!decision || decision.kind !== "reusable_result") return false;
+  if (
+    Array.isArray(decision.limitations) &&
+    decision.limitations.includes("superseded_context_version")
+  ) {
+    return true;
+  }
+  return Array.isArray(contextRefs) && contextRefs.some((r) => r.status === "superseded");
+}
+
 // Plain-English wording for advisory efficiency decisions (never claims anything was applied).
-function explainDecision(decision, descById, ownDescription = "") {
+function explainDecision(decision, descById, ownDescription = "", contextRefs = []) {
   const candidateDesc = decision.candidateTaskId
     ? descById[decision.candidateTaskId]
     : undefined;
@@ -18537,9 +18556,15 @@ function explainDecision(decision, descById, ownDescription = "") {
       ? ` ("${shortText(candidateDesc, 40)}")`
       : "";
   if (decision.kind === "reusable_result") {
+    if (isHistoricalContextReuse(decision, contextRefs)) {
+      return {
+        title: "Reuse recommended (historical context)",
+        body: `An identical read-only task already succeeded on the same superseded historical context version${match}. This advisory match applies only to that pinned historical version—not to current context. Nothing was skipped automatically; cancel, run, or start a new task with the current context version.`,
+      };
+    }
     return {
       title: "Reuse recommended",
-      body: `An identical read-only task already succeeded${match}. Reusing its result would avoid repeating the work. Nothing was skipped automatically; you decide whether to run or cancel this one.`,
+      body: `An identical read-only task already succeeded with matching current context${match}. Reusing its result would avoid repeating the work. Nothing was skipped automatically; you decide whether to run or cancel this one.`,
     };
   }
   if (decision.kind === "in_flight_equivalent") {
@@ -21143,12 +21168,13 @@ class BrowserWorkbenchApp {
         detail.append(info, controlsRow);
       }
 
+      const eff = snap.efficiencySummary;
       const hint = createEl(
         this._doc,
         "p",
         "guide-hint small",
         allDone
-          ? "All 5 value pillars verified on UAO's real browser core (provider output is simulated; tokens, cost, quota, and savings remain Unknown). Click any step to review, replay, or hide this guide."
+          ? `All 5 value pillars verified on UAO's real browser core (${eff.executed} executed, ${eff.pending} queued not executed, ${eff.cancelledWithoutInvocation} cancelled before run; provider output is simulated; tokens, cost, quota, and savings remain Unknown). Click any step to review, replay, or hide this guide.`
           : "Click any step to review, or run steps in order. Your panel docking layout is preserved."
       );
       el.append(head, list, detail);
@@ -21595,15 +21621,20 @@ class BrowserWorkbenchApp {
         (efficiencyDecision.kind === "reusable_result" ||
           efficiencyDecision.kind === "potential_duplicate")
       ) {
+        const historicalReuse = isHistoricalContextReuse(efficiencyDecision, contextRefs);
         const tag = createEl(
           this._doc,
           "span",
           "wb-badge-reuse mono",
           efficiencyDecision.kind === "reusable_result"
-            ? "Reuse recommended"
+            ? historicalReuse
+              ? "Historical reuse"
+              : "Reuse recommended"
             : "Possible duplicate"
         );
-        tag.title = "Advisory only. Nothing was skipped automatically.";
+        tag.title = historicalReuse
+          ? "Advisory match for a superseded historical context version only (not current context). Nothing was skipped automatically."
+          : "Advisory only. Nothing was skipped automatically.";
         titleWrap.appendChild(tag);
       }
 
@@ -21932,7 +21963,12 @@ class BrowserWorkbenchApp {
       );
     }
     for (const item of flagged) {
-      const exp = explainDecision(item.efficiencyDecision, descById, item.task.description);
+      const exp = explainDecision(
+        item.efficiencyDecision,
+        descById,
+        item.task.description,
+        item.contextRefs
+      );
       const row = createEl(this._doc, "div", "wb-rec");
       row.appendChild(createEl(this._doc, "strong", "", exp.title));
       row.appendChild(
@@ -22360,7 +22396,7 @@ class BrowserWorkbenchApp {
     }
     if (this._isRecommendation(efficiencyDecision)) {
       const descById = Object.fromEntries(snap.tasks.map((t) => [t.task.id, t.task.description]));
-      const exp = explainDecision(efficiencyDecision, descById, task.description);
+      const exp = explainDecision(efficiencyDecision, descById, task.description, contextRefs);
       body.appendChild(createEl(this._doc, "div", "section-label", "Efficiency recommendation"));
       const box = createEl(this._doc, "div", "wb-rec");
       box.append(
@@ -22420,6 +22456,18 @@ class BrowserWorkbenchApp {
     if (efficiencyDecision) {
       addFact(this._doc, dl, "Decision", efficiencyDecision.kind, "mono");
       addFact(this._doc, dl, "Reason code", efficiencyDecision.reason, "mono");
+      if (isHistoricalContextReuse(efficiencyDecision, contextRefs)) {
+        addFact(
+          this._doc,
+          dl,
+          "Context currency",
+          "Historical version (superseded)",
+          "mono text-warn"
+        );
+      }
+      if (Array.isArray(efficiencyDecision.limitations) && efficiencyDecision.limitations.length > 0) {
+        addFact(this._doc, dl, "Limitations", efficiencyDecision.limitations.join(", "), "mono");
+      }
       addFact(this._doc, dl, "Applied automatically", "No (advisory)", "mono");
       addFact(this._doc, dl, "Measured savings", "Unknown", "mono muted");
     }

@@ -41,7 +41,7 @@ export const VALUE_DEMO_STEPS = Object.freeze([
     actionLabel: "Run step 4",
     mechanism: "Real: EfficiencyEngine (advisory only · 0 auto-skipped)",
     objective:
-      "Queue an equivalent read-only duplicate task to see Reuse recommended. Nothing is skipped or run automatically; you decide to cancel or run.",
+      "Queue an equivalent read-only duplicate of Task 2 (active ui-spec v2 + api-contract v1) to see Reuse recommended while Task 1 remains flagged Outdated context. Nothing is skipped or run automatically; you decide to cancel or run.",
     target: ["efficiency", "wbEfficiencyRecs"],
   }),
   Object.freeze({
@@ -113,7 +113,7 @@ export function summarizeDemoStepEvidence(stepId, snap, state) {
       ? task1.contextRefs.filter((r) => r.stale).length
       : 0;
     const versions = uiSpec ? uiSpec.history.length : 2;
-    return `ui-spec now has ${versions} versions (v1 preserved, v2 active); Task 1 shows ${staleCount} outdated reference while Task 2 uses v2.`;
+    return `ui-spec now has ${versions} versions (v1 preserved, v2 active); Task 1 shows ${staleCount} outdated reference while Task 2 uses active ui-spec v2 and api-contract v1.`;
   }
 
   if (stepId === "permissions") {
@@ -140,7 +140,7 @@ export function summarizeDemoStepEvidence(stepId, snap, state) {
     }
     const kind = dup?.efficiencyDecision?.kind;
     if (kind === "reusable_result") {
-      return `Reuse recommended on queued duplicate (${eff.reuseRecommended} advisory, ${eff.applied} auto-applied). Cancel it in Tasks/Inspector to avoid re-running, or run it anyway.`;
+      return `Reuse recommended on queued duplicate of Task 2 using active context (ui-spec v2, api-contract v1) — ${eff.reuseRecommended} advisory, ${eff.applied} auto-applied; still queued (not executed). Task 1 remains flagged Outdated context.`;
     }
     return `Duplicate evaluated (${eff.evaluated} evaluated, ${eff.applied} auto-applied).`;
   }
@@ -148,7 +148,7 @@ export function summarizeDemoStepEvidence(stepId, snap, state) {
   if (stepId === "honesty") {
     const m = snap.executionMetrics;
     const eff = snap.efficiencySummary;
-    return `Verified: ${eff.executed} executed, ${eff.cancelledWithoutInvocation} cancelled before run, provider=${m.includesSimulations ? "Simulated" : "None"}, tokens/cost/quota/savings=Unknown.`;
+    return `Verified: ${eff.executed} executed, ${eff.pending} queued (not executed), ${eff.cancelledWithoutInvocation} cancelled before run, provider=${m.includesSimulations ? "Simulated" : "None"}, tokens/cost/quota/savings=Unknown.`;
   }
 
   return "";
@@ -345,15 +345,20 @@ async function executeSingleStep(stepId, workspace, state) {
     }
 
     const dup = await workspace.createTask({
-      description: "Define settings API contract",
-      agentId: "backend",
+      description: "Implement settings form validation",
+      agentId: "frontend",
       priority: "normal",
       workEffect: "pure_query",
       contextRefs: [
         {
           scopeId: "workspace",
           contextId: state.ids.uiSpecId || "ui-spec",
-          version: state.ids.uiSpecV1 ?? 1,
+          version: state.ids.uiSpecV2 ?? 2,
+        },
+        {
+          scopeId: "workspace",
+          contextId: state.ids.apiContractId || "api-contract",
+          version: state.ids.apiContractV1 ?? 1,
         },
       ],
       autoStart: false,
