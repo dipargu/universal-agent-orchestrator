@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 
 async function checks() {
   function assert(ok, message) { if (!ok) throw Error(message); }
@@ -1414,25 +1416,110 @@ const server = createServer((req, res) => {
   res.setHeader("Content-Type", asset[0] + "; charset=utf-8");
   res.end(readFileSync(new URL(asset[1], import.meta.url)));
 });
+function isProcessGroupAlive(pid) {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== "ESRCH" && err?.code !== "EPERM";
+  }
+}
+
+async function waitForProcessGroupExit(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessGroupAlive(pid)) return true;
+    await delay(50);
+  }
+  return !isProcessGroupAlive(pid);
+}
+
+async function stopBrowser(child, exitedPromise) {
+  const isPosix = process.platform !== "win32";
+  const signalTree = signal => {
+    if (isPosix && child.pid) {
+      try { process.kill(-child.pid, signal); } catch {}
+    }
+    try { child.kill(signal); } catch {}
+  };
+
+  if (child.exitCode === null && child.signalCode === null) {
+    signalTree("SIGTERM");
+    await Promise.race([exitedPromise.catch(() => {}), delay(5000)]);
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    if (!isPosix && child.pid) {
+      const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      await Promise.race([once(killer, "exit").catch(() => {}), delay(3000)]);
+    }
+    signalTree("SIGKILL");
+    await Promise.race([exitedPromise.catch(() => {}), delay(3000)]);
+  }
+
+  // Reap lingering POSIX helper subprocesses (e.g., crashpad/storage) in the browser's process group.
+  if (isPosix && child.pid && isProcessGroupAlive(child.pid)) {
+    try { process.kill(-child.pid, "SIGTERM"); } catch {}
+    if (!(await waitForProcessGroupExit(child.pid, 1500))) {
+      try { process.kill(-child.pid, "SIGKILL"); } catch {}
+      await waitForProcessGroupExit(child.pid, 1500);
+    }
+  }
+}
+
+async function removeProfileDir(dir) {
+  const retryable = new Set(["ENOTEMPTY", "EBUSY", "EPERM", "EACCES"]);
+  for (let attempt = 1; attempt <= 20; attempt++) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (!retryable.has(err?.code) || attempt === 20) throw err;
+      await delay(Math.min(100 * attempt, 500));
+    }
+  }
+}
+
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 mkdirSync("tmp", { recursive: true });
 const profile = mkdtempSync(join(process.cwd(), "tmp", "uao-browser-"));
 const browser = spawn(process.argv[2] || "chromium", [
   "--headless=new", "--window-size=1920,1080", "--disable-background-networking", "--disable-sync", "--no-first-run",
-  "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+  "--disable-component-update", "--disable-crash-reporter", "--disable-breakpad",
+  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
   "--user-data-dir=" + profile, "http://127.0.0.1:" + server.address().port,
-], { windowsHide: true, stdio: "ignore" });
+], { detached: process.platform !== "win32", windowsHide: true, stdio: "ignore" });
+const browserExited = new Promise((resolve, reject) => {
+  browser.once("exit", (code, signal) => resolve({ code, signal }));
+  browser.once("error", reject);
+});
+let primaryError;
 try {
   const [result] = await Promise.race([
     once(server, "result", { signal: AbortSignal.timeout(90000) }),
-    once(browser, "exit").then(() => { throw Error("Browser exited early"); }),
+    browserExited.then(({ code, signal }) => {
+      throw Error(`Browser exited early (code=${code}, signal=${signal})`);
+    }),
   ]);
   if (result !== "ok") throw Error(result);
   console.log("Browser integrity A-H, acceptance I-N, workspace O-Z, graph workspace AA-AG, dockable workspace AH-AM and interactive value demo AN-AP passed");
+} catch (err) {
+  primaryError = err;
+  throw err;
 } finally {
   server.close();
   server.closeAllConnections();
-  if (browser.kill()) await once(browser, "exit");
-  rmSync(profile, { recursive: true, force: true, maxRetries: 10 });
+  await stopBrowser(browser, browserExited);
+  try {
+    await removeProfileDir(profile);
+  } catch (cleanupErr) {
+    if (primaryError) {
+      console.error("Failed to remove temporary Chromium profile:", cleanupErr);
+    } else {
+      throw cleanupErr;
+    }
+  }
 }

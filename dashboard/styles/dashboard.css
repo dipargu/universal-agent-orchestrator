@@ -2769,6 +2769,7 @@ html:has(.web) { overflow: visible; }
 .web .local-task-list, .web .local-result-pre, .web .event-list { max-height: none; overflow: visible; }
 .web .local-task-select { flex-direction: column; align-items: stretch; gap: 6px; padding: 0; width: 100%; }
 .web .local-task-title, .web .local-task-meta, .web .local-task-actions, .web .local-form-actions, .web .editor-actions { flex-wrap: wrap; gap: 8px; overflow: visible; }
+.web .local-task-actions { flex: 0 1 auto; max-width: 100%; }
 .web .local-task-desc { flex: 1 1 100%; order: 2; white-space: normal; font-size: 14px; overflow: visible; }
 .web .local-form-actions button { flex: 1 1 auto; }
 .web .local-result-pre { font-size: 13px; font-family: var(--mono); }
