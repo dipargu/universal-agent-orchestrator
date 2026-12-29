@@ -1,0 +1,22 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot[bot]
+  categories:
+    - title: Security
+      labels:
+        - "type: security"
+    - title: Features
+      labels:
+        - "type: feature"
+    - title: Bug Fixes
+      labels:
+        - "type: bug"
+    - title: Documentation
+      labels:
+        - "area: docs"
+    - title: Other Changes
+      labels:
+        - "*"

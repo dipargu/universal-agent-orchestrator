@@ -1,0 +1,57 @@
+name: Provider Adapter Proposal
+description: Propose a new provider adapter implementing UAO's Provider contract
+title: "[Provider]: "
+labels: ["type: feature", "area: providers"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Provider adapters live in `src/providers/` behind `src/contracts/provider.ts` and are strictly excluded from the Public Web Edition (`demo/`). Do not include real credentials or API keys in this form.
+
+  - type: input
+    id: provider-name
+    attributes:
+      label: Target provider or CLI
+      placeholder: "e.g. Codex CLI, OpenCode ACP, Ollama local API"
+    validations:
+      required: true
+
+  - type: textarea
+    id: protocol
+    attributes:
+      label: Protocol and transport
+      description: Specify the wire protocol (e.g. ACP stdio JSON-RPC, official CLI subcommand, or official HTTP API) and whether it can reuse AcpProvider.
+    validations:
+      required: true
+
+  - type: textarea
+    id: capabilities
+    attributes:
+      label: Actual supported capabilities
+      description: Clarify what is genuinely supported vs. unknown (text output, cooperative AbortSignal cancellation, verifiable token usage reporting, tool restrictions).
+    validations:
+      required: true
+
+  - type: textarea
+    id: isolation
+    attributes:
+      label: Isolation and security requirements
+      description: "Explain subprocess controls (`shell: false`, constrained env, fail-closed permission callbacks, confirmed child exit) and OS-specific limitations."
+    validations:
+      required: true
+
+  - type: textarea
+    id: credentials
+    attributes:
+      label: Credential requirements
+      description: Explain how host authentication works without hardcoded secrets, session cookies, or bypassing provider terms.
+    validations:
+      required: true
+
+  - type: textarea
+    id: offline-testing
+    attributes:
+      label: Offline testing compatibility
+      description: How can this adapter be tested deterministically offline in `npm test` using a process double or mock transport with zero network calls?
+    validations:
+      required: true

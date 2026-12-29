@@ -1,10 +1,27 @@
 {
   "name": "universal-agent-orchestrator",
-  "version": "0.1.0",
-  "description": "Vendor-agnostic multi-agent orchestration platform.",
+  "version": "1.0.0",
+  "description": "Orchestrate AI agents with shared context, explicit permissions, and deterministic control.",
   "private": true,
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
+  "homepage": "https://dipargu.github.io/universal-agent-orchestrator/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dipargu/universal-agent-orchestrator.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dipargu/universal-agent-orchestrator/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-orchestration",
+    "typescript",
+    "permissions",
+    "shared-context",
+    "local-first",
+    "zero-dependencies"
+  ],
   "engines": {
     "node": ">=22.0.0",
     "npm": ">=10.0.0"

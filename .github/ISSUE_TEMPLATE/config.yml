@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/dipargu/universal-agent-orchestrator/security/advisories/new
+    about: Report security issues privately via GitHub Security Advisories (requires owner activation of Private Vulnerability Reporting; see SECURITY.md).
+  - name: Questions and General Discussions
+    url: https://github.com/dipargu/universal-agent-orchestrator/discussions
+    about: Ask questions, discuss architecture ideas, or share feedback once GitHub Discussions is enabled.

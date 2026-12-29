@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a reproducible defect in UAO (do not report security vulnerabilities here)
+title: "[Bug]: "
+labels: ["type: bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. **Do not report security vulnerabilities in public issues** — use private vulnerability reporting as described in `SECURITY.md`. Never paste API keys, tokens, credentials, or personal data.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected UAO edition or component
+      options:
+        - Public Web Edition (demo/)
+        - Core Engine (src/core/ or src/contracts/)
+        - Local Control Center (src/control-center/)
+        - Provider Adapters (src/providers/ or src/adapters/)
+        - Build, Tests, or Documentation
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "e.g. Windows 11, Ubuntu 24.04 (WSL2), macOS 15"
+    validations:
+      required: true
+
+  - type: input
+    id: runtime
+    attributes:
+      label: Relevant Node.js or browser version
+      placeholder: "e.g. Node.js 22.12.0, Chrome 131"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction steps
+      description: Provide the smallest sequence of steps or commands that reproduces the issue.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include relevant non-sensitive error messages or console output.
+    validations:
+      required: true

@@ -1,0 +1,108 @@
+name: Deploy Public Web Edition to GitHub Pages
+
+# First deployment is intentionally manual (workflow_dispatch only) and restricted to main.
+# After the owner verifies the initial public deployment, automatic deployments on push to main
+# can be enabled by uncommenting the push trigger below:
+#
+# on:
+#   push:
+#     branches: [main]
+#   workflow_dispatch:
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build and Verify Exact Commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Verify zero runtime dependencies
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (Object.keys(pkg.dependencies ?? {}).length !== 0) {
+              throw new Error("Expected 0 runtime dependencies");
+            }
+          '
+
+      - name: Install devDependencies cleanly
+        run: npm ci
+
+      - name: Build TypeScript core
+        run: npm run build
+
+      - name: Typecheck core and tests
+        run: npm run typecheck
+
+      - name: Run automated core test suite
+        run: npm test
+
+      - name: Regenerate and verify deterministic demo artifacts
+        run: |
+          node dashboard/scripts/build-demo.mjs
+          git diff --exit-code -- demo/ dashboard/src/uao-browser-core.js
+          node -e '
+            const fs = require("node:fs");
+            const html = fs.readFileSync("demo/index.html", "utf8");
+            if (!html.includes("./dashboard.css") || !html.includes("./demo-bundle.js")) {
+              throw new Error("demo/index.html must use relative ./ asset paths for /universal-agent-orchestrator/");
+            }
+          '
+
+      - name: Run dashboard test suite
+        run: node --test dashboard/tests/dashboard.test.js
+
+      - name: Run Chromium browser-integrity suite under /universal-agent-orchestrator/
+        run: |
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            echo "No suitable Chromium/Chrome binary found in PATH" >&2
+            exit 1
+          fi
+          node dashboard/tests/browser-integrity.mjs "$CHROME_BIN"
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7735b # v5.0.0
+
+      - name: Upload only generated demo/ directory
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda469b7f198 # v3.0.3
+        with:
+          path: demo
+
+  deploy:
+    name: Deploy demo/ to GitHub Pages
+    needs: build-and-verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db904a5bc53ae942b03afc95097f5a2bab63ca # v4.0.5

@@ -98,7 +98,7 @@ Estados: `propuesta`, `aceptada`, `reemplazada`.
 ## ADR-007 — Licencia y publicación pendientes
 
 - **Fecha:** 2026-12-16
-- **Estado:** propuesta
+- **Estado:** reemplazada por [ADR-050](#adr-050)
 
 **Contexto:** el proyecto aspira a ser open source, pero no hay licencia ni gobernanza acordadas.
 
@@ -1094,3 +1094,21 @@ Tras consolidar la identidad visual (`0.9.0`) y el lienzo extensible con cámara
 - **Consecuencias y límites:**
   - Cero nuevas dependencias de runtime, cero cambios de arquitectura y cero publicaciones o cambios de visibilidad ejecutados automáticamente.
   - Quedan pendientes de decisión y autorización expresa del propietario antes de `1.0.0`: selección y aplicación de licencia open source (`Apache-2.0` recomendada o `MIT` como alternativa), decisión sobre los correos personales presentes en metadatos del historial Git existente, actualización de metadatos de `package.json`, y activación de GitHub Pages bajo `/universal-agent-orchestrator/`.
+
+---
+
+<a id="adr-050"></a>
+
+## ADR-050 — Licencia Apache-2.0, preparación del lanzamiento open source 1.0.0, CI y GitHub Pages
+
+- **Fecha:** 2026-12-29
+- **Estado:** aceptada e implementada (`feature/release-1.0.0`, pendiente de autorización final de publicación)
+- **Contexto:** Tras cerrar la auditoría de seguridad y preparación `0.9.4` ([ADR-049](#adr-049)), era necesario formalizar la licencia open source definitiva (cerrando [ADR-007](#adr-007)), preparar los archivos de salud del repositorio, configurar CI y despliegue estático seguro en GitHub Pages, y documentar un plan reversible de remediación de privacidad del historial Git antes de exponer el repositorio públicamente.
+- **Decisión:**
+  1. **Licencia Apache-2.0 y metadatos del paquete:** Adoptar el texto oficial completo y sin modificaciones de **Apache License, Version 2.0** (`LICENSE`), documentar la auditoría real de dependencias de desarrollo y la ausencia de redistribución de terceros (`THIRD_PARTY_NOTICES.md`, sin archivo `NOTICE` al no existir redistribución que lo requiera), y actualizar `package.json` y `package-lock.json` a `version: "1.0.0"`, `license: "Apache-2.0"`, `repository`, `homepage` y `bugs`, manteniendo `private: true` para impedir publicaciones accidentales en npm (sin implicar control de visibilidad en GitHub).
+  2. **Documentación bilingüe minimalista, identidad visual aprobada y salud comunitaria:** Rediseñar `README.md` y `README_ES.md` como páginas de aterrizaje concisas integrando los activos visuales definitivos aprobados por el propietario (`docs/assets/uao-logo.svg` para tema oscuro, `docs/assets/uao-logo-on-light.svg` para tema claro y respaldo, `docs/assets/uao-workspace-preview.png` como captura principal, y `docs/assets/uao-social-preview.png` listo para carga manual en GitHub; conservando intactos los archivos previos de `docs/assets/`), mover los procedimientos avanzados a `DEVELOPMENT.md`, añadir `CODE_OF_CONDUCT.md` y `CONTRIBUTING.md`, ampliar `SECURITY.md` con reporte privado en GitHub y límites explícitos de Secret Scanning / Push Protection, y crear plantillas válidas en `.github/` (`ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE.md`, `release.yml`, `dependabot.yml`).
+  3. **CI con privilegios mínimos y GitHub Pages manual inicial:** Añadir `.github/workflows/ci.yml` (`contents: read`, acciones oficiales fijadas por SHA de commit, verificación de cero dependencias de runtime, build, typecheck, `npm test`, regeneración determinista de `demo/`, pruebas del dashboard y suite Chromium `A–AP`) y `.github/workflows/pages.yml` restringido a `main` y activado inicialmente solo mediante `workflow_dispatch` para publicar únicamente `demo/` tras superar la verificación completa del mismo commit.
+  4. **Privacidad previa a publicación:** Mantener bloqueada la publicación pública hasta que el propietario apruebe y ejecute (o acepte explícitamente el riesgo de) el plan reversible de remediación de metadatos de correo del historial Git documentado en `docs/PUBLISHING.md`, sin reescribir historial ni modificar ajustes remotos de forma automática.
+- **Consecuencias y límites:**
+  - Cero nuevas funcionalidades de producto, cero dependencias de runtime y preservación íntegra de las `332` pruebas automatizadas y los `42` escenarios Chromium (`A–AP`).
+  - Los flujos de GitHub Actions, las insignias públicas de CI/Pages, la activación de GitHub Pages, Private Vulnerability Reporting y la carga manual del Social Preview (`docs/assets/uao-social-preview.png`) en GitHub permanecen pendientes de verificación tras la publicación autorizada.

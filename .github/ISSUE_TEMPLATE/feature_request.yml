@@ -1,0 +1,45 @@
+name: Feature Request
+description: Propose a concrete improvement aligned with UAO's orchestration philosophy
+title: "[Feature]: "
+labels: ["type: feature"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        UAO prioritizes engineering quality per token consumed, deterministic permissions, zero runtime dependencies in the core, and honest reporting of capabilities and metrics. Please check `docs/ROADMAP.md` and `docs/BACKLOG.md` before proposing duplicates.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Concrete problem being solved
+      description: What limitation, workflow friction, or missing capability does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alignment
+    attributes:
+      label: Alignment with UAO philosophy
+      description: How does this preserve deterministic permissions, zero runtime dependencies (or justified boundaries), and honest metrics?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Could this be implemented as an optional adapter or extension?
+      options:
+        - Yes — optional provider adapter or extension
+        - Partially — small core contract extension + optional adapter
+        - No — requires changes inside UAO core or dashboard
+        - Unsure
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected user or developer workflow and any known constraints.
+    validations:
+      required: true
