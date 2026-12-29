@@ -1074,3 +1074,23 @@ Tras consolidar la identidad visual (`0.9.0`) y el lienzo extensible con cámara
 - **Consecuencias y límites:**
   - La demostración es repetible, compatible con escritorios y móviles (`390–1440` px) y con disposiciones personalizadas de paneles acoplables, y deja intactos los 324 tests previos más 4 nuevas pruebas unitarias/integración (`328` totales) y 3 nuevos escenarios en Chromium (`A–AP`).
   - La inferencia sigue siendo determinista simulada en navegador; los ahorros reales de tokens solo podrán medirse en fases posteriores cuando existan proveedores reales con telemetría verificable de consumo.
+
+---
+
+<a id="adr-049"></a>
+
+## ADR-049 — Auditoría de seguridad, privacidad, documentación definitiva y preparación de publicación (UAO 0.9.4)
+
+- **Fecha:** 2026-12-29
+- **Estado:** Aceptada e implementada (`feature/release-readiness-0.9.4`).
+- **Contexto:** Tras superar la verificación visual del propietario sobre `0.9.3` y su hotfix de contexto histórico (`1d3bbf5`), era necesario realizar una auditoría basada en evidencia de seguridad, privacidad, historial Git, licencias, documentación bilingüe, activos visuales reales y preparación estática de GitHub Pages antes del hito público `1.0.0`.
+- **Decisión:**
+  1. **Correcciones de seguridad y regresiones confirmadas:**
+     - Corregir en `src/control-center/local-server.ts` la construcción de URL para IPv6 loopback (`host === "::1"` -> `http://[::1]`) y añadir `/src/graph-layout.js` a `STATIC_ASSET_ALLOWLIST` para restaurar la carga completa del Control Center local tras `0.9.1`.
+     - Endurecer en defensa en profundidad `BrowserWorkspaceEngine` reservando `"prototype"` como identificador de trabajador y validando `addAgent.description` con `containsKnownSecret`, y endurecer `decodeDockLayout` en `dashboard/src/dock-layout-model.js` rechazando claves inesperadas (incluido `__proto__`) dentro de `zones` y `panelPrefs`.
+  2. **Separación explícita de fronteras y documentación definitiva:**
+     - Documentar en `SECURITY.md`, `README.md` y `README_ES.md` la distinción explícita entre el modelo funcional de políticas en cliente de la Edición Web Pública y una frontera de seguridad real del host, manteniendo sin cambios el estado pendiente de licencia (`ADR-007`, `private: true`, `UNLICENSED`) hasta confirmación del propietario.
+     - Sustituir placeholders y comentarios de borrador del `README.md` por activos visuales reales (banner SVG `docs/assets/uao-banner.svg` y 3 capturas reales en Chrome de la Edición Web Pública) y añadir `CHANGELOG.md`, `docs/RELEASE_NOTES_0.9.4.md` y `docs/PUBLISHING.md`.
+- **Consecuencias y límites:**
+  - Cero nuevas dependencias de runtime, cero cambios de arquitectura y cero publicaciones o cambios de visibilidad ejecutados automáticamente.
+  - Quedan pendientes de decisión y autorización expresa del propietario antes de `1.0.0`: selección y aplicación de licencia open source (`Apache-2.0` recomendada o `MIT` como alternativa), decisión sobre los correos personales presentes en metadatos del historial Git existente, actualización de metadatos de `package.json`, y activación de GitHub Pages bajo `/universal-agent-orchestrator/`.

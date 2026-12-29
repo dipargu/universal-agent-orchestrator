@@ -5494,8 +5494,8 @@ function agentIdRoot(name, readOnly) {
         .replace(/^-+|-+$/g, "")
         .slice(0, maxBase)
         .replace(/-+$/, "");
-    // Keep writable worker IDs outside the read-only policy namespace.
-    const reserved = ["operator", "constructor", "review"].includes(baseSlug) || /-readonly(?:-|$)/.test(baseSlug);
+    // Keep writable worker IDs outside reserved and prototype-sensitive namespaces.
+    const reserved = ["operator", "constructor", "prototype", "review"].includes(baseSlug) || /-readonly(?:-|$)/.test(baseSlug);
     const rootBase = !baseSlug || (!readOnly && reserved) ? "worker" : baseSlug;
     return readOnly ? `${rootBase}-readonly` : rootBase;
 }
@@ -5959,8 +5959,11 @@ class BrowserWorkspaceEngine {
     addAgent(input, restoredId) {
         const name = input.name.trim();
         const specialty = input.specialty.trim();
-        if (containsKnownSecret(name) || containsKnownSecret(specialty)) {
-            return { ok: false, reason: "Remove credentials from the agent name or role." };
+        const description = input.description?.trim();
+        if (containsKnownSecret(name) ||
+            containsKnownSecret(specialty) ||
+            (description !== undefined && containsKnownSecret(description))) {
+            return { ok: false, reason: "Remove credentials from the agent name, role, or description." };
         }
         if (!name || name.length > 40) {
             return { ok: false, reason: "Agent name must be 1 to 40 characters." };
@@ -15732,9 +15735,24 @@ function decodeDockLayout(raw) {
       return { ok: false, reason: `Unexpected layout field "${key}".`, layout: fallback };
     }
   }
+  for (const key of Object.keys(parsed.zones)) {
+    if (!DOCK_ZONE_SET.has(key)) {
+      return { ok: false, reason: `Unexpected zone "${key}".`, layout: fallback };
+    }
+  }
   for (const z of DOCK_ZONES) {
     if (parsed.zones[z] !== undefined && !isDockPlainObject(parsed.zones[z])) {
       return { ok: false, reason: `Invalid zone "${z}".`, layout: fallback };
+    }
+  }
+  if (parsed.panelPrefs !== undefined) {
+    if (!isDockPlainObject(parsed.panelPrefs)) {
+      return { ok: false, reason: "Invalid panel preferences map.", layout: fallback };
+    }
+    for (const key of Object.keys(parsed.panelPrefs)) {
+      if (!DOCK_PANEL_SET.has(key)) {
+        return { ok: false, reason: `Unexpected panel preference "${key}".`, layout: fallback };
+      }
     }
   }
   return {

@@ -3598,4 +3598,33 @@ describe("UAO 0.9.3 — Interactive Product Value and Efficiency Demonstration",
       app.dispose();
     }
   });
+
+  it("rejects prototype-pollution keys in dock layout JSON and workspace imports", () => {
+    for (const badLayout of [
+      '{"format":"uao-layout","version":1,"zones":{"__proto__":{"polluted":true},"left":{"size":300,"groups":[]}}}',
+      '{"format":"uao-layout","version":1,"zones":{"left":{"size":300,"groups":[]}},"panelPrefs":{"__proto__":{"zone":"left"}}}',
+      '{"format":"uao-layout","version":1,"zones":{"unknownZone":{"size":300,"groups":[]}}}',
+      '{"format":"uao-layout","version":1,"zones":{"left":{"size":300,"groups":[]}},"panelPrefs":{"unknownPanel":{"zone":"left"}}}',
+    ]) {
+      const dec = decodeDockLayout(badLayout);
+      assert.equal(dec.ok, false);
+      assert.deepEqual(dec.layout.zones.left.groups[0].tabs, ["tasks"]);
+    }
+
+    const baseAgent = {
+      id: "orchestrator",
+      name: "Orchestrator",
+      role: "Main agent · routing & policy",
+      icon: "hub",
+      contextWriteAllowed: true,
+      x: 0,
+      y: 0,
+    };
+    const protoWorkspace =
+      '{"format":"uao-workspace","version":1,"preset":"empty","guideHidden":false,"zoom":1,"agents":[' +
+      JSON.stringify(baseAgent) +
+      '],"routes":[],"contexts":[],"view":{"layouts":{"lr":{"__proto__":{"x":0,"y":0}}}}}';
+    assert.throws(() => decodeWorkspace(protoWorkspace), /unknown agent/i);
+    assert.equal(({}).polluted, undefined);
+  });
 });

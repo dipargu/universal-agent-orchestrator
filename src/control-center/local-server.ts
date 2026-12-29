@@ -95,6 +95,10 @@ const STATIC_ASSET_ALLOWLIST: ReadonlyMap<
     { relPath: "src/model.js", contentType: "text/javascript; charset=utf-8" },
   ],
   [
+    "/src/graph-layout.js",
+    { relPath: "src/graph-layout.js", contentType: "text/javascript; charset=utf-8" },
+  ],
+  [
     "/src/policy-store.js",
     { relPath: "src/policy-store.js", contentType: "text/javascript; charset=utf-8" },
   ],
@@ -1645,7 +1649,8 @@ export function createControlCenterServer(
     const method = (req.method ?? "GET").toUpperCase();
     let pathname: string;
     try {
-      const parsedUrl = new URL(req.url ?? "/", `http://${host}`);
+      const urlHost = host === "::1" ? "[::1]" : host;
+      const parsedUrl = new URL(req.url ?? "/", `http://${urlHost}`);
       pathname = parsedUrl.pathname;
     } catch {
       sendError(res, 400, "invalid_url", "Malformed request URL.");

@@ -367,8 +367,8 @@ function agentIdRoot(name: string, readOnly: boolean): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, maxBase)
     .replace(/-+$/, "");
-  // Keep writable worker IDs outside the read-only policy namespace.
-  const reserved = ["operator", "constructor", "review"].includes(baseSlug) || /-readonly(?:-|$)/.test(baseSlug);
+  // Keep writable worker IDs outside reserved and prototype-sensitive namespaces.
+  const reserved = ["operator", "constructor", "prototype", "review"].includes(baseSlug) || /-readonly(?:-|$)/.test(baseSlug);
   const rootBase = !baseSlug || (!readOnly && reserved) ? "worker" : baseSlug;
   return readOnly ? `${rootBase}-readonly` : rootBase;
 }
@@ -885,8 +885,13 @@ export class BrowserWorkspaceEngine {
   addAgent(input: AddAgentInput, restoredId?: AgentId): WorkspaceActionResult<{ readonly agent: WorkspaceAgentDescriptor }> {
     const name = input.name.trim();
     const specialty = input.specialty.trim();
-    if (containsKnownSecret(name) || containsKnownSecret(specialty)) {
-      return { ok: false, reason: "Remove credentials from the agent name or role." };
+    const description = input.description?.trim();
+    if (
+      containsKnownSecret(name) ||
+      containsKnownSecret(specialty) ||
+      (description !== undefined && containsKnownSecret(description))
+    ) {
+      return { ok: false, reason: "Remove credentials from the agent name, role, or description." };
     }
     if (!name || name.length > 40) {
       return { ok: false, reason: "Agent name must be 1 to 40 characters." };

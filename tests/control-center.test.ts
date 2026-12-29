@@ -1893,4 +1893,58 @@ describe("Local Control Center — 0.7-B-R targeted remediation regressions (B2,
       await noStartServer.stop();
     }
   });
+
+  it("handles IPv6 loopback (::1) requests and serves /src/graph-layout.js while rejecting path traversal", async () => {
+    const server = createControlCenterServer({ host: "::1", port: 0, mockDelayMs: 10 });
+    const addr = await server.start();
+    const auth = server.getAuthHeaders();
+
+    try {
+      const fetchV6 = (reqPath: string, headers: Record<string, string>) =>
+        new Promise<RawHttpResponse>((resolve, reject) => {
+          const req = http.request(
+            {
+              host: "::1",
+              port: addr.port,
+              method: "GET",
+              path: reqPath,
+              headers,
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () => {
+                resolve({
+                  statusCode: res.statusCode ?? 0,
+                  headers: res.headers,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+
+      const hostHeader = `[::1]:${addr.port}`;
+      const indexRes = await fetchV6("/", { Host: hostHeader });
+      assert.equal(indexRes.statusCode, 200);
+      assert.ok(indexRes.body.includes("/src/local-main.js"));
+
+      const layoutModRes = await fetchV6("/src/graph-layout.js", { Host: hostHeader });
+      assert.equal(layoutModRes.statusCode, 200);
+      assert.ok(layoutModRes.body.includes("computeCameraViewBox"));
+
+      const stateRes = await fetchV6("/api/state", {
+        Host: hostHeader,
+        Authorization: auth["Authorization"]!,
+      });
+      assert.equal(stateRes.statusCode, 200);
+
+      const traversalRes = await fetchV6("/src/../package.json", { Host: hostHeader });
+      assert.equal(traversalRes.statusCode, 404);
+    } finally {
+      await server.stop();
+    }
+  });
 });

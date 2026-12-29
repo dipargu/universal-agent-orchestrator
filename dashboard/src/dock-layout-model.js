@@ -791,9 +791,24 @@ export function decodeDockLayout(raw) {
       return { ok: false, reason: `Unexpected layout field "${key}".`, layout: fallback };
     }
   }
+  for (const key of Object.keys(parsed.zones)) {
+    if (!DOCK_ZONE_SET.has(key)) {
+      return { ok: false, reason: `Unexpected zone "${key}".`, layout: fallback };
+    }
+  }
   for (const z of DOCK_ZONES) {
     if (parsed.zones[z] !== undefined && !isDockPlainObject(parsed.zones[z])) {
       return { ok: false, reason: `Invalid zone "${z}".`, layout: fallback };
+    }
+  }
+  if (parsed.panelPrefs !== undefined) {
+    if (!isDockPlainObject(parsed.panelPrefs)) {
+      return { ok: false, reason: "Invalid panel preferences map.", layout: fallback };
+    }
+    for (const key of Object.keys(parsed.panelPrefs)) {
+      if (!DOCK_PANEL_SET.has(key)) {
+        return { ok: false, reason: `Unexpected panel preference "${key}".`, layout: fallback };
+      }
     }
   }
   return {

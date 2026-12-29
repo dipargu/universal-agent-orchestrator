@@ -529,4 +529,28 @@ describe("Browser workspace integrity", () => {
     assert.equal(ws.getSnapshot().tasks[3]?.efficiencyDecision, null);
     assert.equal(ws.getSnapshot().efficiencySummary.reuseRecommended, 0);
   });
+
+  it("avoids prototype-sensitive worker IDs and rejects known secrets in agent descriptions", () => {
+    const ws = new BrowserWorkspaceEngine({ preset: "empty", providerDelayMs: 0 });
+    const protoAgent = ws.addAgent({
+      name: "Prototype",
+      specialty: "Design exploration",
+      icon: "design",
+    });
+    assert.equal(protoAgent.ok, true);
+    if (protoAgent.ok) {
+      assert.notEqual(protoAgent.agent.id, "prototype");
+      assert.equal(protoAgent.agent.id, "worker");
+    }
+
+    const secretDesc = ws.addAgent({
+      name: "Helper",
+      specialty: "Review",
+      description: "Uses sk-proj-1234567890abcdef1234567890 internally",
+    });
+    assert.equal(secretDesc.ok, false);
+    if (!secretDesc.ok) {
+      assert.match(secretDesc.reason, /credentials/i);
+    }
+  });
 });

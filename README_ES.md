@@ -1,102 +1,145 @@
-# Universal Agent Orchestrator (UAO)
+<div align="center">
 
-[English](./README.md) · **Español**
+<img src="docs/assets/uao-banner.svg" alt="Universal Agent Orchestrator — Orquestación multiagente agnóstica de proveedor" width="920" />
 
-**Más calidad de desarrollo por token consumido, no más agentes haciendo ruido en paralelo.**
+<p>
+  <a href="./README.md">English</a> · <strong>Español</strong>
+</p>
 
-Universal Agent Orchestrator es una capa de orquestación open source y agnóstica de proveedor para coordinar ejecutores de desarrollo (como Codex y Antigravity CLI) con permisos explícitos, contexto compartido y control real del trabajo redundante.
+<p>
+  <a href="#puesta-en-marcha">Puesta en marcha</a> •
+  <a href="#capacidades-principales">Capacidades</a> •
+  <a href="#demostración-interactiva-de-valor">Demo de valor</a> •
+  <a href="#edición-web-pública-vs-control-center-local">Web vs. Local</a> •
+  <a href="#integraciones-de-proveedores-y-fronteras-honestas">Proveedores y límites</a> •
+  <a href="#limitaciones-actuales">Limitaciones</a> •
+  <a href="#documentación">Documentación</a>
+</p>
 
-> **Estado actual** — Hito `0.9.3` de la Edición Web Pública (demostración interactiva de valor de producto y eficiencia). Pasaron 258 pruebas del núcleo y 70 del dashboard (328 en total), más la aceptación en Chromium A–AP (`320–1920` px CSS, acoplamiento, divisiones, redimensionado, recarga real, zoom `100%–200%` y demostración interactiva de 5 etapas) bajo `/universal-agent-orchestrator/`. Quedan pendientes la validación independiente con personas, la elección de licencia open source y el despliegue en GitHub Pages.
-> **Meta actual:** MVP open source con edición web pública funcional para **Hack Club Clanker** antes del **31 de diciembre de 2026** (presupuesto adicional: 0 €; publicación en GitHub Pages pendiente de despliegue en la URL prevista `https://dipargu.github.io/universal-agent-orchestrator/`).
-
----
-
-## Por qué existe UAO
-
-Lanzar muchos agentes a la vez suele multiplicar el gasto de tokens, repetir lecturas del mismo repositorio y diluir el control sobre qué puede tocar cada agente.
-
-UAO parte de la idea opuesta:
-
-- **Un ejecutor por defecto; delegación solo si suma.** Si una tarea se resuelve mejor en un solo hilo, no se fragmenta.
-- **Ejecutores intercambiables.** El núcleo habla contra un contrato `Provider`; cambiar entre Codex, Antigravity CLI o un mock offline no cambia la lógica de orquestación.
-- **Permisos deterministas, sin LLM de por medio.** Toda acción mutante, lectura, suscripción a eventos y consulta de auditoría pasa por reglas `allow`/`deny` con denegación por defecto y registro en auditoría acotada.
-- **Contexto compartido y eficiencia.** El núcleo mide duraciones y consumo declarado, y detecta trabajo redundante de forma determinista sin inventar ahorros de tokens.
+</div>
 
 ---
 
-## Qué funciona hoy vs. qué viene en el MVP
+## Qué es UAO
 
-### Implementado y probado hoy (hasta 0.9.3)
+**Universal Agent Orchestrator (UAO)** es una capa de orquestación open source y agnóstica de proveedor para agentes de programación con IA. Su objetivo es **maximizar la calidad de desarrollo por token consumido**, en lugar de lanzar enjambres de agentes en paralelo sin control.
 
-- **Contratos type-only estrictos** en TypeScript (`Task`, `Agent`, `Provider`, `TaskResult`, `Event`, permisos `Subject`, `Action`, `Resource`, `Effect`, `Policy`, `PermissionDecision`, auditoría `PermissionAuditEntry`/`PermissionAuditSnapshot` y contexto compartido `ContextKind`, `ContextContent`, `ContextReference`, `ContextProvenance`, `ContextRecord`, `TaskContextReferenceStatus`).
-- **Motor determinista de permisos (`PermissionEngine`):** deny-by-default, precedencia de `deny` sobre `allow`, especificidad de patrones, frontera de confianza validada para `Subject` y motivos verificables, sin LLM ni dependencias externas.
-- **Núcleo en memoria endurecido (`TaskEngine`):** máquina de estados explícita (`pending → queued → running → succeeded | failed | cancelled`), ejecución de una tarea a la vez, timeouts configurables y cancelación cooperativa con `AbortSignal`, distinción entre finalización lógica y detención efectiva (`draining` + `recoverExecutionSlot`), separación entre permisos de operación y lectura en respuestas/errores, eventos ordenados con observadores aislados y filtrados por permiso, estabilidad ante fallos de reloj/IDs durante la ejecución, redacción centralizada de secretos y límites de tamaño para salidas y errores.
-- **Contexto compartido (0.5-A-R).** El motor ofrece versiones por ámbito, control optimista (`expectedVersion`), invalidación, referencias de tareas con indicador `stale`, eventos estructurales y auditoría opaca. Las vistas filtran los vínculos por lector. Cada escritura prepara la respuesta y el evento antes de cambiar el estado en memoria.
-- **Telemetría interna (0.5-B).** `TaskEngine` ofrece `getTaskTelemetry`, `getExecutionMetrics` y `getScopeTelemetry` con permisos y cobertura por lector. Distingue duración, ocupación y tokens declarados. Identifica las simulaciones y mantiene actividad efectiva, coste y cuota en `unknown`. Sin servicios externos ni envío de heartbeats.
-- **Detección de redundancia (0.5-C).** `evaluateEfficiency` recomienda, sin aplicarlo, si una tarea duplica trabajo en curso o si existe un resultado reutilizable, solo por equivalencia exacta declarada y con permisos. `getEfficiencySummary` separa trabajo ejecutado, pendiente y cancelado sin invocación. No hay ahorro medido: `savings` es `unknown`.
-- **Registros encapsulados y auditoría en memoria:** los registros mutables, el almacén de contexto y el registro acotado de auditoría (`allow`/`deny` minimizado con referencias opacas por instancia) son privados del motor; el exterior solo consume vistas congeladas de solo lectura autorizadas por `Subject`.
-- **`MockProvider` determinista y offline:** simula éxito, fallo controlado, excepciones, latencia, cancelación cooperativa y respuestas tardías, con reloj inyectable y registro congelado de invocaciones.
-- **Primer adaptador real ACP (`AcpProvider`) y puente restringido Windows-a-WSL2 (`AntigravityWslSmokeProvider`):** cliente ACP v1 mínimo sobre `stdio` sin dependencias externas, denegación `fail-closed` de permisos/herramientas, procedencia explícita `"real"` vs. `"simulated"` (ADR-036) y puente opt-in hacia el entorno aislado WSL2 (`Ubuntu` / `uaosmoke`) con preflight de aislamiento, liquidación conservadora de procesos y contención `single-flight` verificada en 0.7.2 (ADR-038).
-- **Edición Web Pública Funcional estabilizada (`0.8.0` / `0.8.1`, `src/browser/`, `dashboard/` y `demo/`):** ejecuta en el navegador el núcleo auténtico de UAO (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `TelemetryLog`, `EfficiencyEngine` y `PermissionAuditLog` con referencias opacas HMAC-SHA256 sobre Web Crypto CSPRNG vía `src/core/platform.browser.ts`) con un proveedor determinista simulado (`BrowserSimulatedProvider`), gestión interactiva de agentes/tareas/permisos/contexto compartido, detección consultiva de redundancia y dos modos de inicio (*Try example workflow* y *Start empty workspace*). Los permisos en cliente modelan con fidelidad la evaluación de políticas de la sesión de navegador sin presentarse como frontera de seguridad del host frente a quien controla su propio navegador. Totalmente estática con rutas relativas `./` verificadas bajo `/universal-agent-orchestrator/` y `file://`, sin backend, sin claves y sin código de Node.js ni proveedores reales en el bundle.
-- **Control Center local (`src/control-center/`, modo `LOCAL`):** servidor HTTP local vinculado exclusivamente a loopback con autenticación Bearer + CSRF conectando el dashboard local a `TaskEngine` y `PermissionEngine`, estrictamente separado de la edición web pública `demo/`.
-- **Cero dependencias de runtime**. Las pruebas usan `node:test`.
+UAO ofrece un único núcleo en TypeScript estricto con **cero dependencias de runtime** que se ejecuta en dos entornos estrictamente separados:
 
-### Capacidades: Edición Web Pública (navegador) vs. Entorno Local (Node.js)
+- **Edición Web Pública (`demo/`):** Ejecuta el núcleo real de UAO en memoria (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `EfficiencyEngine`, `TelemetryLog` y `PermissionAuditLog` con HMAC-SHA256) directamente en el navegador junto a un simulador determinista sin red (`BrowserSimulatedProvider`), sin backend, cuentas ni claves API.
+- **Control Center local (`src/control-center/`):** Servidor Node.js vinculado únicamente a loopback (`127.0.0.1` / `::1`) que expone el núcleo real con autenticación Bearer + CSRF generada por el host y fronteras experimentales estrictamente opt-in para proveedores reales.
 
-| Capacidad | Edición Web Pública (`demo/`, navegador) | Entorno Local (`src/control-center/`, Node.js) |
-|---|---|---|
-| `TaskEngine` y máquina de estados | Real en navegador | Real en proceso local |
-| `PermissionEngine` y `PermissionAuditLog` | Real (Web Crypto CSPRNG + RFC 2104 HMAC-SHA256) | Real (`node:crypto` + `isProxy`) |
-| Gestión dinámica de agentes y permisos dirigidos | Guardado local y exportación JSON | Definida por el host local |
-| Contexto compartido, versiones e invalidación | Versiones de texto reconstruidas al abrir | Real en memoria del núcleo |
-| Detección consultiva de redundancia (`EfficiencySummary`) | Real (`applied: 0`, `savings: unknown`) | Real en el núcleo |
-| Telemetría de duración | Real (`performance.now()` del navegador) | Real (`node:perf_hooks`) |
-| Inferencia / ejecución de tareas | **Simulada determinista** (`BrowserSimulatedProvider`, sin red) | `MockProvider` local y frontera opt-in WSL2/ACP |
-| Tokens, coste, cuota y actividad humana | `Unknown` (sin invención) | `Unknown` salvo fuente verificable |
-| Acceso a archivos locales, terminal o credenciales | Solo archivos JSON de espacio elegidos por el usuario | Restringido al host autorizado |
-
-### Guardado y traslado del espacio web (0.8.4)
-
-En **Workspace**, **Saved** confirma la escritura en este navegador y origen (protocolo, dominio y puerto). Espera a que termine **Unsaved** antes de cerrar. Usa HTTPS o un servidor en bucle local con Web Locks. En `file://`, modo privado o con almacenamiento bloqueado, la disponibilidad y la duración pueden variar. Borrar los datos del sitio elimina la copia. No hay sincronización ni garantía de recuperación tras un cierre brusco.
-
-- **Export workspace** descarga `uao-workspace.json` sin cifrar. Incluye equipo, posiciones, rutas aplicadas, acceso al contexto, zoom, visibilidad de la guía y todas las versiones del texto, incluso las invalidadas. El contenido puede ser sensible. No introduzcas secretos y revisa el archivo antes de compartirlo.
-- **Import workspace** valida el archivo y muestra un resumen. **Cancel** o Escape conserva el espacio activo. **Replace workspace** inicia una sesión nueva. El operador local vuelve a publicar las versiones e invalidaciones. Se descartan autores originales, fechas, etiquetas, referencias a tareas y motivos de invalidación.
-- **Reset workspace → Confirm reset** recupera el equipo inicial y la bienvenida. Las tareas, borradores, resultados, pasos del recorrido, permisos sin aplicar, selecciones, filtros, actividad, auditoría y métricas duran solo la sesión. No se reanuda trabajo al abrir.
-- **Conflict** bloquea la escritura de la pestaña desactualizada. Exporta tus cambios antes de recargar. **Save failed** conserva el guardado anterior. Libera espacio o revisa permisos y vuelve a editar. Ante **Restore failed**, la aplicación deja intacto el registro ilegible y permite trabajar en memoria. Solo una importación o un reinicio confirmados permiten sustituirlo.
-
-Consulta el [formato JSON y sus límites](docs/ARCHITECTURE.md#formato-uao-workspace-v1).
-
-### En camino para el MVP (antes del 31 de diciembre de 2026)
-
-| Fase | Entregable clave | Estado |
-|---|---|---|
-| **0.4-B** | Endurecimiento de fronteras (0.4-B1), lecturas y auditoría (0.4-B2), timeouts y estabilidad (0.4-B3), remediación post-revisión (0.4-B4 a 0.4-B6) | Completada |
-| **0.5-A** | Contexto compartido versionado y compatibilidad Windows | Implementada |
-| **0.5-A-R** | Integridad del historial, permisos y compromiso de estado y evento | GO independiente |
-| **0.5-B** | Telemetría verificable, consumo y eficiencia | Aprobada |
-| **0.5-C / 0.5-C-R** | Detección consultiva de trabajo redundante y cierre de `#stillValid` | Completada y aprobada |
-| **0.6-A / 0.6-B** | Arquitectura ACP, `AcpProvider` mínimo (`agy acp`), procedencia confiable y smoke CLI aislado en WSL2 | Completada |
-| **0.6-C** | Adaptador `CodexProvider` (`codex app-server`) y contratos de intervención humana | Planificada |
-| **0.7 (`0.7.2`)** | Control Center local sobre `TaskEngine`, puente restringido Windows-a-WSL2 verificado offline | Implementada offline (`0.7.2`; smoke supervisado opt-in pendiente) |
-| **0.8.0 – 0.9.3** | **Edición Web Pública Funcional** con núcleo real, proveedor simulado, persistencia/portabilidad, grafo extensible jerárquico con resaltado semántico (`0.9.1`), espacio de trabajo acoplable y redimensionable (`0.9.2`) y demostración interactiva guiada de valor y eficiencia con protección de datos del usuario (`0.9.3`) | **Implementada** (pendientes validación con personas, licencia y publicación autorizada en Pages) |
-| **0.8+ (opcional)** | Acceso remoto seguro y recuperación con **UAO Remote Control** | Pospuesto tras MVP web público |
-| **0.9** | Estabilización y preparación del lanzamiento | Planificada |
-| **0.9.1** | Posible adelanto de UAO Skill Manager si sobra margen y el MVP ya es funcional, estable y completo en lo esencial | Opcional, sin retrasar la publicación |
-| **1.0-MVP** | Publicación open source para Hack Club Clanker | Planificada |
-
-Las [comunicaciones fiables](docs/ARCHITECTURE.md#comunicaciones-fiables) son requisitos futuros para 0.6–0.8. El núcleo actual solo conserva estado durante la vida del proceso. La demo pública permanece separada de cualquier instalación privada.
-
-### Post-MVP (fuera del alcance del 31/12/2026)
-
-**UAO Skill Manager (1.1 por defecto)** permitirá elegir skills por perfil y proveedor a partir de un catálogo del repositorio. Se estudiará una CLI de instalación voluntaria con versiones, licencias y procedencia verificables. Solo se adelantaría a 0.9.1 bajo las condiciones de la hoja de ruta.
-
-Persistencia general en disco/SQLite, servidor MCP, scheduler concurrente avanzado, orquestador automático adaptativo y proveedores adicionales (activación de OpenCode como adaptador, FreeLLMAPI y APIs oficiales de terceros). El detalle completo está en [`docs/ROADMAP.md`](docs/ROADMAP.md).
+> **Estado pre-lanzamiento (`0.9.4`):** Hito de preparación de lanzamiento previo a UAO `1.0.0` (meta: MVP open source con Edición Web Pública para Hack Club Clanker). La elección de licencia open source ([`ADR-007`](docs/DECISIONS.md#adr-007)) y la publicación en GitHub Pages siguen pendientes de confirmación expresa del propietario.
 
 ---
 
-## Ejemplo rápido (código funcional actual)
+## El problema y el valor práctico
 
-El núcleo actual permite registrar proveedores y agentes, definir políticas explícitas y ejecutar tareas de forma determinista sin red ni claves:
+Ejecutar varios agentes de programación sin orquestación suele multiplicar las lecturas duplicadas del mismo repositorio, generar decisiones sobre especificaciones obsoletas, difuminar permisos y producir cifras de ahorro imposibles de verificar.
+
+UAO ataca ese problema con cuatro mecanismos concretos:
+
+1. **Un ejecutor por defecto; delegación estructurada cuando aporta valor.** Las tareas siguen una máquina de estados explícita (`pending → queued → running → succeeded | failed | cancelled`) con ejecución de una tarea a la vez, timeouts configurables y cancelación cooperativa (`AbortSignal`).
+2. **Permisos deterministas sin LLM en el bucle de seguridad.** Toda mutación, lectura, suscripción a eventos, consulta de auditoría y ruta dirigida entre agentes se evalúa síncronamente en `PermissionEngine` (**denegación por defecto**, precedencia de `deny` sobre `allow`, frontera de confianza validada para `Subject` y auditoría acotada con referencias opacas HMAC-SHA256 por instancia).
+3. **Contexto compartido versionado con detección de obsolescencia.** Los agentes publican y actualizan contexto por ámbito (`v1 → v2`) con control optimista (`expectedVersion`) e invalidación explícita. Las tareas vinculadas a versiones anteriores muestran el aviso `Outdated context` (`stale`) sin alterar el historial.
+4. **Detección consultiva de redundancia sin ahorros inventados.** `EfficiencyEngine` compara equivalencia declarada, clasificación de efectos (`pure_query` frente a operaciones mutantes) y referencias de contexto para recomendar la reutilización de un resultado previo verificado. Las recomendaciones son estrictamente consultivas (`applied: 0`): UAO nunca omite tareas automáticamente ni inventa ahorros de tokens o dinero.
+
+---
+
+## Capacidades principales
+
+<div align="center">
+  <img src="docs/assets/screenshot-workspace-graph.png" alt="Espacio de trabajo de grafo en la Edición Web Pública de UAO con resaltado semántico e inspector" width="960" />
+  <br />
+  <sub><em>Edición Web Pública — Grafo de comunicación extensible con resaltado semántico de rutas (entrante, saliente, bidireccional), paneles acoplables e inspector de agente.</em></sub>
+</div>
+
+### Jerarquía de grafo configurable y conexiones dirigidas
+
+- **Lienzo extensible en coordenadas de mundo:** Arrastra agentes libremente por el espacio validado (`[-50000, 50000]`), desplaza el fondo, haz zoom anclado al puntero y usa `Fit`, `100%` y navegación por teclado sin encogimiento inverso de nodos.
+- **Jerarquía configurable (`L → R` / `T → B`):** Alterna entre disposición de izquierda a derecha y de arriba a abajo conservando posiciones manuales independientes por orientación y reorganización explícita (`Auto-arrange`). La jerarquía visual permanece desacoplada de los permisos de ejecución.
+- **Permisos dirigidos de comunicación:** Cada ruta `A → B` es independiente de `B → A` y se evalúa con `PermissionEngine`. Al pasar el puntero, enfocar o seleccionar un agente se resaltan sus canales reales entrantes (azul), salientes (verde) y bidireccionales (morado). Una ruta permitida nunca concede acceso a archivos, herramientas ni modificación de políticas.
+
+### Paneles acoplables y redimensionables
+
+- **Tres zonas acoplables (`Left`, `Right`, `Bottom`)** alrededor del grafo central alojan 8 paneles persistentes: **Tasks**, **Agents**, **Shared context**, **Permissions**, **Efficiency**, **Inspector**, **Activity** y **Run summary**.
+- Arrastra pestañas o cabeceras para mover paneles, agruparlos en pestañas o dividir zonas en paralelo (o utiliza el menú accesible `⋯` de cada grupo sin arrastre).
+- Ajusta divisores con puntero o teclado (`role="separator"`); la disposición se guarda localmente en `uao.public.workspace.layout.v1` separada de los archivos portables `uao-workspace.json`, y **Reset layout** recupera la distribución inicial sin tocar los datos del espacio.
+
+### Permisos, auditoría, contexto compartido y control de redundancia
+
+<div align="center">
+  <img src="docs/assets/screenshot-permissions-efficiency.png" alt="Recomendaciones de eficiencia, métricas honestas y permisos dirigidos de agentes en UAO" width="960" />
+  <br />
+  <sub><em>Recomendaciones consultivas de eficiencia (0 aplicadas automáticamente), métricas honestas (tokens, coste, cuota y ahorro explícitamente en Unknown) y permisos dirigidos.</em></sub>
+</div>
+
+- **Permisos y auditoría:** Edita rutas dirigidas en el Inspector o en la matriz **Permissions**. En el núcleo, cada decisión `allow`/`deny` se registra en un búfer FIFO acotado (`PermissionAuditLog`) sustituyendo identificadores sensibles por referencias opacas HMAC-SHA256 únicas por instancia.
+- **Contexto compartido versionado:** Publica, actualiza (`v1 → v2`) e invalida entradas de contexto en el ámbito `workspace`, con políticas de solo lectura por agente (por ejemplo, `Bug reviewer` puede leer contexto pero `PermissionEngine` le deniega escrituras). Los patrones conocidos de secretos se rechazan antes de guardarse.
+- **Detección consultiva de redundancia:** Las tareas duplicadas de solo lectura (`pure_query`) con equivalencia exacta declarada y referencias de contexto válidas muestran la recomendación **Reuse recommended**. Se distingue explícitamente la reutilización sobre contexto histórico sustituido frente al contexto vigente, se rechaza la reutilización entre versiones distintas y la invalidación caduca las recomendaciones afectadas.
+
+---
+
+## Demostración interactiva de valor
+
+<div align="center">
+  <img src="docs/assets/screenshot-value-demo.png" alt="Demostración interactiva de valor de 5 etapas de UAO mostrando contexto obsoleto, recomendación de reutilización y registro de actividad" width="960" />
+  <br />
+  <sub><em>Demostración interactiva de 5 etapas ejecutando operaciones reales en el núcleo de navegador: contexto v1→v2, obsolescencia, decisiones allow/deny, recomendación de reutilización y métricas honestas.</em></sub>
+</div>
+
+Abre **Guide → Interactive value demo** en la Edición Web Pública para recorrer de forma guiada y repetible 5 operaciones reales sobre el motor en el navegador:
+
+1. **Shared context & task:** Publica `ui-spec` (`v1`) y ejecuta una tarea de solo lectura vinculada a esa versión; inspecciona y copia su salida simulada.
+2. **Version & staleness:** Publica `api-contract` (`v1`), actualiza `ui-spec` a `v2` y ejecuta una tarea posterior sobre `v2` mientras la Tarea 1 queda marcada como **Outdated context** (`stale`).
+3. **Allow vs. deny:** Ejecuta 1 ruta permitida y 2 acciones denegadas (una ruta no autorizada y una escritura de contexto por un agente de solo lectura), registradas síncronamente con referencias opacas HMAC-SHA256.
+4. **Reuse recommendation:** Encola un duplicado equivalente de solo lectura de la Tarea 2 sobre el contexto vigente para observar una recomendación consultiva **Reuse recommended** (`applied: 0`); tú decides cancelarla o ejecutarla.
+5. **Honest metrics:** Revisa duraciones medidas con el reloj del navegador, contadores de ejecución y por qué la salida simulada y los tokens, coste, cuota y ahorro no medidos permanecen explícitamente en `Unknown`.
+
+Si tu espacio ya contiene datos propios, una confirmación en línea ofrece **Export workspace first** antes de cargar la demo, y **Replay demo** reinicia limpiamente sin alterar tu disposición personalizada de paneles acoplables.
+
+---
+
+## Puesta en marcha
+
+### Opción 1 — Edición Web Pública (sin instalación)
+
+- Abre `demo/index.html` directamente en un navegador moderno (`file://`), o sirve `demo/` mediante un servidor HTTP local.
+- URL prevista en GitHub Pages (pendiente de publicación autorizada): `https://dipargu.github.io/universal-agent-orchestrator/`
+
+### Opción 2 — Compilar, probar y ejecutar localmente
+
+**Requisitos:** Node.js `>= 22.0.0` y npm `>= 10.0.0` (Windows, Linux o macOS).
+
+```bash
+git clone https://github.com/dipargu/universal-agent-orchestrator.git
+cd universal-agent-orchestrator
+
+npm ci                                              # Instalación reproducible (solo devDependencies)
+npm run build                                       # Compila el núcleo TypeScript (src/ -> dist/)
+npm run typecheck                                   # Verificación estricta de tipos en src/ y tests/
+npm test                                            # Ejecuta suites del núcleo, edición web, ACP, WSL y Control Center
+node dashboard/scripts/build-demo.mjs               # Genera de forma determinista la Edición Web Pública (demo/)
+node --test dashboard/tests/dashboard.test.js       # Ejecuta las pruebas del dashboard y la Edición Web Pública
+```
+
+Para previsualizar localmente la Edición Web Pública estática (compatible con las rutas relativas de GitHub Pages):
+
+```bash
+python -m http.server 8080 --bind 127.0.0.1 --directory demo
+# Abrir http://127.0.0.1:8080/
+```
+
+Para iniciar el Control Center local (servidor Node.js en loopback respaldado por `TaskEngine` + `MockProvider`; proveedores reales deshabilitados por defecto):
+
+```bash
+npm run build
+npm run control-center
+# Abre http://127.0.0.1:4173/ (autenticación Bearer + CSRF generada por el host; sin exposición externa)
+```
+
+<details>
+<summary><strong>Ejemplo programático mínimo del núcleo (TypeScript offline)</strong></summary>
 
 ```ts
 import { MockProvider, PermissionEngine, TaskEngine } from "universal-agent-orchestrator";
@@ -111,7 +154,7 @@ const permissions = new PermissionEngine({
       resources: ["*"],
     },
     {
-      id: "protect-critical-cancel",
+      id: "deny-critical-cancel",
       effect: "deny",
       subjects: ["agent:worker-1"],
       actions: ["task.cancel"],
@@ -141,51 +184,58 @@ engine.queueTask(host, task.id, "worker-1");
 const result = await engine.startTask(host, task.id);
 ```
 
-- El `Subject` procede siempre de una frontera de confianza, nunca del texto o metadatos de una tarea.
-- No existe ningún administrador implícito: cualquier sujeto necesita una política que lo autorice.
+- Todo `Subject` debe proceder de una frontera de confianza del host, nunca del texto ni de los metadatos de una tarea.
+- No existe ningún administrador implícito: toda acción requiere una política `allow` explícita.
+
+</details>
 
 ---
 
-## Puesta en marcha
+## Edición Web Pública vs. Control Center local
 
-Requisitos: **Node.js >= 22.0.0** y **npm >= 10** en Windows, Linux o macOS.
+UAO ejecuta el mismo núcleo en dos entornos estrictamente separados:
 
-```bash
-npm ci                                        # instalación reproducible
-npm run build                                 # compila src/ a dist/
-npm run typecheck                             # verificación estricta de tipos en src/ y tests/
-npm test                                      # compila pruebas a dist-test/ y ejecuta node --test
-npm run control-center                        # inicia el Control Center local en loopback (modo LOCAL; LIVE deshabilitado por defecto)
-node dashboard/scripts/build-demo.mjs         # genera dashboard/src/uao-browser-core.js y demo/ de forma determinista (LF)
-node --test dashboard/tests/dashboard.test.js # ejecuta la suite del dashboard y la edición web pública (66 pruebas)
-node dashboard/tests/browser-integrity.mjs chromium # o ruta al ejecutable de Chrome, sin instalar dependencias
-```
+| Capacidad | Edición Web Pública (`demo/`, navegador) | Control Center local (`src/control-center/`, Node.js) |
+|---|---|---|
+| Núcleo (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `EfficiencyEngine`) | Real (empaquetado en navegador vía `platform.browser.ts`) | Real (proceso local Node.js vía `platform.ts`) |
+| Auditoría (`PermissionAuditLog`) | Real (Web Crypto CSPRNG + RFC 2104 HMAC-SHA256) | Real (`node:crypto` CSPRNG + HMAC-SHA256) |
+| Ejecución / inferencia de tareas | **Simulación determinista sin red** (`BrowserSimulatedProvider`) | `MockProvider` local por defecto + frontera experimental opt-in WSL2/ACP |
+| Telemetría de duración | Real del navegador (`performance.now()`) | Real del proceso (`node:perf_hooks`) |
+| Tokens, coste, cuota, actividad humana y ahorro | Explícitamente `Unknown` (sin invención) | Explícitamente `Unknown` salvo fuente verificable |
+| Edición de políticas y espacio de trabajo | Interactiva en navegador; guardado local (`localStorage`) y exportación/importación JSON sin cifrar | `PermissionEngine` propiedad exclusiva del backend; edición desde UI deshabilitada |
+| Semántica de seguridad | **Modelo de políticas de sesión a nivel de aplicación** (NO es frontera de seguridad frente a quien controla su navegador) | **Frontera local en loopback** (`127.0.0.1` / `::1`, Bearer + CSRF, validación Host/Origin/Sec-Fetch-Site, lista blanca estricta de estáticos) |
+| Archivos del host, subprocesos y credenciales | Ninguno (solo archivos JSON de espacio elegidos por el usuario) | Controlados por el host de confianza; nunca empaquetados en `demo/` |
 
-Para previsualizar la edición web pública estática localmente (compatible con el subdirectorio `/universal-agent-orchestrator/` de GitHub Pages):
+> **Aviso de privacidad del espacio web:** El guardado en el navegador (`localStorage`) y los archivos exportados `uao-workspace.json` **no están cifrados** e incluyen todas las versiones de texto del contexto compartido (incluso las invalidadas). **Nunca introduzcas secretos, tokens ni credenciales privadas** en la Edición Web Pública.
 
-```bash
-npm run build
-node dashboard/scripts/build-demo.mjs
-python -m http.server 8080 --bind 127.0.0.1 --directory demo   # abrir http://127.0.0.1:8080/
-```
+---
 
-También puede abrirse directamente `demo/index.html` en un navegador moderno (`file://`) sin instalar Node.js ni iniciar servidor.
+## Integraciones de proveedores y fronteras honestas
 
-**Graph** y el espacio acoplable (`0.9.2`) mantienen el lienzo extensible en el centro. Arrastra pestañas o cabeceras para mover **Tasks**, **Agents**, **Shared context**, **Permissions**, **Efficiency**, **Inspector**, **Activity** o **Run summary** entre las zonas **Left**, **Right** y **Bottom**, agruparlos en pestañas o dividirlos en paralelo (apilados en los laterales o lado a lado abajo), o usa el menú `⋯` de cada panel como alternativa accesible sin arrastre. Los divisores admiten arrastre, teclado y doble clic para restablecer el tamaño. Las preferencias de disposición se guardan aparte (`uao.public.workspace.layout.v1`) sin alterar el documento `uao-workspace.json`, y **Reset layout** recupera la distribución inicial conservando agentes, tareas, contexto, permisos y posiciones del grafo.
+### Qué es real y qué es simulado
 
-**View result** muestra la salida simulada. **Copy result** la copia bajo petición o permite seleccionarla manualmente si falla el portapapeles. Las tareas y sus resultados duran la sesión actual.
+- **Real en ambos entornos:** Máquina de estados de tareas, ejecución única por turno (`single-flight`), timeouts, cancelación cooperativa (`AbortSignal`), `PermissionEngine` deny-by-default, `PermissionAuditLog` con referencias opacas HMAC-SHA256, `SharedContextStore` versionado con detección de obsolescencia y rechazo de secretos, `EfficiencyEngine` consultivo y telemetría monotónica de duración.
+- **Simulado por defecto:** `BrowserSimulatedProvider` (Edición Web Pública) y `MockProvider` (Control Center local / pruebas) generan salidas deterministas sin red y quedan etiquetados como `simulated: true` en telemetría.
+- **Explícitamente `Unknown`:** Consumo real de tokens (salvo fuente verificable del proveedor), coste monetario, cuotas del proveedor, actividad humana efectiva y ahorro medido de tokens (`EfficiencySummary.savings === "unknown"`).
 
-En **Guide**, selecciona cualquier paso, incluso si ya está completo. **Show me where** abre el panel y resalta el control sin activarlo. Desde cero, añade dos agentes para editar una conexión entre ellos.
+### Integraciones actuales de proveedores (experimentales)
 
-Para probar la propuesta de valor sin configurar nada, abre **Guide → Interactive value demo**: recorre en 5 pasos reales sobre el núcleo en navegador (1) contexto compartido `v1` + tarea de solo lectura con resultado simulado y copia al portapapeles, (2) actualización a `v2` con aviso `Outdated context`, (3) una operación permitida y dos denegadas evaluadas por `PermissionEngine` con auditoría HMAC-SHA256, (4) detección consultiva de redundancia (`Reuse recommended`, `applied: 0`, sin omisión automática) y (5) frontera honesta de medición (duraciones reales de reloj del navegador y contadores internos; salida del proveedor simulada; tokens reales, coste, cuota, actividad humana y ahorro medido explícitamente en `Unknown`). Si ya tienes datos en tu espacio de trabajo, aparece una confirmación explícita con opción de exportar antes de reemplazar, y **Replay demo** reinicia la demostración sin alterar tu disposición personalizada de paneles acoplables.
+- **`MockProvider` (`src/adapters/mock-provider.ts`):** Proveedor determinista offline para desarrollo y pruebas (sin red, reloj inyectable, latencia, cancelación y respuestas tardías).
+- **`AcpProvider` (`src/providers/acp/`):** Adaptador mínimo ACP v1 sobre `stdio` JSON-RPC con `shell: false`, entorno heredado acotado, denegación `fail-closed` de todas las solicitudes de permisos/herramientas (`session/request_permission`) y confirmación real de salida del hijo directo. Verificado offline con doble de subproceso y mediante un smoke test controlado de solo texto (`agy acp`) bajo el usuario aislado de WSL2 `uaosmoke`.
+- **`AntigravityWslSmokeProvider` (`src/providers/wsl/`):** Puente restringido y opt-in de Windows a WSL2 (`UAO_ENABLE_LIVE_WSL_SMOKE=1` + confirmación de un solo uso por ejecución) limitado a un único prompt fijo de solo texto dentro de WSL2 aislado (`uaosmoke`, sin unidades Windows montadas y con `WSLInterop` deshabilitado). La ejecución nativa en Windows permanece bloqueada incondicionalmente por aislamiento insuficiente de subprocesos.
+- **Planificado (aún no implementado):** `CodexProvider` (`codex app-server`), bandeja local de aprobación humana y adaptadores adicionales (ver [`docs/ROADMAP.md`](docs/ROADMAP.md)).
 
-Para completar **Share context, then duplicate**, rellena **Title** y **Content** en **Shared context**, pulsa **Add context** y después **Use in task**. En **Tasks**, comprueba **Shared context (optional)**, escribe una descripción y ejecuta una consulta de solo lectura con **Run task**. Cuando termine correctamente, pulsa **Duplicate** en esa misma fila. Consulta **Efficiency → Redundancy recommendations**. La copia conserva la versión adjunta y queda en cola. El paso exige que la recomendación vigente identifique como reutilizable el resultado de esa misma tarea. Un posible duplicado no basta. El contexto por sí solo no determina si se puede reutilizar un resultado.
+---
 
-Para compilar en modo watch durante el desarrollo:
+## Limitaciones actuales
 
-```bash
-npm run dev
-```
+- **Sin inferencia LLM real en la Edición Web Pública:** Las salidas en navegador son deterministas y simuladas localmente; no se realizan peticiones de red externas.
+- **Sin ahorro medido de tokens ni dinero todavía:** La detección de redundancia es estrictamente consultiva (`applied: 0`), nunca omite tareas de forma automática y mantiene `savings` en `unknown` hasta integrar proveedores reales con telemetría verificable.
+- **Los permisos en cliente no son un sandbox del navegador:** En la Edición Web Pública, `PermissionEngine` modela fielmente las políticas de sesión, pero quien controla o modifica su propio navegador controla la ejecución del cliente.
+- **Sin persistencia de backend en el núcleo:** `TaskEngine` mantiene el estado solo en memoria durante el proceso o la sesión. La persistencia web (`localStorage` + `uao-workspace.json`) guarda únicamente configuración del espacio y versiones de texto del contexto; tareas, resultados, auditoría y métricas duran solo la sesión.
+- **Alcance experimental de proveedores reales:** La ejecución real con herramientas habilitadas y la ejecución nativa en Windows permanecen bloqueadas. `AcpProvider` y el puente WSL2 se limitan a verificación aislada de solo texto.
+- **Detección de `Proxy` en navegador:** `platformIsProxy` devuelve `false` en navegadores (ECMAScript no ofrece una primitiva nativa equivalente a `node:util/types.isProxy`, que sí permanece activa en Node.js); las demás validaciones estructurales de inmutabilidad siguen activas en ambos entornos.
+- **Pendientes antes de `1.0.0`:** Validación independiente con personas, elección definitiva de licencia open source ([`ADR-007`](docs/DECISIONS.md#adr-007)), alineación de metadatos de publicación en `package.json` y habilitación autorizada de GitHub Pages.
 
 ---
 
@@ -194,41 +244,39 @@ npm run dev
 ```text
 universal-agent-orchestrator/
 ├── src/
-│   ├── contracts/      # Tipos puros (Task, Agent, Provider, Event, Permission, Context, Telemetry)
-│   ├── core/           # TaskEngine, PermissionEngine, adaptadores platform/platform.browser, contexto, telemetría, eficiencia y auditoría
-│   ├── browser/        # BrowserSimulatedProvider y BrowserWorkspaceEngine (runtime en navegador sin Node.js)
-│   ├── adapters/       # MockProvider offline
-│   ├── providers/      # Adaptadores reales acotados (acp/ y puente aislado wsl/, nunca empaquetados en demo/)
-│   ├── control-center/ # Servidor HTTP loopback conectado a TaskEngine (modo LOCAL y frontera LIVE)
-│   └── index.ts        # Punto de entrada público
-├── scripts/            # Arranque local del Control Center y smoke script opt-in de Antigravity ACP
-├── tests/              # Pruebas del núcleo, edición web, ACP, puente WSL y Control Center con node:test
-├── dashboard/          # Frontend oficial reutilizable (Edición Web Pública, simulación y modo LOCAL, 70 pruebas)
-├── demo/               # Edición web pública estática autónoma generada en LF (file:// y GitHub Pages)
-├── tools/
-│   └── dev-runner/  # Herramienta interna temporalmente aparcada (fuera del núcleo)
-├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── DASHBOARD.md
-│   ├── ROADMAP.md
-│   └── DECISIONS.md
-├── .gitattributes   # Política LF explícita para dashboard/ y demo/
-├── AGENTS.md        # Reglas canónicas y metodología permanente
-└── package.json
+│   ├── contracts/       # Tipos puros TypeScript (Task, Agent, Provider, Event, Permission, Context, Telemetry, Efficiency)
+│   ├── core/            # TaskEngine, PermissionEngine, SharedContextStore, telemetría, eficiencia, auditoría y adaptadores de plataforma
+│   ├── browser/         # BrowserSimulatedProvider y BrowserWorkspaceEngine (cero dependencias de Node.js)
+│   ├── adapters/        # MockProvider offline
+│   ├── providers/       # Adaptadores experimentales del host (acp/ y puente aislado wsl/ — excluidos de demo/)
+│   ├── control-center/  # Servidor HTTP local en loopback sobre TaskEngine
+│   └── index.ts         # Punto de entrada público
+├── dashboard/           # Fuente del frontend reutilizable, empaquetador determinista de demo y suites de pruebas
+├── demo/                # Edición Web Pública estática generada (LF, rutas relativas ./)
+├── scripts/             # Lanzador del Control Center local y script opt-in de smoke ACP
+├── tests/               # Pruebas del núcleo, edición web, ACP, puente WSL y Control Center (node:test)
+├── docs/                # Arquitectura, especificación del dashboard, ADRs, hoja de ruta, guía de publicación y recursos visuales
+├── SECURITY.md          # Modelo de seguridad, fronteras de confianza y reporte de vulnerabilidades
+├── CHANGELOG.md         # Historial de versiones
+└── AGENTS.md            # Reglas canónicas de alcance y metodología del repositorio
 ```
 
 ---
 
 ## Documentación
 
-- [`README.md`](README.md): documentación principal en inglés.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md): hoja de ruta completa, separación MVP vs. Post-MVP y criterios de salida.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): arquitectura actual, contratos y diseño previsto.
-- [`docs/DASHBOARD.md`](docs/DASHBOARD.md): documentación del dashboard y de la edición web pública.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): registro de decisiones técnicas (ADR-001 a ADR-048).
-- [`docs/BACKLOG.md`](docs/BACKLOG.md): ideas futuras sin compromiso de MVP.
-- [`AGENTS.md`](AGENTS.md): reglas de alcance, seguridad y metodología permanente.
+- [`README.md`](README.md) — Main documentation in English.
+- [`SECURITY.md`](SECURITY.md) — Modelo de seguridad, fronteras de confianza, límites conocidos y divulgación responsable.
+- [`CHANGELOG.md`](CHANGELOG.md) — Historial completo previo al lanzamiento.
+- [`docs/RELEASE_NOTES_0.9.4.md`](docs/RELEASE_NOTES_0.9.4.md) — Notas de preparación del hito `0.9.4`.
+- [`docs/PUBLISHING.md`](docs/PUBLISHING.md) — Verificación estática para GitHub Pages y lista de publicación.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Arquitectura, contratos, invariantes del núcleo y formato `uao-workspace` v1.
+- [`docs/DASHBOARD.md`](docs/DASHBOARD.md) — Especificación visual y funcional del dashboard.
+- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Registro de decisiones arquitectónicas (`ADR-001` a `ADR-049`).
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Hoja de ruta, alcance MVP y elementos Post-MVP.
+
+---
 
 ## Licencia
 
-Pendiente de decisión antes del lanzamiento open source del MVP (ver ADR-007 en [`docs/DECISIONS.md`](docs/DECISIONS.md)). El paquete permanece marcado como `private` y `UNLICENSED` hasta que se acuerde la licencia definitiva.
+La elección de licencia open source está pendiente de confirmación del propietario antes del lanzamiento público `1.0.0` (ver [`ADR-007`](docs/DECISIONS.md#adr-007)). Hasta que se formalice, el paquete permanece marcado como `private` y `UNLICENSED`.

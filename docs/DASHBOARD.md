@@ -2,7 +2,7 @@
 
 Documento canónico de diseño, interacción y arquitectura del frontend oficial de **Universal Agent Orchestrator (UAO)** y su demostración pública independiente.
 
-> **Edición Web Pública 0.9.2**. Tanto `demo/` como `dashboard/index.html` ejecutan el núcleo real en el navegador con `BrowserSimulatedProvider`. Se mantienen separados el Control Center local de Node y la simulación histórica de `DashboardController`. La prueba A–AM usa Chrome en bucle local bajo `/universal-agent-orchestrator/`. La publicación sigue pendiente.
+> **Edición Web Pública 0.9.4**. Tanto `demo/` como `dashboard/index.html` ejecutan el núcleo real en el navegador con `BrowserSimulatedProvider`. Se mantienen separados el Control Center local de Node y la simulación histórica de `DashboardController`. La prueba A–AP usa Chrome en bucle local bajo `/universal-agent-orchestrator/`. La publicación sigue pendiente.
 
 ---
 
@@ -94,8 +94,8 @@ dashboard/                          # Fuente única de verdad del frontend reuti
 │   └── main.js                     # Arranque de BrowserWorkbenchApp
 └── tests/
     ├── dom-harness.js              # Entorno determinista ligero de DOM/SVG/reloj/rAF para node:test
-    ├── browser-integrity.mjs       # A–AM en Chrome con perfil temporal
-    └── dashboard.test.js           # Suite funcional con node:test (66 pruebas)
+    ├── browser-integrity.mjs       # A–AP en Chrome con perfil temporal
+    └── dashboard.test.js           # Suite funcional con node:test (72 pruebas)
 
 demo/                               # Demostración pública autónoma (file:// y GitHub Pages)
 ├── index.html                      # Entrada HTML pública con rutas relativas ./
