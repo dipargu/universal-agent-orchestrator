@@ -33,9 +33,11 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/uao-workspace-preview.png" alt="UAO Public Web Edition graph workspace with directed connections, dockable panels, and inspector" width="900" />
+  <a href="docs/assets/uao-workspace-preview.png">
+    <img src="docs/assets/uao-workspace-preview.png" alt="UAO Public Web Edition graph workspace with directed connections, dockable panels, and inspector" width="900" />
+  </a>
   <br />
-  <sub><em>Public Web Edition (<code>demo/</code>) running UAO's in-browser core with directed agent connections, dockable panels, and inspector.</em></sub>
+  <sub><em>Public Web Edition (<code>demo/</code>) running UAO's in-browser core with directed agent connections, dockable panels, and inspector. Click to view full resolution.</em></sub>
 </p>
 
 ## What is UAO?

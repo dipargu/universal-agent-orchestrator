@@ -33,9 +33,11 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/uao-workspace-preview.png" alt="Espacio de trabajo de grafo en la Edición Web Pública de UAO con conexiones dirigidas, paneles acoplables e inspector" width="900" />
+  <a href="docs/assets/uao-workspace-preview.png">
+    <img src="docs/assets/uao-workspace-preview.png" alt="Espacio de trabajo de grafo en la Edición Web Pública de UAO con conexiones dirigidas, paneles acoplables e inspector" width="900" />
+  </a>
   <br />
-  <sub><em>Edición Web Pública (<code>demo/</code>) ejecutando el núcleo real de UAO en el navegador con rutas dirigidas entre agentes, paneles acoplables e inspector.</em></sub>
+  <sub><em>Edición Web Pública (<code>demo/</code>) ejecutando el núcleo real de UAO en el navegador con rutas dirigidas entre agentes, paneles acoplables e inspector. Haz clic para ver a resolución completa.</em></sub>
 </p>
 
 ## Qué es UAO
