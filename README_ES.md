@@ -10,10 +10,8 @@
 </h1>
 
 <p>
-  <!-- Insignias tras publicación (descomentar cuando el repositorio sea público, GitHub Pages esté verificado y CI haya ejecutado en main):
   <a href="https://dipargu.github.io/universal-agent-orchestrator/"><img src="https://img.shields.io/badge/demo-Web%20Edition-2563eb?style=flat&labelColor=1e293b" alt="Demo en vivo" /></a>
   <a href="https://github.com/dipargu/universal-agent-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/dipargu/universal-agent-orchestrator/actions/workflows/ci.yml/badge.svg" alt="Pruebas CI" /></a>
-  -->
   <a href="https://www.typescriptlang.org/docs/"><img src="https://img.shields.io/badge/TypeScript-strict-3178c6?style=flat&labelColor=1e293b" alt="TypeScript" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.0.0-0f766e?style=flat&labelColor=1e293b" alt="Node.js >= 22.0.0" /></a>
   <a href="./package.json"><img src="https://img.shields.io/badge/runtime%20deps-0-0f766e?style=flat&labelColor=1e293b" alt="Dependencias de runtime: 0" /></a>
@@ -23,7 +21,8 @@
 <p><strong>Orquesta agentes de IA con contexto compartido, permisos explícitos y control determinista.</strong></p>
 
 <p>
-  <a href="#inicio-rápido">Demo web e inicio rápido</a> ·
+  <a href="https://dipargu.github.io/universal-agent-orchestrator/"><strong>Demo web en vivo</strong></a> ·
+  <a href="#inicio-rápido">Inicio rápido</a> ·
   <a href="#documentación">Documentación</a> ·
   <a href="./DEVELOPMENT.md">Desarrollo</a> ·
   <a href="./SECURITY.md">Seguridad</a> ·
@@ -72,7 +71,7 @@ npm test
 npm run control-center
 ```
 
-- **Edición Web Pública sin instalación:** Abre `demo/index.html` directamente en cualquier navegador moderno (`file://`) o sirve `demo/` mediante HTTP local. URL prevista en GitHub Pages (se activa tras publicación autorizada): `https://dipargu.github.io/universal-agent-orchestrator/`.
+- **Edición Web Pública sin instalación:** Pruébala en vivo en [https://dipargu.github.io/universal-agent-orchestrator/](https://dipargu.github.io/universal-agent-orchestrator/), o abre `demo/index.html` directamente en cualquier navegador moderno (`file://`) o mediante HTTP local.
 - **Configuración avanzada:** Consulta [DEVELOPMENT.md](DEVELOPMENT.md) para regeneración determinista de `demo/`, pruebas de integridad en Chromium, uso programático en TypeScript y configuración experimental de ACP / WSL2.
 
 ## Documentación

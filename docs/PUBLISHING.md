@@ -2,7 +2,7 @@
 
 Este documento detalla los pasos manuales exactos que el propietario debe revisar y ejecutar para publicar **Universal Agent Orchestrator (UAO) 1.0.0** como repositorio open source con la **Edición Web Pública** (`demo/`) en GitHub Pages (`/universal-agent-orchestrator/`), manteniendo presupuesto adicional de **0 €**.
 
-**Estado actual:** Los archivos de preparación para `1.0.0` se encuentran en la rama previa al lanzamiento (`fix/pre-release-1.0.0`). **No se ha ejecutado ningún commit final de lanzamiento, push, tag, cambio de visibilidad, reescritura de historial ni despliegue en GitHub Pages.**
+**Estado actual:** El repositorio principal (`main`) es público, CI está en verde y la Edición Web Pública está desplegada y verificada en `https://dipargu.github.io/universal-agent-orchestrator/`. Este documento se conserva como referencia operativa de publicación, seguridad y verificación para `1.0.0`.
 
 ---
 

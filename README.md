@@ -10,10 +10,8 @@
 </h1>
 
 <p>
-  <!-- Post-publication badges (uncomment once repository is public, GitHub Pages is verified, and CI has run on main):
   <a href="https://dipargu.github.io/universal-agent-orchestrator/"><img src="https://img.shields.io/badge/demo-Web%20Edition-2563eb?style=flat&labelColor=1e293b" alt="Live Demo" /></a>
   <a href="https://github.com/dipargu/universal-agent-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/dipargu/universal-agent-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI Tests" /></a>
-  -->
   <a href="https://www.typescriptlang.org/docs/"><img src="https://img.shields.io/badge/TypeScript-strict-3178c6?style=flat&labelColor=1e293b" alt="TypeScript" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.0.0-0f766e?style=flat&labelColor=1e293b" alt="Node.js >= 22.0.0" /></a>
   <a href="./package.json"><img src="https://img.shields.io/badge/runtime%20deps-0-0f766e?style=flat&labelColor=1e293b" alt="Runtime Dependencies: 0" /></a>
@@ -23,7 +21,8 @@
 <p><strong>Orchestrate AI agents with shared context, explicit permissions, and deterministic control.</strong></p>
 
 <p>
-  <a href="#quick-start">Web Demo &amp; Quick Start</a> ·
+  <a href="https://dipargu.github.io/universal-agent-orchestrator/"><strong>Live Web Demo</strong></a> ·
+  <a href="#quick-start">Quick Start</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="./DEVELOPMENT.md">Development</a> ·
   <a href="./SECURITY.md">Security</a> ·
@@ -72,7 +71,7 @@ npm test
 npm run control-center
 ```
 
-- **Zero-install Public Web Edition:** Open `demo/index.html` directly in any modern browser (`file://`) or serve `demo/` locally over loopback HTTP. Planned GitHub Pages URL (activates once published by the owner): `https://dipargu.github.io/universal-agent-orchestrator/`.
+- **Zero-install Public Web Edition:** Try it live at [https://dipargu.github.io/universal-agent-orchestrator/](https://dipargu.github.io/universal-agent-orchestrator/), or open `demo/index.html` directly in any modern browser (`file://`) or over loopback HTTP.
 - **Advanced setup:** See [DEVELOPMENT.md](DEVELOPMENT.md) for deterministic `demo/` regeneration, Chromium browser-integrity testing, programmatic TypeScript usage, and experimental ACP / WSL2 smoke setup.
 
 ## Documentation
