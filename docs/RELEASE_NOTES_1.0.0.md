@@ -1,8 +1,9 @@
 # UAO 1.0.0 — Release Notes, Adapter Matrix, Community Pack & Visual Asset Spec
 
-**Status:** Pre-release preparation (not yet tagged, published, or deployed).
+**Status:** Public repository and GitHub Pages live (`1.0.0` release).
+**Live Public Web Edition:** https://dipargu.github.io/universal-agent-orchestrator/
 **License:** Apache License, Version 2.0 (`LICENSE`, `NOTICE`).
-**Baseline verified prior to final pre-release fixes:** 332 automated tests (`260` core + `72` dashboard) and 42 Chromium browser-integrity scenarios (`A–AP`), zero runtime dependencies, zero external network calls in `demo/` (final full-suite verification required before publication).
+**Verified release baseline:** 348 automated tests (`276` core + `72` dashboard) and 42 Chromium browser-integrity scenarios (`A–AP`), zero runtime dependencies, zero external network calls in `demo/`.
 
 ---
 
@@ -13,6 +14,8 @@
 ### Universal Agent Orchestrator (UAO) `1.0.0`
 
 **Universal Agent Orchestrator (UAO)** is an open-source, provider-agnostic orchestration core for AI coding agents written in strict TypeScript with **zero runtime dependencies**. UAO is designed to **maximize engineering quality per token consumed** through deterministic permissions, versioned shared context, and advisory redundancy detection rather than uncontrolled parallel agent swarms.
+
+**Live Public Web Edition:** https://dipargu.github.io/universal-agent-orchestrator/
 
 #### Highlights
 
@@ -111,7 +114,7 @@
 
 - **About description (112 chars):**
   `Orchestrate AI agents with shared context, explicit permissions, and deterministic control. Zero runtime deps.`
-- **Website URL (once Pages is verified):**
+- **Website URL:**
   `https://dipargu.github.io/universal-agent-orchestrator/`
 - **Topics (9 verified topics matching actual implemented capabilities):**
   - `ai-agents`
