@@ -147,7 +147,7 @@ Entregables:
 
 **Criterio de salida:** demo web pública accesible por URL, interactiva, fiel al comportamiento real del motor y verificada antes de la entrega.
 
-> **Avance verificado hasta el hito `0.9.0` (versionado pre-lanzamiento flexible; `1.0.0` reservada para la entrega final de Clanker):**
+> **Avance verificado hasta la preparación de `1.0.0` (versionado pre-lanzamiento flexible; `1.0.0` reservada para la entrega final de Clanker, pendiente de publicación autorizada):**
 > - **`0.7.2` (Control Center local y puente WSL2 offline):** servidor loopback conectado a `TaskEngine` y `PermissionEngine` con separación `DEMO` / `LOCAL` / `LIVE` ([ADR-037](DECISIONS.md#adr-037)) y puente restringido Windows-a-WSL2 (`AntigravityWslSmokeProvider`) con contención B1–B4 ([ADR-038](DECISIONS.md#adr-038)).
 > - **`0.8.0` (Edición Web Pública Funcional — prioritaria para Hack Club Clanker):** implementación completa del núcleo auténtico de UAO en navegador (`src/core/platform.browser.ts`, `src/browser/`, `dashboard/src/web-workbench.js` y `demo/` estático con rutas relativas `./` para `/universal-agent-orchestrator/`), permitiendo a cualquier visitante gestionar agentes, crear/ejecutar/cancelar tareas, editar permisos dirigidos evaluados por `PermissionEngine`, publicar/versionar/invalidar contexto compartido, observar detección consultiva de redundancia y revisar telemetría/auditoría real en el navegador sin instalación, terminal, claves API ni backend ([ADR-039](DECISIONS.md#adr-039)).
 > - **`0.8.1` (Estabilización de la Edición Web Pública):** alineación de pruebas offline del puente WSL2 con la liquidación conservadora B1 (distinguiendo `execution_timeout` lógico de `TaskEngine` frente al `errorCode` diagnóstico del proveedor), paridad UTF-8/sustitutos en `platform.browser.ts`, cancelación inmediata de entregas en tránsito al revocar permisos en `BrowserWorkbenchApp`, semántica explícita de permisos en cliente y validación integral (`255/255` pruebas en `npm test`, `21/21` pruebas de dashboard y aceptación funcional en Google Chrome headless bajo `/universal-agent-orchestrator/`) ([ADR-040](DECISIONS.md#adr-040)).
@@ -186,12 +186,12 @@ Entregables planificados de **UAO Remote Control** en Fase 0.8 (opcionales para 
 - La aprobación humana nunca permite eludir restricciones del proveedor, del sandbox ni del sistema de permisos de UAO, y utiliza únicamente mecanismos de integración oficialmente compatibles con cada proveedor.
 - Separación estricta entre el dashboard público de demostración (`demo/`) y el panel remoto privado.
 
-### Fase 0.9 — Estabilización y preparación del lanzamiento
+### Fase 0.9 — Estabilización y preparación del lanzamiento *(completada en `0.9.4` / preparación `1.0.0`; publicación pendiente de autorización)*
 
-- Validación de estabilidad del MVP local y revisión final de seguridad.
-- Selección de licencia open source (cerrar ADR-007) y limpieza de metadatos del paquete.
-- Revisión final de `README.md` con enlace a la demo pública, capturas reales y guía de inicio rápido.
-- Guía breve de instalación local y operación segura para Codex y Antigravity CLI.
+- Validación de estabilidad del MVP local y revisión final de seguridad (completada en `0.9.4`, [ADR-049](DECISIONS.md#adr-049)).
+- Selección de licencia open source (`Apache-2.0`, cerrando [ADR-007](DECISIONS.md#adr-007) mediante [ADR-050](DECISIONS.md#adr-050)) y limpieza de metadatos del paquete (`package.json` en `1.0.0` con `private: true`).
+- Revisión final de `README.md` y `README_ES.md` con capturas reales, guía de inicio rápido y URL prevista de la demo pública (activación de GitHub Pages pendiente de publicación autorizada).
+- Guía de instalación local y operación segura para Antigravity CLI / ACP (`DEVELOPMENT.md`); `CodexProvider` (`0.6-C`) permanece pendiente.
 
 ### Fase 0.9.1 — Adelanto opcional de UAO Skill Manager
 

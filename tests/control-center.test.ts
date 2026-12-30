@@ -475,7 +475,10 @@ describe("Local Control Center — Security & permission boundaries", () => {
       port: 0,
       platform: "win32",
       liveSmokeEnabled: true,
-      liveSmokeRunner: async () => ({ ok: true, report: { status: "succeeded" } }),
+      liveSmokeRunner: async () => ({
+        ok: true,
+        report: { status: "succeeded", processSettled: true },
+      }),
     });
     const winAddr = await winServer.start();
     const winAuth = winServer.getAuthHeaders();
@@ -510,7 +513,10 @@ describe("Local Control Center — Security & permission boundaries", () => {
       liveSmokeEnabled: true,
       liveSmokeRunner: async () => {
         runnerCalled += 1;
-        return { ok: true, report: { status: "succeeded", exactMatch: true } };
+        return {
+          ok: true,
+          report: { status: "succeeded", exactMatch: true, processSettled: true },
+        };
       },
     });
     const linuxAddr = await linuxServer.start();
@@ -1428,7 +1434,10 @@ describe("Local Control Center — 0.7-B-R targeted remediation regressions (B2,
         await new Promise<void>((resolve) => {
           releaseRunner = resolve;
         });
-        return { ok: true, report: { status: "succeeded" } };
+        return {
+          ok: true,
+          report: { status: "succeeded", processSettled: true },
+        };
       },
     });
     const addr = await server.start();

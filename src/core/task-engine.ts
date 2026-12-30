@@ -981,7 +981,22 @@ export class TaskEngine {
       this.#clearExecutionTimers(execution);
       execution.logicallyFinished = true;
       execution.logicalTermination = "cancelled";
+      // Materialize the cancelled result immediately and let a cooperative provider settle before resolving startTask once.
+      const cancelledResult = this.#ensureCancelledResult(
+        execution.taskId,
+        execution.agentId,
+        execution.startedAt,
+      );
+      execution.logicalResult = cancelledResult;
       this.#abortSafely(execution.abortController);
+      if (execution.providerSettled || execution.resolveLogical === undefined) {
+        this.#resolveLogicalOnce(execution, cancelledResult);
+      } else {
+        execution.settleDelayTimer = setTimeout(() => {
+          execution.settleDelayTimer = undefined;
+          this.#resolveLogicalOnce(execution, cancelledResult);
+        }, 0);
+      }
     }
 
     const payload: TaskLifecycleEventPayload = {
@@ -1137,6 +1152,32 @@ export class TaskEngine {
     const { ids } = clonePlainInput({ ids: taskIds }, "Telemetry query");
     for (const id of ids) assertTelemetryTaskId(id);
     return new Set(ids);
+  }
+
+  /** Returns true when EfficiencyLog still has capacity to record a new task effect classification. */
+  canClassifyTaskEffect(subject: Subject): boolean {
+    const resource = { type: "system", id: "efficiency" } as const;
+    const caller = this.#authorize(
+      telemetrySubject(subject),
+      "efficiency.aggregate",
+      resource,
+      "singleton",
+    );
+    if (caller.kind === "agent") {
+      const denied: PermissionDecision = {
+        allowed: false,
+        effect: "deny",
+        reasonCode: "default-deny",
+        reason: "Subject kind is not trusted to classify effects.",
+        subjectId: caller.id,
+        action: "efficiency.aggregate",
+        resource,
+        evaluatedAt: this.#safeReadClock("1970-01-01T00:00:00.000Z"),
+      };
+      this.#auditLog.record(denied, caller.kind, "singleton");
+      throw new PermissionDeniedError(denied);
+    }
+    return !this.#efficiency.effectsFull;
   }
 
   /**

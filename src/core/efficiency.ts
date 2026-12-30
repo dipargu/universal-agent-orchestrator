@@ -149,6 +149,11 @@ export class EfficiencyLog {
     return this.#decisions.size >= MAX_EFFICIENCY_RECORDS;
   }
 
+  /** True when a new task effect classification can no longer be retained. */
+  get effectsFull(): boolean {
+    return this.#effects.size >= MAX_EFFICIENCY_RECORDS;
+  }
+
   recorded(callerId: string, taskId: TaskId): EfficiencyDecision | undefined {
     return this.#decisions.get(JSON.stringify([callerId, taskId]));
   }

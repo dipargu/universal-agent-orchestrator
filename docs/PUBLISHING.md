@@ -2,7 +2,7 @@
 
 Este documento detalla los pasos manuales exactos que el propietario debe revisar y ejecutar para publicar **Universal Agent Orchestrator (UAO) 1.0.0** como repositorio open source con la **Edición Web Pública** (`demo/`) en GitHub Pages (`/universal-agent-orchestrator/`), manteniendo presupuesto adicional de **0 €**.
 
-**Estado actual:** Todos los archivos de preparación están listos en el árbol de trabajo de `feature/release-1.0.0`. **No se ha ejecutado ningún commit, push, cambio de visibilidad, reescritura de historial ni despliegue en GitHub Pages.**
+**Estado actual:** Los archivos de preparación para `1.0.0` se encuentran en la rama previa al lanzamiento (`fix/pre-release-1.0.0`). **No se ha ejecutado ningún commit final de lanzamiento, push, tag, cambio de visibilidad, reescritura de historial ni despliegue en GitHub Pages.**
 
 ---
 
@@ -33,16 +33,11 @@ Confirmar que ejecutar `node dashboard/scripts/build-demo.mjs` dos veces produce
 
 ## 3. Plan reversible de remediación de privacidad del historial Git (BLOQUEANTE antes de hacer público el repositorio)
 
-La auditoría de `0.9.4` confirmó que no hay secretos reales ni rutas personales en archivos rastreados ni en el historial, pero detectó metadatos de correo electrónico personal (`2` direcciones distintas no-noreply) en commits históricos a lo largo de `45` commits totales en las referencias actuales.
+La auditoría de `0.9.4` confirmó que no hay secretos reales ni rutas personales en archivos rastreados ni en el historial, pero detectó metadatos de correo electrónico personal (`2` direcciones distintas no-noreply) en commits históricos (`45` commits en las `22` referencias auditadas en `0.9.4`; el número de commits y ramas ha crecido en las fases posteriores).
 
 ### 3.1 Referencias que requieren revisión
 
-Actualmente existen `22` referencias en el repositorio (sin etiquetas/tags):
-
-- **11 ramas locales (`refs/heads/*`):** `main`, `feature/context-sharing`, `feature/dashboard-design`, `feature/dockable-panels-0.9.2`, `feature/efficiency-demo-0.9.3`, `feature/graph-workspace-0.9.1`, `feature/real-agent-integration`, `feature/release-1.0.0`, `feature/release-readiness-0.9.4`, `feature/shared-context`, `feature/ui-redesign-0.9.0`.
-- **11 referencias remotas (`refs/remotes/origin/*`):** `HEAD` y las 10 ramas equivalentes en `origin`.
-- **Etiquetas (`refs/tags/*`):** ninguna actualmente (verificar con `git tag -l` antes de ejecutar).
-- **Otros elementos a revisar:** `git stash list`, reflogs locales y cualquier rama o Pull Request histórico en GitHub.
+Antes de reescribir el historial, listar todas las referencias locales, remotas y etiquetas vigentes con `git show-ref` y `git tag -l` (en la auditoría de `0.9.4` existían `22` referencias sin etiquetas y el repositorio ha añadido ramas posteriores como `fix/pre-release-1.0.0`). Revisar también `git stash list`, reflogs locales y cualquier rama o Pull Request histórico en GitHub.
 
 ### 3.2 Copia de seguridad privada e inmutable (paso obligatorio)
 
@@ -106,7 +101,7 @@ Ejecutar en este orden cuando el propietario apruebe el lanzamiento:
    - **Settings → Code security → Secret scanning & Push protection:** habilitar ambas protecciones (recordando que son defensa en profundidad y no garantizan detectar cualquier credencial posible).
    - **Settings → Branches → Branch protection rules (`main`):** exigir Pull Request (si aplica) y que el check `CI / Build, Test, and Browser Integrity` pase antes de fusionar, y restringir force-pushes en `main`.
 2. **Apariencia y comunidad:**
-   - Configurar **About**, **Website** (`https://dipargu.github.io/universal-agent-orchestrator/`), **Topics** y subir el **Social preview** aprobado (`docs/assets/uao-social-preview.png`, `1280×640` PNG, `66,9 KB`) en **Settings → General → Social preview**, según [`docs/RELEASE_NOTES_1.0.0.md`](RELEASE_NOTES_1.0.0.md).
+   - Configurar **About**, **Website** (`https://dipargu.github.io/universal-agent-orchestrator/`), **Topics** y subir el **Social preview** aprobado (`docs/assets/uao-social-preview.png`, `1280×640` PNG, `66 900 B` / `~65,3 KiB`) en **Settings → General → Social preview**, según [`docs/RELEASE_NOTES_1.0.0.md`](RELEASE_NOTES_1.0.0.md).
    - Crear las etiquetas definidas en [`docs/RELEASE_NOTES_1.0.0.md`](RELEASE_NOTES_1.0.0.md).
    - Habilitar **Settings → Features → Discussions** y publicar el mensaje de bienvenida preparado.
 3. **Primer despliegue manual de GitHub Pages (`demo/`):**

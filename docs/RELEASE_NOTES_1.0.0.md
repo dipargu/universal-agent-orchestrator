@@ -1,8 +1,8 @@
 # UAO 1.0.0 — Release Notes, Adapter Matrix, Community Pack & Visual Asset Spec
 
-**Status:** Prepared on `feature/release-1.0.0` (not yet tagged, published, or deployed).
-**License:** Apache License, Version 2.0 (`LICENSE`).
-**Baseline verified locally:** 332 automated tests (`260` core + `72` dashboard) and 42 Chromium browser-integrity scenarios (`A–AP`), zero runtime dependencies, zero external network calls in `demo/`.
+**Status:** Pre-release preparation (not yet tagged, published, or deployed).
+**License:** Apache License, Version 2.0 (`LICENSE`, `NOTICE`).
+**Baseline verified prior to final pre-release fixes:** 332 automated tests (`260` core + `72` dashboard) and 42 Chromium browser-integrity scenarios (`A–AP`), zero runtime dependencies, zero external network calls in `demo/` (final full-suite verification required before publication).
 
 ---
 
@@ -25,9 +25,9 @@
   - Runs UAO's authentic core directly in the browser (`platform.browser.ts` using Web Crypto CSPRNG + RFC 2104 HMAC-SHA256) with a deterministic offline simulator (`BrowserSimulatedProvider`) — zero backend, zero accounts, zero API keys, and zero external network requests.
   - Extensible world-coordinate graph workspace (`L → R` / `T → B`), semantic directed connection highlighting, 3 dockable zones hosting 8 persistent panels, 5-stage **Interactive value demo**, and local workspace save + portable JSON export/import (`uao-workspace` v1).
 - **Local Control Center (`src/control-center/`):**
-  - Loopback-only Node.js server (`127.0.0.1` / `::1`) with host-generated Bearer + CSRF authentication, strict `Host`/`Origin`/`Sec-Fetch-Site` checks, allowlisted static assets, `MockProvider` by default, and strictly opt-in experimental host boundaries.
+  - Single-user loopback-only Node.js server (`127.0.0.1` / `::1`) with host-generated Bearer + CSRF browser-boundary controls (not isolated from other local processes on the same host), strict `Host`/`Origin`/`Sec-Fetch-Site` checks, allowlisted static assets, `MockProvider` with real execution disabled by default, and strictly opt-in experimental host boundaries.
 - **Open-Source Release Health:**
-  - Licensed under **Apache-2.0** with audited `THIRD_PARTY_NOTICES.md`, concise bilingual `README.md` / `README_ES.md`, `DEVELOPMENT.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, extended `SECURITY.md`, least-privilege CI/Pages workflows, Dependabot grouping, and community templates.
+  - Licensed under **Apache-2.0** with `NOTICE` and audited `THIRD_PARTY_NOTICES.md`, concise bilingual `README.md` / `README_ES.md`, `DEVELOPMENT.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, extended `SECURITY.md`, least-privilege CI/Pages workflows, Dependabot grouping, and community templates.
 
 #### Honest Boundaries & Known Limitations
 

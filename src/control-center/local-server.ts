@@ -312,6 +312,7 @@ export function createDefaultOperatorPolicies(): readonly Policy[] {
         "result.read",
         "event.subscribe",
         "system.read",
+        "system.recover",
         "telemetry.task",
         "telemetry.agent",
         "telemetry.aggregate",
@@ -623,6 +624,24 @@ function computeLiveCapability(options: {
   });
 }
 
+function runnerReportConfirmsTermination(outcome: unknown): boolean {
+  if (!isPlainRecord(outcome) || !isPlainRecord(outcome["report"])) {
+    return false;
+  }
+  const report = outcome["report"];
+  return (
+    report["processSettled"] === true &&
+    (report["unsettledShutdown"] === undefined ||
+      report["unsettledShutdown"] === false) &&
+    (report["providerSettled"] === undefined ||
+      report["providerSettled"] === true) &&
+    (report["orphanedExecutions"] === undefined ||
+      report["orphanedExecutions"] === 0) &&
+    (report["executionPhase"] === undefined ||
+      report["executionPhase"] === "idle")
+  );
+}
+
 function createLiveRunnerProviderAdapter(
   runner: LiveSmokeRunner,
 ): LiveExecutionContainmentProvider {
@@ -704,10 +723,13 @@ function createLiveRunnerProviderAdapter(
       };
       options?.signal?.addEventListener("abort", onAbort, { once: true });
 
+      // Termination requires explicit processSettled and containment proof in the report.
+      let terminationConfirmed = false;
       try {
         const outcome = await runner();
+        terminationConfirmed = runnerReportConfirmsTermination(outcome);
         const finishedAt = new Date().toISOString();
-        if (outcome.ok) {
+        if (outcome.ok && terminationConfirmed) {
           return Object.freeze({
             taskId: task.id,
             agentId: agent.id,
@@ -724,8 +746,10 @@ function createLiveRunnerProviderAdapter(
           status: "failed",
           output: null,
           error: createSanitizedTaskError(
-            "live_smoke_failed",
-            "Live smoke runner reported failure.",
+            terminationConfirmed ? "live_smoke_failed" : "live_settlement_unconfirmed",
+            terminationConfirmed
+              ? "Live smoke runner reported failure."
+              : "Live smoke runner did not confirm process settlement.",
             false,
           ),
           startedAt,
@@ -735,9 +759,16 @@ function createLiveRunnerProviderAdapter(
         options?.signal?.removeEventListener("abort", onAbort);
         inFlight = false;
         activeTaskId = null;
-        unsettled = false;
-        unsettledTaskId = null;
-        unsettledReason = null;
+        if (terminationConfirmed) {
+          unsettled = false;
+          unsettledTaskId = null;
+          unsettledReason = null;
+        } else {
+          unsettled = true;
+          unsettledTaskId = task.id;
+          unsettledReason =
+            "Live runner did not confirm termination; execution stays blocked until the host is restarted.";
+        }
       }
     },
   };
@@ -1892,6 +1923,65 @@ export function createControlCenterServer(
             "Execution slot recovery is blocked while live process settlement remains unconfirmed.",
           );
           return;
+        }
+        // Never swallow PermissionDeniedError when inspecting draining task/agent/provider identity,
+        // and block recovery of any real provider whose termination is not confirmed.
+        const execState = engine.getExecutionState(operatorSubject);
+        if (execState.phase === "draining" && !execState.providerSettled) {
+          if (execState.taskId === undefined) {
+            sendError(
+              res,
+              403,
+              "permission_denied",
+              "Operation denied by PermissionEngine.",
+            );
+            return;
+          }
+          const drainingTask = engine.getTask(operatorSubject, execState.taskId);
+          if (drainingTask?.assignedAgentId === undefined) {
+            sendError(
+              res,
+              409,
+              "live_settlement_unconfirmed",
+              "Unable to verify draining task provider termination before execution slot recovery.",
+            );
+            return;
+          }
+          const drainingAgent = engine.agentRegistry.get(
+            operatorSubject,
+            drainingTask.assignedAgentId,
+          );
+          if (drainingAgent === undefined) {
+            sendError(
+              res,
+              409,
+              "live_settlement_unconfirmed",
+              "Unable to verify draining agent identity before execution slot recovery.",
+            );
+            return;
+          }
+          const drainingProvider = engine.providerRegistry.get(
+            operatorSubject,
+            drainingAgent.providerId,
+          );
+          if (drainingProvider === undefined) {
+            sendError(
+              res,
+              409,
+              "live_settlement_unconfirmed",
+              "Unable to verify draining provider identity before execution slot recovery.",
+            );
+            return;
+          }
+          if (isLiveProviderId(drainingAgent.providerId)) {
+            sendError(
+              res,
+              409,
+              "live_settlement_unconfirmed",
+              "Execution slot recovery is blocked while real provider termination remains unconfirmed.",
+            );
+            return;
+          }
         }
         const recovery = engine.recoverExecutionSlot(operatorSubject);
         sendJson(res, 200, { recovery }, maxResponseBytes);
