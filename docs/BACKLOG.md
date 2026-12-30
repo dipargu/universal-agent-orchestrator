@@ -2,14 +2,14 @@
 
 Propuestas del propietario registradas para planificación. **No son compromisos del MVP** ni autorizan implementación: cada una requiere autorización expresa de su fase. Las fases son orientativas cuando la propuesta necesita investigación. La secuencia vigente está en [ROADMAP.md](ROADMAP.md).
 
-Estados: **Planned** (incorporada a planificación), **Candidate** (requiere estudio), **Deferred** (aplazada), **Rejected as proposed** (descartada en su formulación actual). Ninguna entrada implica una aprobación adicional del propietario.
+Estados: **Completed** (implementada), **Planned** (incorporada a planificación), **Candidate** (requiere estudio), **Deferred** (aplazada), **Rejected as proposed** (descartada en su formulación actual). Ninguna entrada implica una aprobación adicional del propietario.
 
 ## Integración de agentes
 
 | ID | Descripción | Estado | Fase | Dependencias | Justificación | Riesgos / límites |
 | --- | --- | --- | --- | --- | --- | --- |
 | INT-01 | Integración progresiva con Codex, Antigravity, Claude Code, Cursor, Trae y otros clientes compatibles. | Planned | 0.6+ | Contratos de proveedor, permisos, procedencia de adaptadores (B-03). | Cubrir los clientes que usa el propietario. | No se promete compatibilidad universal; cada capacidad se verifica por cliente. |
-| INT-02 | Investigar Agent Client Protocol (ACP) antes de construir adaptadores específicos. | Planned | 0.6 | INT-01. | Evitar adaptadores a medida innecesarios. | Puede no cubrir todos los clientes ni las garantías de UAO. |
+| INT-02 | Investigar Agent Client Protocol (ACP) antes de construir adaptadores específicos. | Completed | 0.6-A / 0.6-B | INT-01. | Evitar adaptadores a medida innecesarios. | Implementado `AcpProvider` experimental ([ADR-035](DECISIONS.md#adr-035), [ADR-036](DECISIONS.md#adr-036)); no cubre todos los clientes ni reemplaza el aislamiento del host. |
 | INT-03 | Conexión mediante APIs externas oficialmente compatibles. | Planned | 0.6+ | INT-05. | Vía soportada por los proveedores. | Costes y cuotas; sin eludir restricciones de proveedor. |
 | INT-04 | Compatibilidad con agentes y modelos locales. | Candidate | 0.6+ | INT-01. | Local-first y coste cero. | Capacidades y consumo difíciles de verificar. |
 | INT-05 | Configuración segura y sencilla de cuentas y credenciales. | Planned | 0.6 | Gestión de secretos. | Requisito de seguridad previo a proveedores reales. | Sin cookies de sesión ni mecanismos que eludan restricciones de proveedor. |
@@ -80,17 +80,17 @@ Estados: **Planned** (incorporada a planificación), **Candidate** (requiere est
 
 | ID | Descripción | Estado | Fase | Dependencias | Justificación | Riesgos / límites |
 | --- | --- | --- | --- | --- | --- | --- |
-| SKL-01 | Catálogo de skills con recomendaciones por especialidad, compatibilidad por proveedor, instalación voluntaria, procedencia, licencias, versiones verificables y activación selectiva. | Deferred | 1.1 (adelanto opcional a 0.9.1 solo si no retrasa el MVP) | LIC-03, INT-01. | Decisión aprobada del propietario ([ADR-032](DECISIONS.md#adr-032)). | Revisar procedencia, licencias y permisos; sin ampliación unilateral de privilegios. |
+| SKL-01 | Catálogo de skills con recomendaciones por especialidad, compatibilidad por proveedor, instalación voluntaria, procedencia, licencias, versiones verificables y activación selectiva. | Deferred | 1.1 | LIC-03, INT-01. | Decisión aprobada del propietario ([ADR-032](DECISIONS.md#adr-032)). | Revisar procedencia, licencias y permisos; sin ampliación unilateral de privilegios. |
 
 ## Publicación, identidad y cumplimiento
 
 | ID | Descripción | Estado | Fase | Dependencias | Justificación | Riesgos / límites |
 | --- | --- | --- | --- | --- | --- | --- |
-| PUB-01 | README principal en inglés con traducción inicial al español y otras según recursos. | Planned | 0.9–1.0 | MVP estable. | Alcance de la comunidad. | No reconstruir ahora el README. |
-| PUB-02 | Capturas reales, guía de instalación, documentación de contribución y comunicación responsable de vulnerabilidades. | Planned | 0.9–1.0 | PUB-01. | Requisitos de publicación. | Sin contenido artificialmente extenso. |
-| PUB-03 | Identidad visual propia y logo reconocible (coordinación, eficiencia, agentes). | Planned | 0.9 | — | Evitar estética genérica. | No se diseña todavía. |
-| LIC-01 | Selección de licencia open source (evaluar MIT y Apache 2.0). | Planned | Antes de 1.0 | Autorización del propietario. | Requisito de publicación. | Sin decisión definitiva ni licencia añadida. |
-| LIC-02 | Revisión de código y recursos de terceros, atribuciones y posibles conflictos de marcas y nombres. | Planned | 0.9 | LIC-01. | Cumplimiento. | Sin investigación jurídica realizada. |
+| PUB-01 | README principal en inglés con traducción inicial al español y otras según recursos. | Completed | 0.9.4–1.0 | MVP estable. | Alcance de la comunidad. | Implementado (`README.md` y `README_ES.md`); insignias públicas pendientes de publicación autorizada. |
+| PUB-02 | Capturas reales, guía de instalación, documentación de contribución y comunicación responsable de vulnerabilidades. | Completed | 0.9.4–1.0 | PUB-01. | Requisitos de publicación. | Implementado (`docs/assets/`, `DEVELOPMENT.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`). |
+| PUB-03 | Identidad visual propia y logo reconocible (coordinación, eficiencia, agentes). | Completed | 0.9.4–1.0 | — | Evitar estética genérica. | Activos aprobados en `docs/assets/` (`uao-logo.svg`, `uao-logo-on-light.svg`, `uao-workspace-preview.png`, `uao-social-preview.png`). |
+| LIC-01 | Selección de licencia open source (evaluar MIT y Apache 2.0). | Completed | 1.0 | Autorización del propietario. | Requisito de publicación. | Adoptada `Apache-2.0` (`LICENSE`, `NOTICE`, `package.json`, [ADR-050](DECISIONS.md#adr-050)). |
+| LIC-02 | Revisión de código y recursos de terceros, atribuciones y posibles conflictos de marcas y nombres. | Planned | 0.9–1.0 | LIC-01. | Cumplimiento. | Auditoría de dependencias y atribuciones completada en `THIRD_PARTY_NOTICES.md`; la revisión jurídica de marcas queda fuera del alcance automatizado. |
 | LIC-03 | Licencias de skills y condiciones de uso de proveedores. | Candidate | 0.9 / 1.1 | SKL-01, INT-01. | Evitar incumplimientos. | — |
 | LIC-04 | Privacidad, gestión segura de credenciales, accesibilidad y cookies o seguimiento si resultan aplicables. | Planned | 0.9 | INT-05. | Requisito de lanzamiento. | No asumir las obligaciones de una plataforma comercial. |
 | LIC-05 | Textos legales cuando sean necesarios y veracidad de las afirmaciones de rendimiento y ahorro. | Candidate | 1.0 | Metodología de ahorro ([ADR-033](DECISIONS.md#adr-033)). | Evitar afirmaciones sin base. | No afirmar cumplimiento legal sin comprobarlo. |

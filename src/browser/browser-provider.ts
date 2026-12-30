@@ -168,11 +168,7 @@ export class BrowserSimulatedProvider implements Provider {
         agentId: agent.id,
         status: "cancelled",
         output: null,
-        error: Object.freeze({
-          code: "task_cancelled",
-          message: "Simulated execution cancelled via AbortSignal.",
-          retryable: false,
-        }),
+        error: null,
         startedAt,
         finishedAt,
       });

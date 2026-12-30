@@ -3319,6 +3319,10 @@ class EfficiencyLog {
     get full() {
         return this.#decisions.size >= MAX_EFFICIENCY_RECORDS;
     }
+    /** True when a new task effect classification can no longer be retained. */
+    get effectsFull() {
+        return this.#effects.size >= MAX_EFFICIENCY_RECORDS;
+    }
     recorded(callerId, taskId) {
         return this.#decisions.get(JSON.stringify([callerId, taskId]));
     }
@@ -3850,7 +3854,19 @@ class TaskEngine {
             this.#clearExecutionTimers(execution);
             execution.logicallyFinished = true;
             execution.logicalTermination = "cancelled";
+            // Materialize the cancelled result immediately and let a cooperative provider settle before resolving startTask once.
+            const cancelledResult = this.#ensureCancelledResult(execution.taskId, execution.agentId, execution.startedAt);
+            execution.logicalResult = cancelledResult;
             this.#abortSafely(execution.abortController);
+            if (execution.providerSettled || execution.resolveLogical === undefined) {
+                this.#resolveLogicalOnce(execution, cancelledResult);
+            }
+            else {
+                execution.settleDelayTimer = setTimeout(() => {
+                    execution.settleDelayTimer = undefined;
+                    this.#resolveLogicalOnce(execution, cancelledResult);
+                }, 0);
+            }
         }
         const payload = {
             status: "cancelled",
@@ -3977,6 +3993,26 @@ class TaskEngine {
         for (const id of ids)
             assertTelemetryTaskId(id);
         return new Set(ids);
+    }
+    /** Returns true when EfficiencyLog still has capacity to record a new task effect classification. */
+    canClassifyTaskEffect(subject) {
+        const resource = { type: "system", id: "efficiency" };
+        const caller = this.#authorize(telemetrySubject(subject), "efficiency.aggregate", resource, "singleton");
+        if (caller.kind === "agent") {
+            const denied = {
+                allowed: false,
+                effect: "deny",
+                reasonCode: "default-deny",
+                reason: "Subject kind is not trusted to classify effects.",
+                subjectId: caller.id,
+                action: "efficiency.aggregate",
+                resource,
+                evaluatedAt: this.#safeReadClock("1970-01-01T00:00:00.000Z"),
+            };
+            this.#auditLog.record(denied, caller.kind, "singleton");
+            throw new PermissionDeniedError(denied);
+        }
+        return !this.#efficiency.effectsFull;
     }
     /**
      * Trusted side-effect classification of a task (`efficiency.classify`).
@@ -5250,11 +5286,7 @@ class BrowserSimulatedProvider {
                 agentId: agent.id,
                 status: "cancelled",
                 output: null,
-                error: Object.freeze({
-                    code: "task_cancelled",
-                    message: "Simulated execution cancelled via AbortSignal.",
-                    retryable: false,
-                }),
+                error: null,
                 startedAt,
                 finishedAt,
             });
@@ -5307,7 +5339,8 @@ __exp.BrowserSimulatedProvider = BrowserSimulatedProvider;
 
   };
   __factories["browser/browser-workspace.js"] = function (__req, __exp) {
-const { PermissionDeniedError, PermissionEngine, TaskEngine } = __req("../core/index.js");
+const { MAX_TASK_CONTEXT_REFERENCES, PermissionDeniedError, PermissionEngine, TaskEngine } = __req("../core/index.js");
+const { MAX_EFFICIENCY_RECORDS, WORK_EFFECTS } = __req("../core/efficiency.js");
 const { systemClock } = __req("../core/runtime.js");
 const { containsKnownSecret } = __req("../core/sanitization.js");
 const { BrowserSimulatedProvider } = __req("./browser-provider.js");
@@ -6094,7 +6127,17 @@ class BrowserWorkspaceEngine {
         const priority = input.priority ?? "normal";
         const workEffect = input.workEffect ?? "pure_query";
         const contextRefs = input.contextRefs ?? [];
+        if (!WORK_EFFECTS.has(workEffect)) {
+            return { ok: false, reason: "Invalid work effect." };
+        }
+        if (!this.#engine.canClassifyTaskEffect(OPERATOR_SUBJECT)) {
+            return {
+                ok: false,
+                reason: `Efficiency record limit reached (${MAX_EFFICIENCY_RECORDS}). Reset the workspace to create more tasks.`,
+            };
+        }
         const contextLabels = [];
+        const seenContextRefs = new Set();
         for (const ref of contextRefs) {
             const rec = this.#engine.contextStore.getVersion(OPERATOR_SUBJECT, ref.scopeId, ref.contextId, ref.version);
             if (!rec) {
@@ -6109,7 +6152,17 @@ class BrowserWorkspaceEngine {
                     reason: `Context ${ref.scopeId}/${ref.contextId} is invalidated and cannot be referenced.`,
                 };
             }
-            contextLabels.push(`${rec.title} (${rec.id} v${rec.version})`);
+            const refKey = `${ref.scopeId}:${ref.contextId}:v${ref.version}`;
+            if (!seenContextRefs.has(refKey)) {
+                seenContextRefs.add(refKey);
+                contextLabels.push(`${rec.title} (${rec.id} v${rec.version})`);
+            }
+        }
+        if (seenContextRefs.size > MAX_TASK_CONTEXT_REFERENCES) {
+            return {
+                ok: false,
+                reason: `A task can reference at most ${MAX_TASK_CONTEXT_REFERENCES} context versions.`,
+            };
         }
         const normalizedTask = description.toLowerCase().replace(/\s+/g, " ");
         const metadata = {

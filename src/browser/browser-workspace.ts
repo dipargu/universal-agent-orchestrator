@@ -21,6 +21,7 @@ import type {
   WorkEffect,
 } from "../contracts/index.js";
 import {
+  MAX_TASK_CONTEXT_REFERENCES,
   PermissionDeniedError,
   PermissionEngine,
   TaskEngine,
@@ -28,6 +29,7 @@ import {
   type TaskLifecycleEvent,
   type ContextLifecycleEvent,
 } from "../core/index.js";
+import { MAX_EFFICIENCY_RECORDS, WORK_EFFECTS } from "../core/efficiency.js";
 import { systemClock, type Clock } from "../core/runtime.js";
 import { containsKnownSecret } from "../core/sanitization.js";
 import { BrowserSimulatedProvider } from "./browser-provider.js";
@@ -1055,7 +1057,18 @@ export class BrowserWorkspaceEngine {
     const workEffect: WorkEffect = input.workEffect ?? "pure_query";
     const contextRefs = input.contextRefs ?? [];
 
+    if (!WORK_EFFECTS.has(workEffect)) {
+      return { ok: false, reason: "Invalid work effect." };
+    }
+    if (!this.#engine.canClassifyTaskEffect(OPERATOR_SUBJECT)) {
+      return {
+        ok: false,
+        reason: `Efficiency record limit reached (${MAX_EFFICIENCY_RECORDS}). Reset the workspace to create more tasks.`,
+      };
+    }
+
     const contextLabels: string[] = [];
+    const seenContextRefs = new Set<string>();
     for (const ref of contextRefs) {
       const rec = this.#engine.contextStore.getVersion(
         OPERATOR_SUBJECT,
@@ -1075,7 +1088,17 @@ export class BrowserWorkspaceEngine {
           reason: `Context ${ref.scopeId}/${ref.contextId} is invalidated and cannot be referenced.`,
         };
       }
-      contextLabels.push(`${rec.title} (${rec.id} v${rec.version})`);
+      const refKey = `${ref.scopeId}:${ref.contextId}:v${ref.version}`;
+      if (!seenContextRefs.has(refKey)) {
+        seenContextRefs.add(refKey);
+        contextLabels.push(`${rec.title} (${rec.id} v${rec.version})`);
+      }
+    }
+    if (seenContextRefs.size > MAX_TASK_CONTEXT_REFERENCES) {
+      return {
+        ok: false,
+        reason: `A task can reference at most ${MAX_TASK_CONTEXT_REFERENCES} context versions.`,
+      };
     }
 
     const normalizedTask = description.toLowerCase().replace(/\s+/g, " ");

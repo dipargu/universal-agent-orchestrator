@@ -47,9 +47,9 @@
 UAO ejecuta el mismo motor en memoria en dos entornos estrictamente separados:
 
 - **Edición Web Pública (`demo/`):** Paquete estático en navegador que ejecuta el núcleo real de UAO (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `EfficiencyEngine`, `TelemetryLog` y `PermissionAuditLog` con HMAC-SHA256) sobre un simulador determinista sin red (`BrowserSimulatedProvider`), sin backend, sin peticiones externas y sin claves API.
-- **Control Center local (`src/control-center/`):** Servidor Node.js en loopback (`127.0.0.1` / `::1`) con autenticación Bearer + CSRF generada por el host, respaldado por `MockProvider` por defecto y adaptadores experimentales del host estrictamente opt-in.
+- **Control Center local (`src/control-center/`):** Servidor Node.js local monousuario en loopback (`127.0.0.1` / `::1`) con controles de frontera web Bearer + CSRF generados por el host (sin aislamiento frente a otros procesos locales del mismo equipo), respaldado por `MockProvider` con ejecución real deshabilitada por defecto y adaptadores experimentales del host estrictamente opt-in.
 
-> **Fronteras honestas:** La máquina de estados, los permisos deny-by-default, la auditoría HMAC-SHA256, el contexto compartido versionado, la detección de obsolescencia y las duraciones medidas son reales. La inferencia por defecto (`BrowserSimulatedProvider` / `MockProvider`) es simulada de forma determinista sin red, y los tokens, costes, cuotas y ahorros reales no medidos permanecen explícitamente en `Unknown`. En el navegador, `PermissionEngine` es un modelo funcional de sesión a nivel de aplicación y no una frontera de seguridad del host (ver [SECURITY.md](SECURITY.md)).
+> **Fronteras honestas:** La máquina de estados, los permisos deny-by-default, la auditoría HMAC-SHA256, el contexto compartido versionado, la detección de obsolescencia y las duraciones medidas son reales. La inferencia por defecto (`BrowserSimulatedProvider` / `MockProvider`) es simulada de forma determinista sin red, y los tokens, costes, cuotas y ahorros reales no medidos permanecen explícitamente en `Unknown`. En el navegador, `PermissionEngine` es un modelo funcional de sesión a nivel de aplicación y no una frontera de seguridad del host. El Control Center local asume un entorno local monousuario (sin aislamiento frente a otros procesos locales) y mantiene la ejecución real deshabilitada por defecto (ver [SECURITY.md](SECURITY.md)).
 
 ## Capacidades principales
 
@@ -92,4 +92,4 @@ npm run control-center
 
 ## Licencia
 
-Distribuido bajo la [Licencia Apache, Versión 2.0](LICENSE). Consulta [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) para la auditoría de dependencias y atribuciones.
+Distribuido bajo la [Licencia Apache, Versión 2.0](LICENSE). Consulta [NOTICE](NOTICE) y [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) para la atribución y la auditoría de dependencias.

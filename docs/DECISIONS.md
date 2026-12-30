@@ -95,6 +95,8 @@ Estados: `propuesta`, `aceptada`, `reemplazada`.
 - Las pruebas se ejecutan con Node sobre JavaScript compilado, sin transpiladores adicionales.
 - Dos configuraciones pequeñas y explícitas.
 
+<a id="adr-007"></a>
+
 ## ADR-007 — Licencia y publicación pendientes
 
 - **Fecha:** 2026-12-16

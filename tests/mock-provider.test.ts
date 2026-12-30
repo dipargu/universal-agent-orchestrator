@@ -470,13 +470,28 @@ describe("MockProvider — integración con TaskEngine", () => {
   });
 
   it("mantiene el turno ocupado ante una respuesta tardía que ignora el aborto", async () => {
+    const waitForCondition = async (
+      predicate: () => boolean,
+      timeoutMs = 2_000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() >= deadline) {
+          throw new Error("Timed out waiting for execution state transition.");
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 5);
+        });
+      }
+    };
+
     const provider = new MockProvider({
       clock: sequentialClock(),
       responses: [
         {
           kind: "success",
           output: "demasiado tarde",
-          delayMs: 25,
+          delayMs: 40,
           respectAbort: false,
         },
         { kind: "success", output: "siguiente" },
@@ -489,29 +504,42 @@ describe("MockProvider — integración con TaskEngine", () => {
     engine.queueTask(second.id, agentFixture.id);
 
     const firstExecution = engine.startTask(first.id);
-    let settled = false;
-    const tracked = firstExecution.then((result) => {
-      settled = true;
-      return result;
-    });
     engine.cancelTask(first.id);
     assert.equal(engine.getTask(first.id)?.status, "cancelled");
 
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    assert.equal(settled, false);
+    // Logical cancellation resolves startTask promptly while the non-cooperative provider keeps draining.
+    const cancelledResult = await firstExecution;
+    assert.equal(cancelledResult.status, "cancelled");
+    assert.equal(cancelledResult.output, null);
+    assert.equal(cancelledResult.error, null);
+    assert.equal(engine.getResult(first.id)?.status, "cancelled");
+
+    const drainingState = engine.getExecutionState();
+    assert.equal(drainingState.phase, "draining");
+    assert.equal(drainingState.busy, true);
+    assert.equal(drainingState.providerSettled, false);
+    assert.equal(provider.invocations[0]?.outcome, "pending");
+
     await assert.rejects(
       () => engine.startTask(second.id),
       EngineBusyError,
     );
     assert.equal(engine.getTask(second.id)?.status, "queued");
 
-    const cancelledResult = await tracked;
-    assert.equal(cancelledResult.status, "cancelled");
-    assert.equal(cancelledResult.output, null);
-    assert.equal(cancelledResult.error, null);
+    // Wait for physical settlement of the late provider based on engine state.
+    await waitForCondition(() => engine.getExecutionState().phase === "idle");
+
+    const idleState = engine.getExecutionState();
+    assert.equal(idleState.phase, "idle");
+    assert.equal(idleState.busy, false);
+    assert.equal(provider.invocations[0]?.outcome, "succeeded");
+    assert.equal(provider.invocations[0]?.aborted, true);
+
+    // Late provider completion must not overwrite the cancelled task or emit another terminal event.
+    assert.equal(engine.getTask(first.id)?.status, "cancelled");
     assert.equal(engine.getResult(first.id)?.status, "cancelled");
+    assert.equal(engine.getResult(first.id)?.output, null);
+    assert.equal(engine.getResult(first.id)?.error, null);
     assert.deepEqual(events, [
       "task.created",
       "task.created",
@@ -520,8 +548,6 @@ describe("MockProvider — integración con TaskEngine", () => {
       "task.started",
       "task.cancelled",
     ]);
-    assert.equal(provider.invocations[0]?.outcome, "succeeded");
-    assert.equal(provider.invocations[0]?.aborted, true);
 
     const next = await engine.startTask(second.id);
     assert.equal(next.status, "succeeded");

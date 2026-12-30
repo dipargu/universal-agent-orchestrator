@@ -653,7 +653,12 @@ export class AcpProvider implements Provider {
         }
       }
     } catch (err) {
-      if (timedOut) {
+      // Every request uses the remaining global deadline, so a request timeout here is the global timeout
+      // even when its timer wins the race against the provider-level timer.
+      if (
+        timedOut ||
+        (err instanceof AcpProtocolError && err.code === "acp_request_timeout")
+      ) {
         outcome = "failed";
         errorCode = "acp_timeout";
         errorMessage = `ACP execution timed out after ${this.#timeoutMs} ms.`;

@@ -47,9 +47,9 @@
 UAO runs the same in-memory engine in two strictly separated environments:
 
 - **Public Web Edition (`demo/`):** Static browser bundle running UAO's real core (`TaskEngine`, `PermissionEngine`, `SharedContextStore`, `EfficiencyEngine`, `TelemetryLog`, and HMAC-SHA256 `PermissionAuditLog`) over a deterministic offline simulator (`BrowserSimulatedProvider`) — zero backend, zero external network requests, and zero API keys.
-- **Local Control Center (`src/control-center/`):** Loopback-only Node.js server (`127.0.0.1` / `::1`) with host-generated Bearer + CSRF authentication, backed by `MockProvider` by default and strictly opt-in experimental host adapters.
+- **Local Control Center (`src/control-center/`):** Single-user loopback-only Node.js server (`127.0.0.1` / `::1`) with host-generated Bearer + CSRF browser-boundary controls (no isolation from other local processes on the same host), backed by `MockProvider` with real execution disabled by default and strictly opt-in experimental host adapters.
 
-> **Honest boundaries:** Orchestration state, deny-by-default permissions, HMAC-SHA256 audit references, versioned shared context, staleness tracking, and browser/process duration clocks are real. Default task inference (`BrowserSimulatedProvider` / `MockProvider`) is deterministically simulated offline, and unmeasured tokens, financial cost, provider quotas, and real-world savings remain explicitly `Unknown`. In the browser, client-side `PermissionEngine` rules are an application-level session model, not a host security boundary (see [SECURITY.md](SECURITY.md)).
+> **Honest boundaries:** Orchestration state, deny-by-default permissions, HMAC-SHA256 audit references, versioned shared context, staleness tracking, and browser/process duration clocks are real. Default task inference (`BrowserSimulatedProvider` / `MockProvider`) is deterministically simulated offline, and unmeasured tokens, financial cost, provider quotas, and real-world savings remain explicitly `Unknown`. In the browser, client-side `PermissionEngine` rules are an application-level session model, not a host security boundary. The Local Control Center assumes a trusted single-user local machine (no isolation from other local processes) and keeps real execution disabled by default (see [SECURITY.md](SECURITY.md)).
 
 ## Main Capabilities
 
@@ -92,4 +92,4 @@ npm run control-center
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the dependency and attribution audit.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for ownership attribution and the dependency audit.

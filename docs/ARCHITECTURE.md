@@ -22,9 +22,9 @@ Objetivos de diseño:
 5. **Seguridad explícita.** Permisos, secretos y acciones externas se autorizan de forma deliberada.
 6. **Portabilidad.** Node.js y npm, sin scripts dependientes de shell.
 
-## 3. Estado actual (`0.8.1`)
+## 3. Estado actual (preparación `1.0.0`, pendiente de publicación)
 
-La revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) cerró los siete casos de ADR-029. La telemetría interna y el motor de eficiencia consultivo fueron aprobados ([ADR-032](DECISIONS.md#adr-032), [ADR-033](DECISIONS.md#adr-033), [ADR-034](DECISIONS.md#adr-034), [ADR-035](DECISIONS.md#adr-035)). En `0.6-B` se añadió `AcpProvider` ([ADR-036](DECISIONS.md#adr-036)), en `0.7-A`/`0.7.2` el Control Center local y el puente WSL2 ([ADR-037](DECISIONS.md#adr-037), [ADR-038](DECISIONS.md#adr-038)) y en **`0.8.0` / `0.8.1`** la **Edición Web Pública Funcional** y su estabilización en navegador ([ADR-039](DECISIONS.md#adr-039), [ADR-040](DECISIONS.md#adr-040)) mediante un adaptador mínimo de plataforma (`src/core/platform.ts` en Node.js y `src/core/platform.browser.ts` en navegador) que reutiliza el núcleo real sin duplicarlo ni incluir proveedores Node.js en el bundle público.
+La revisión independiente de [0.5-A-R](DECISIONS.md#adr-030) cerró los siete casos de ADR-029. La telemetría interna y el motor de eficiencia consultivo fueron aprobados ([ADR-032](DECISIONS.md#adr-032), [ADR-033](DECISIONS.md#adr-033), [ADR-034](DECISIONS.md#adr-034), [ADR-035](DECISIONS.md#adr-035)). En `0.6-B` se añadió `AcpProvider` ([ADR-036](DECISIONS.md#adr-036)), en `0.7-A`/`0.7.2` el Control Center local y el puente WSL2 ([ADR-037](DECISIONS.md#adr-037), [ADR-038](DECISIONS.md#adr-038)) y entre **`0.8.0` y `0.9.4`** la **Edición Web Pública Funcional**, su persistencia local, grafo extensible, paneles acoplables, demostración interactiva de valor y auditoría de seguridad/privacidad ([ADR-039](DECISIONS.md#adr-039) a [ADR-049](DECISIONS.md#adr-049)) mediante un adaptador mínimo de plataforma (`src/core/platform.ts` en Node.js y `src/core/platform.browser.ts` en navegador) que reutiliza el núcleo real sin duplicarlo ni incluir proveedores Node.js en el bundle público. En la preparación de **`1.0.0`** ([ADR-050](DECISIONS.md#adr-050)) se formalizó la licencia `Apache-2.0` (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`) y la infraestructura de publicación (sin publicar todavía ni desplegar GitHub Pages).
 
 ```text
 src/
@@ -38,6 +38,7 @@ src/
 │   ├── permission.ts      Subject, Action, Resource (incluye "context"), Policy, PermissionDecision y auditoría
 │   ├── context.ts         ContextKind, ContextContent, ContextReference, ContextProvenance, ContextRecord, TaskContextReferenceStatus
 │   ├── telemetry.ts       RuntimeObservation, TaskTelemetry, AgentMetrics, ExecutionMetrics y ScopeTelemetry
+│   ├── efficiency.ts      Contratos del motor consultivo de redundancia y reutilización
 │   └── index.ts           Re-exportación type-only
 ├── core/
 │   ├── task-registry.ts        Registro interno de tareas (no exportado públicamente)
@@ -46,6 +47,7 @@ src/
 │   ├── provider-registry.ts    Registro interno de proveedores (no exportado públicamente)
 │   ├── shared-context-store.ts Almacén interno versionado de contexto compartido (no exportado públicamente)
 │   ├── telemetry.ts            Hitos temporales acotados y agregación de ejecuciones autorizadas
+│   ├── efficiency.ts           Motor consultivo determinista de detección de trabajo redundante
 │   ├── permission-audit-log.ts Registro acotado interno de auditoría (no exportado públicamente)
 │   ├── registry-views.ts       Vistas de solo lectura autorizadas (incluye ProviderSummary, auditLog y ReadonlyContextStore)
 │   ├── permission-engine.ts    Motor determinista de permisos
@@ -61,6 +63,13 @@ src/
 │   ├── browser-provider.ts     BrowserSimulatedProvider determinista (registrado en `simulatedProviders`, sin red ni LLM real)
 │   ├── browser-workspace.ts    BrowserWorkspaceEngine sobre TaskEngine, PermissionEngine, contexto compartido y eficiencia
 │   └── index.ts                Exportación del runtime de navegador
+├── control-center/
+│   ├── local-server.ts    ControlCenterServer local monousuario en loopback (`127.0.0.1`/`::1`)
+│   └── index.ts           Exportación del Control Center local
+├── providers/
+│   ├── acp/               AcpProvider experimental stdio JSON-RPC (preset `agy acp`, solo host)
+│   ├── wsl/               AntigravityWslSmokeProvider experimental opt-in (puente WSL2 `uaosmoke`, solo host)
+│   └── index.ts           Exportación de adaptadores experimentales del host
 ├── adapters/
 │   ├── mock-provider.ts   MockProvider offline y configurable
 │   └── index.ts           Exportación pública de adaptadores
@@ -95,10 +104,9 @@ Componentes previstos:
 | Permisos y auditoría | Autorizar mutaciones, lecturas, eventos y recuperación; registrar decisiones en memoria acotada. | Implementado (0.4-A, 0.4-B2 y 0.4-B3) |
 | Contexto compartido | Conservar versiones y referencias por ámbito. | 0.5-A-R aprobada |
 | Telemetría | Medir tiempos y consumo con procedencia y cobertura explícitas. | 0.5-B aprobada |
-| Eficiencia | Detectar redundancia y recomendar reutilización sin aplicarla. | 0.5-C pendiente de revisión |
-| Detector de redundancia | Identificar trabajo equivalente y registrar decisiones de reutilización. | 0.5-C planificada |
-| Adaptadores CLI | Implementar `Provider` para Codex CLI y Antigravity CLI y contratos de intervención humana compatibles. | MVP (Fase 0.6) |
-| Dashboard interactivo | Visualizar agentes, tareas, permisos, contexto, bandeja local de intervención y métricas en tiempo real y en demo pública. | MVP (Fase 0.7; UI simulada en `dashboard/` y `demo/`) |
+| Eficiencia y detección de redundancia | Detectar trabajo equivalente de solo lectura y recomendar reutilización consultiva (`applied: 0`) sin aplicarla automáticamente. | Implementado (0.5-C-R / 0.6-A) |
+| Adaptadores CLI | Implementar `Provider` para Antigravity CLI, Codex CLI y contratos de intervención humana compatibles. | `AcpProvider` y puente WSL2 experimentales (0.6-B / 0.7.2); `CodexProvider` pendiente (0.6-C) |
+| Dashboard interactivo y Control Center | Visualizar agentes, tareas, permisos, contexto, eficiencia y métricas en la Edición Web Pública (`demo/`, núcleo real + `BrowserSimulatedProvider`) y Control Center local (`src/control-center/`). | Implementado (0.7–0.9.4; bandeja local de intervención humana pendiente) |
 | UAO Remote Control | Panel privado remoto autenticado y móvil para aprobar/rechazar solicitudes y supervisar agentes fuera de casa (separado de `demo/`). | Planificado (Fases 0.6–0.8; no bloqueante para 1.0-MVP) |
 | Persistencia / SQLite | Persistir tareas, resultados, contexto y auditoría entre reinicios. | Post-MVP |
 | Orquestador automático / MCP | Selección adaptativa de ejecutor y exposición mediante servidor MCP. | Post-MVP |
@@ -170,7 +178,7 @@ Detalles de funcionamiento actual:
 - **MockProvider:** implementa `Provider` sin red, créditos ni dependencias; configura respuestas de éxito, fallo o excepción, retrasos, cancelación cooperativa y respuestas tardías que ignoran el `AbortSignal`, con reloj inyectable y registro congelado de invocaciones.
 - **Datos:** sin persistencia; resultados, tareas, auditoría e invocaciones del mock viven solo en memoria del proceso.
 
-Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-034).
+Los límites y decisiones asociadas se registran en `docs/DECISIONS.md` (ADR-008 a ADR-050).
 
 ### 6.1 Contexto compartido (Fase 0.5-A-R)
 
@@ -210,7 +218,7 @@ El almacén de contexto comprometido conserva los hechos necesarios. Las referen
 
 **Recursos.** La asociación proviene de la tarea, el agente registrado y el proveedor seleccionado. Se valida la identidad de tarea y agente del resultado y se rechaza un `providerId` adicional contradictorio. `TaskResult.usage` admite solo `inputTokens` y `outputTokens` enteros seguros no negativos. Se suman por agente, con su único proveedor. El cero es válido. Ausencia o desbordamiento dan `unknown`. La instancia de `MockProvider` se reconoce por referencia débil interna, incluso con ID personalizado. `simulated` e `includesSimulations` señalan simulaciones. El resto del consumo es declarado, sin certificación externa. Los adaptadores de 0.6 deberán justificar la semántica de caché y razonamiento antes de sumar categorías, aportar fuentes para coste adicional confirmado (incluido cero) o estimado y distinguir cuota conocida, agotada y fecha de restablecimiento. Hoy coste y cuota siempre son `unknown`.
 
-**Extensiones.** En 0.5-C una referencia podrá vincularse con una decisión real de reutilización, equivalencia, omisión de lectura o no delegación. Cada decisión necesitará evidencia propia para distinguir trabajo evitado y ahorro estimado o medido. En 0.7 `CoreDataSource` podrá consumir `TaskTelemetry`, `ExecutionMetrics` y `ScopeTelemetry` preservando cobertura y procedencia. La demo sigue con `SimulatedDataSource`. Las consultas bastan por ahora, sin exportador ni interfaz de suscripción adicional.
+**Extensiones implementadas.** En 0.5-C-R (`src/core/efficiency.ts`) las referencias de contexto sustentan recomendaciones consultivas deterministas de reutilización sin atribuir ahorros no medidos. En 0.7 (`ControlCenterServer` y `CoreDataSource`) la interfaz local consume `TaskTelemetry` y `ExecutionMetrics` preservando cobertura y procedencia, mientras que la Edición Web Pública (`demo/`) ejecuta `BrowserWorkspaceEngine` sobre el núcleo real con `BrowserSimulatedProvider`.
 
 <a id="comunicaciones-fiables"></a>
 
@@ -286,11 +294,11 @@ El transporte futuro distinguirá mensaje enviado, recibido, solicitud validada,
 - **Dashboard y demo:** consumidor de eventos y frontera controlada sobre el núcleo, nunca fuente de verdad; la demo pública funcionará a coste 0 € sin secretos en cliente.
 - **Post-MVP:** persistencia SQLite, servidor MCP, concurrencia avanzada y proveedores adicionales (OpenCode, FreeLLMAPI y otros) quedan para fases posteriores al 31 de diciembre de 2026.
 
-## 8. Separación entre Edición Web Pública (`0.8.0` / `0.8.1`) y entorno local
+## 8. Separación entre Edición Web Pública (`0.8.0` – `1.0.0`) y entorno local
 
 - **Núcleo compartido sin duplicación:** `dashboard/scripts/build-demo.mjs` empaqueta los módulos compilados de `dist/core/` y `dist/browser/` sustituyendo únicamente `core/platform.js` por `core/platform.browser.js`. Los directorios `src/providers/` y `src/control-center/` nunca entran en el bundle público.
 - **Protección de auditoría y semántica honesta en cliente:** en navegador `PermissionAuditLog` utiliza `crypto.getRandomValues` (fail-closed) y RFC 2104 HMAC-SHA256 sobre UTF-8 (incluida normalización de sustitutos UTF-16 desapareados a `U+FFFD`) para generar exactamente los mismos identificadores opacos por instancia que `node:crypto` en Node.js. `PermissionEngine` ejecuta las reglas reales de políticas sobre la sesión en memoria del navegador, documentándose explícitamente como modelo funcional en cliente y no como frontera de seguridad frente a quien controla su propio navegador. La única diferencia explícita de plataforma en validación estructural es `platformIsProxy`, que devuelve `false` en navegador al no existir primitiva nativa en ECMAScript (preservando `node:util/types.isProxy` en Node.js y manteniendo intactas en ambos entornos las validaciones de objeto plano, prototipo, accesores, símbolos, ciclos y profundidad).
-- **Límites y prerrequisitos pendientes tras `0.8.1`:** cierre de licencia open source definitiva ([ADR-007](DECISIONS.md#adr-007)), actualización de metadatos de `package.json` al empaquetar, publicación efectiva autorizada en GitHub Pages bajo `/universal-agent-orchestrator/`, `CodexProvider` (`0.6-C`), bandeja local de intervención humana, acceso remoto `UAO Remote Control` y elementos Post-MVP (persistencia/SQLite, MCP, scheduler avanzado). El `dev-runner` interno permanece aparcado. Véase la [hoja de ruta](ROADMAP.md).
+- **Límites y pendientes actuales:** la licencia open source definitiva (`Apache-2.0`) y los metadatos de `package.json` (`1.0.0`, `private: true`) quedaron cerrados en [ADR-050](DECISIONS.md#adr-050) (reemplazando [ADR-007](DECISIONS.md#adr-007)). Permanecen pendientes la publicación pública autorizada y el despliegue de GitHub Pages bajo `/universal-agent-orchestrator/`, `CodexProvider` (`0.6-C`), la bandeja local de intervención humana, el acceso remoto `UAO Remote Control` y los elementos Post-MVP (persistencia/SQLite, MCP, scheduler avanzado). El `dev-runner` interno permanece aparcado. Véase la [hoja de ruta](ROADMAP.md).
 
 ### Formato uao-workspace v1
 
